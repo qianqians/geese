@@ -48,6 +48,7 @@ fn execute(command: Command) -> Result<i32, String> {
         Command::OpenEditor(editor) => open_editor(editor, &cwd),
         Command::Run => run(&cwd),
         Command::Reload => reload(&cwd),
+        Command::Ai(args) => run_ai(&args, &cwd),
         Command::Help => Ok(0),
     }
 }
@@ -130,4 +131,36 @@ fn reload(cwd: &Path) -> Result<i32, String> {
 
     println!("重新拉起：{}（{}）", launch.program.display(), launch.kind);
     dev::run_foreground(&root, &launch)
+}
+
+fn run_ai(args: &[String], cwd: &Path) -> Result<i32, String> {
+    let root = project::require_root(cwd)?;
+    let exe = crate::binaries::resolve(crate::binaries::Binary::Agent)
+        .map_err(|missing| missing.to_string())?;
+
+    let mut command = Process::new(&exe);
+    command
+        .args(args)
+        .current_dir(&root)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+
+    if let Ok(self_exe) = std::env::current_exe() {
+        command.env("GEESE_CLI_BIN", &self_exe);
+        if let Some(exe_dir) = self_exe.parent() {
+            let mut paths = vec![exe_dir.to_path_buf()];
+            if let Some(existing) = std::env::var_os("PATH") {
+                paths.extend(std::env::split_paths(&existing));
+            }
+            if let Ok(joined) = std::env::join_paths(paths) {
+                command.env("PATH", joined);
+            }
+        }
+    }
+
+    let status = command
+        .status()
+        .map_err(|e| format!("启动 {} 失败：{e}", exe.display()))?;
+    Ok(status.code().unwrap_or(0))
 }

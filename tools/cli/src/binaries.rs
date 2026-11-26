@@ -14,6 +14,8 @@ pub enum Binary {
     Editor(Editor),
     /// 引擎运行时 `geese_game`（`crates/game_runtime`）。
     Game,
+    /// 内置 Geese AI Agent `geese-agent`（`tools/cli/agent`）。
+    Agent,
 }
 
 impl Binary {
@@ -22,6 +24,7 @@ impl Binary {
         let stem = match self {
             Binary::Editor(editor) => editor.binary(),
             Binary::Game => "geese_game",
+            Binary::Agent => "geese-agent",
         };
         format!("{stem}{}", std::env::consts::EXE_SUFFIX)
     }
@@ -33,6 +36,7 @@ impl Binary {
                 format!("cd tools/edit/{} && cargo build", editor.dir())
             }
             Binary::Game => "cd crates/game_runtime && cargo build".to_string(),
+            Binary::Agent => "cd tools/cli/agent && bun install && bun run build".to_string(),
         }
     }
 
@@ -56,6 +60,7 @@ impl Binary {
                 "crates/game_runtime/target/debug",
                 "crates/game_runtime/target/release",
             ],
+            Binary::Agent => &["tools/cli/agent/dist"],
         }
     }
 }
@@ -229,6 +234,14 @@ mod tests {
         assert!(dirs.contains(&"crates/game_runtime/target/debug"));
         assert!(Binary::Game.file_name().starts_with("geese_game"));
         assert!(Binary::Game.build_hint().contains("crates/game_runtime"));
+    }
+
+    #[test]
+    fn agent_binary_points_to_cli_agent_dist() {
+        let dirs = Binary::Agent.repo_dirs();
+        assert_eq!(dirs, &["tools/cli/agent/dist"]);
+        assert!(Binary::Agent.file_name().starts_with("geese-agent"));
+        assert!(Binary::Agent.build_hint().contains("tools/cli/agent"));
     }
 
     #[test]

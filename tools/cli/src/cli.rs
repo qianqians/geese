@@ -49,6 +49,8 @@ pub enum Command {
     Run,
     /// `reload`
     Reload,
+    /// `ai [参数...]`
+    Ai(Vec<String>),
     /// 无参数 / `help` / `--help` / `-h`
     Help,
 }
@@ -63,10 +65,11 @@ pub const USAGE: &str = "\
   animation     打开动画预览
   run           拉起调试窗口：有 Python 游戏就跑游戏，否则预览工程场景（前台，Ctrl+C 结束）
   reload        重启当前调试窗口（读 `.geese/dev.json` 记下的进程）
+  ai [参数...]  在工程根下启动内置 AI Agent（无参进入交互式 TUI，带参数原样透传）
   help          显示本用法
 
 环境变量：
-  GEESE_BIN_DIR  先到这个目录找编辑器/运行时二进制
+  GEESE_BIN_DIR  先到这个目录找编辑器/运行时/Agent 二进制
 ";
 
 /// 解析失败：`message` 面向用户，调用方补上用法并以参数错误（码 2）退出。
@@ -111,6 +114,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             }
         }
         "reload" => reject_extra("reload").map(|()| Command::Reload),
+        "ai" => Ok(Command::Ai(rest.to_vec())),
         other => Err(format!("未知子命令：{other}")),
     }
 }
@@ -160,5 +164,14 @@ mod tests {
     fn unknown_subcommand_is_an_error() {
         assert!(parse(&args(&["build"])).is_err());
         assert!(parse(&args(&["scene", "x.scene.json"])).is_err(), "编辑器不收文件参数");
+    }
+
+    #[test]
+    fn ai_accepts_empty_or_forwarded_arguments() {
+        assert_eq!(parse(&args(&["ai"])).unwrap(), Command::Ai(vec![]));
+        assert_eq!(
+            parse(&args(&["ai", "-p", "加个旋转方块"])).unwrap(),
+            Command::Ai(args(&["-p", "加个旋转方块"]))
+        );
     }
 }
