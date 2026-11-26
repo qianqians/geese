@@ -158,6 +158,10 @@ fn run_ai(args: &[String], cwd: &Path) -> Result<i32, String> {
             }
         }
     }
+    // 抑制 npm 在较低 Node 版本下检查全局包时的引擎警告
+    if std::env::var_os("npm_config_loglevel").is_none() {
+        command.env("npm_config_loglevel", "error");
+    }
 
     let status = command
         .status()

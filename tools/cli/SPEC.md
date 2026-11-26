@@ -19,6 +19,7 @@ references: [tools-edit]
 | `geese scene` / `material` / `animation` | 把工程根作为 `--workdir` 前台启动对应编辑器，退出码跟随编辑器 | 不在工程内 / 找不到二进制 |
 | `geese run` | 前台拉起调试窗口并透传 stdio，退出码跟随子进程 | 见下 |
 | `geese reload` | 杀掉 `.geese/dev.json` 记录的调试窗口，再按记录的 argv 前台重拉 | 记录损坏时当作没有记录 |
+| `geese ai [参数...]` | 把工程根作为工作目录前台启动内置 `geese-agent`（无参进入交互式 TUI，带参数原样透传），退出码跟随子进程 | 不在工程内 / 找不到二进制 |
 | `geese help` / 无参数 | 打印用法，码 0 | — |
 
 参数错误（未知子命令、多余参数）→ 用法 + 码 2。`run` 不接受参数：不再区分 `run scene`。
@@ -55,9 +56,20 @@ references: [tools-edit]
 
 ## 二进制查找
 
-顺序：`$GEESE_BIN_DIR` → `geese` 自己所在目录 → 仓库根下各 `target/{debug,release}`。仓库根 = 向上第一个含 `tools/edit` 的目录；`geese_game` 在 `target/` 与 `crates/game_runtime/target/` 两处都查。全都没有 → 报错码 1，列出找过的完整路径 + 该跑的 `cargo build`。
+顺序：`$GEESE_BIN_DIR` → `geese` 自己所在目录 → 仓库根下各 `target/{debug,release}` 或工具特定目录。仓库根 = 向上第一个含 `tools/edit` 的目录；`geese_game` 在 `target/` 与 `crates/game_runtime/target/` 两处都查；`geese-agent` 在 `tools/cli/agent/dist` 查找。全都没有 → 报错码 1，列出找过的完整路径 + 该跑的构建命令（如 `cd tools/cli/agent && bun install && bun run build`）。
 
 启动调试窗口时会把 Python 的 `sys.base_prefix` 前置到子进程 `PATH`：`geese_game` 链接了 `python3XX.dll`，而 PATH 上通常只有 python 的启动 shim（见 `game-runtime-behaviors`）。
+
+启动 `geese ai` 时会把 `GEESE_CLI_BIN` 环境变量指向当前 `geese` 可执行文件，并将所在目录前置到 `PATH`，供 Agent 内部专属工具直接调用 `geese reload`。
+
+## 内置 AI Agent（`tools/cli/agent`）
+
+`tools/cli/agent` 是基于 `@mariozechner/pi-coding-agent` 的 TypeScript 工程，使用 `bun build --compile` 打包为单文件二进制 `geese-agent`：
+- **系统提示词扩展**：自动注入 Geese 工程结构规范、`.scene.json` 场景格式与坐标系（右手系 Y 朝上）、`.material.json` 材质字段、Python `behavior` 脚本生命周期与错误非零退出策略。
+- **内置专属工具**：
+  - `geese_project_info`：汇总工程配置、各类资产列表以及 `.geese/dev.json` 调试窗口运行状态。
+  - `geese_validate_scene`：静态校验 `.scene.json` 与 `.material.json` 结构及引用的模型/脚本是否存在。
+  - `geese_reload`：后台触发 `geese reload` 并轮询 `.geese/dev.json` 确认新 PID 后立即返回，不阻塞 Agent 对话。
 
 进程存活与终止走系统命令（Windows `tasklist` / `taskkill /T /F`，类 Unix `kill -0` / `-TERM` / `-KILL`），不为这点功能引入平台 crate。
 

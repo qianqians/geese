@@ -1,0 +1,15 @@
+{
+  "name": "geese-agent",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "bun build ./src/main.ts --compile --outfile ./dist/geese-agent",
+    "test": "bun test"
+  },
+  "dependencies": {
+    "@mariozechner/pi-coding-agent": "^0.73.1",
+    "@opentelemetry/api": "^1.10.0",
+    "@sinclair/typebox": "^0.34.0"
+  }
+}
