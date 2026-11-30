@@ -305,7 +305,7 @@ impl HubContext {
             _consul_impl.register(service.clone(), Some(
                 RegisterServiceRequest::builder()
                     .name(service.clone())
-                    .id(_name)
+                    .id(format!("{_name}_{service}"))
                     .address(_advertise_ip)
                     .port(_service_port)
                     .check(AgentServiceCheckBuilder::default()
