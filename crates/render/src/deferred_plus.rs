@@ -9,6 +9,7 @@ use crate::forward_plus::{
     build_command, material_layout_entries, storage_read_entry, storage_rw_entry, uniform_entry,
 };
 use crate::light::LightStorage;
+use crate::shader::{ShaderRoot, ShaderVariant};
 use crate::pipeline::{RenderingPath, ScenePipeline, ScenePipelineDescriptor};
 use crate::shadow::{CascadeConfig, CsmUniform};
 use crate::{Light, MaterialLibrary, RenderQueue};
@@ -60,7 +61,8 @@ pub struct DeferredPlusPipeline {
     gbuffer_bind_group: wgpu::BindGroup,
 
     // ---- pipelines ----
-    geometry_pipeline: wgpu::RenderPipeline,
+    /// 按着色器变体分派的 G-Buffer 几何 pipeline（base / skin）
+    geometry_pipelines: std::collections::HashMap<ShaderVariant, wgpu::RenderPipeline>,
     lighting_pipeline: wgpu::RenderPipeline,
     culling_pipeline: wgpu::ComputePipeline,
 
@@ -77,12 +79,66 @@ pub struct DeferredPlusPipeline {
 
     /// 是否已输出过阴影缺失警告
     shadow_warned: bool,
+
+    /// 构造参数与创建时的 shader 代次（着色器热重载时整体重建 pipeline）
+    descriptor: ScenePipelineDescriptor,
+    shader_generation: u64,
 }
 
 struct GBufferTexture {
     #[allow(dead_code)]
     texture: wgpu::Texture,
     view: wgpu::TextureView,
+}
+
+/// 构建 deferred+ G-Buffer 几何 pipeline（`skin` 变体只是换一份着色器模块）。
+fn build_geometry_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    module: &wgpu::ShaderModule,
+    vertex_buffers: &[wgpu::VertexBufferLayout<'static>],
+    targets: &[Option<wgpu::ColorTargetState>],
+    descriptor: &ScenePipelineDescriptor,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("deferred+ geometry pipeline"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module,
+            entry_point: "vs_main",
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: vertex_buffers,
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            strip_index_format: None,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: None,
+            polygon_mode: wgpu::PolygonMode::Fill,
+            unclipped_depth: false,
+            conservative: false,
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: descriptor.depth_format,
+            depth_write_enabled: true,
+            depth_compare: wgpu::CompareFunction::Less,
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState {
+            count: descriptor.sample_count,
+            mask: !0,
+            alpha_to_coverage_enabled: false,
+        },
+        fragment: Some(wgpu::FragmentState {
+            module,
+            entry_point: "fs_main",
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets,
+        }),
+        multiview: None,
+        cache: None,
+    })
 }
 
 impl DeferredPlusPipeline {
@@ -93,23 +149,15 @@ impl DeferredPlusPipeline {
     ) -> Self {
         debug_assert_eq!(descriptor.rendering_path, RenderingPath::DeferredPlus);
 
-        // ---- shaders ----
-        let geometry_src = crate::shader_library::generate_deferred_geometry_wgsl();
-        let lighting_src = crate::shader_library::generate_deferred_lighting_wgsl();
-        let culling_src = crate::shader_library::generate_cluster_culling_wgsl();
-
-        let geometry_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("deferred+ geometry shader"),
-            source: wgpu::ShaderSource::Wgsl(geometry_src.into()),
-        });
-        let lighting_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("deferred+ lighting shader"),
-            source: wgpu::ShaderSource::Wgsl(lighting_src.into()),
-        });
-        let culling_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("deferred+ cluster culling shader"),
-            source: wgpu::ShaderSource::Wgsl(culling_src.into()),
-        });
+        // ---- shaders（WESL 链接，见 crate::shader）----
+        let geometry_shader =
+            crate::shader::require_module(device, ShaderRoot::DeferredGeometry, ShaderVariant::NONE);
+        let skin_geometry_shader =
+            crate::shader::require_module(device, ShaderRoot::DeferredGeometry, ShaderVariant::SKIN);
+        let lighting_shader =
+            crate::shader::require_module(device, ShaderRoot::DeferredLighting, ShaderVariant::NONE);
+        let culling_shader =
+            crate::shader::require_module(device, ShaderRoot::ClusterCulling, ShaderVariant::NONE);
 
         // ---- layouts ----
         let geometry_frame_layout =
@@ -180,45 +228,29 @@ impl DeferredPlusPipeline {
                 write_mask: wgpu::ColorWrites::ALL,
             }),
         ];
-        let geometry_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("deferred+ geometry pipeline"),
-            layout: Some(&geometry_pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &geometry_shader,
-                entry_point: "vs_main",
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &vertex_buffers,
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                strip_index_format: None,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: None,
-                polygon_mode: wgpu::PolygonMode::Fill,
-                unclipped_depth: false,
-                conservative: false,
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: descriptor.depth_format,
-                depth_write_enabled: true,
-                depth_compare: wgpu::CompareFunction::Less,
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState {
-                count: descriptor.sample_count,
-                mask: !0,
-                alpha_to_coverage_enabled: false,
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &geometry_shader,
-                entry_point: "fs_main",
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &geometry_targets,
-            }),
-            multiview: None,
-            cache: None,
-        });
+        let mut geometry_pipelines = std::collections::HashMap::new();
+        geometry_pipelines.insert(
+            ShaderVariant::NONE,
+            build_geometry_pipeline(
+                device,
+                &geometry_pipeline_layout,
+                &geometry_shader,
+                &vertex_buffers,
+                &geometry_targets,
+                descriptor,
+            ),
+        );
+        geometry_pipelines.insert(
+            ShaderVariant::SKIN,
+            build_geometry_pipeline(
+                device,
+                &geometry_pipeline_layout,
+                &skin_geometry_shader,
+                &vertex_buffers,
+                &geometry_targets,
+                descriptor,
+            ),
+        );
 
         let lighting_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -401,7 +433,7 @@ impl DeferredPlusPipeline {
             lighting_frame_bind_group,
             culling_bind_group,
             gbuffer_bind_group,
-            geometry_pipeline,
+            geometry_pipelines,
             lighting_pipeline,
             culling_pipeline,
             gbuffer_base,
@@ -413,6 +445,8 @@ impl DeferredPlusPipeline {
             prepared: WgpuRenderQueue::default(),
             cache: GpuResourceCache::new(),
             shadow_warned: false,
+            descriptor: *descriptor,
+            shader_generation: crate::shader::generation(),
         }
     }
 
@@ -470,7 +504,7 @@ impl DeferredPlusPipeline {
             (
                 "deferred_geometry",
                 Box::new(DeferredGeometryNode {
-                    geometry_pipeline: &self.geometry_pipeline,
+                    geometry_pipelines: &self.geometry_pipelines,
                     geometry_frame_bind_group: &self.geometry_frame_bind_group,
                     commands: &self.prepared.commands,
                     cache: &self.cache,
@@ -601,6 +635,14 @@ impl ScenePipeline for DeferredPlusPipeline {
         materials: &MaterialLibrary,
         render_queue: &RenderQueue<'_>,
     ) {
+        // 着色器热重载：整条管线重建（GPU 资源缓存保留，下一帧照常绘制）
+        if self.shader_generation != crate::shader::generation() {
+            log::info!("[render] deferred+ pipelines rebuilt for new shader generation");
+            let cache = std::mem::take(&mut self.cache);
+            *self = Self::new(device, queue, &self.descriptor);
+            self.cache = cache;
+        }
+
         let commands = render_queue
             .commands
             .iter()
@@ -712,13 +754,20 @@ impl ScenePipeline for DeferredPlusPipeline {
                     timestamp_writes: None,
                     occlusion_query_set: None,
                 });
-                pass.set_pipeline(&self.geometry_pipeline);
                 pass.set_bind_group(0, &self.geometry_frame_bind_group, &[]);
+                let mut active_variant: Option<ShaderVariant> = None;
                 for command in &self.prepared.commands {
                     let mesh = match self.cache.mesh_buffers.get(&command.mesh_key) {
                         Some(m) => m,
                         None => continue,
                     };
+                    let variant = ShaderVariant::for_gbuffer(command.variant);
+                    if active_variant != Some(variant) {
+                        if let Some(pipeline) = self.geometry_pipelines.get(&variant) {
+                            pass.set_pipeline(pipeline);
+                            active_variant = Some(variant);
+                        }
+                    }
                     pass.set_bind_group(1, &command.material_bind_group, &[]);
                     pass.set_bind_group(2, &command.object_bind_group, &[]);
                     pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));

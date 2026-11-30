@@ -202,6 +202,9 @@ impl GameState {
         });
         let depth_view = depth_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
+        // ── 着色器源：工程 assets/shaders/ 是真源，缺失时从内嵌源落盘；热重载走 watcher ──
+        render::shader::init(Some(Path::new(project_dir)));
+
         // ── 渲染器（根据配置选择管线） ──
         let renderer_desc = match engine_config.render.rendering_path {
             ConfigRenderingPath::ForwardPlus => {

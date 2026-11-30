@@ -50,19 +50,22 @@ struct GBufferOutput {
     @location(2) emissive_occlusion: vec4<f32>,
 };
 
+// `skin` 变体：编译期展开蒙皮；否则直接返回单位矩阵。
+@if(skin)
 fn skin_matrix(input: VertexInput) -> mat4x4<f32> {
-    if (object.skin.x == 0u) {
-        return mat4x4<f32>(
-            vec4<f32>(1.0, 0.0, 0.0, 0.0),
-            vec4<f32>(0.0, 1.0, 0.0, 0.0),
-            vec4<f32>(0.0, 0.0, 1.0, 0.0),
-            vec4<f32>(0.0, 0.0, 0.0, 1.0),
-        );
-    }
     return object.joints[input.joints.x] * input.weights.x
          + object.joints[input.joints.y] * input.weights.y
          + object.joints[input.joints.z] * input.weights.z
          + object.joints[input.joints.w] * input.weights.w;
+}
+@else
+fn skin_matrix(_input: VertexInput) -> mat4x4<f32> {
+    return mat4x4<f32>(
+        vec4<f32>(1.0, 0.0, 0.0, 0.0),
+        vec4<f32>(0.0, 1.0, 0.0, 0.0),
+        vec4<f32>(0.0, 0.0, 1.0, 0.0),
+        vec4<f32>(0.0, 0.0, 0.0, 1.0),
+    );
 }
 
 @vertex

@@ -372,9 +372,8 @@ impl Default for GpuResourceCache {
 
 /// GPU 实例化数据 — 每个实例 64 字节（一个 4×4 model 矩阵），与 WGSL `InstanceData` 对齐。
 ///
-/// 存储在 storage buffer 中供 instanced draw 使用。
-/// Feature gate: `instancing`（默认启用）。
-#[cfg(feature = "instancing")]
+/// 存储在 storage buffer 中供 instanced draw 使用。实例化现在是运行期着色器变体
+/// （[`crate::shader::ShaderVariant::instanced`]），不再是编译期 feature。
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct InstanceData {
@@ -382,7 +381,6 @@ pub struct InstanceData {
     pub model: [[f32; 4]; 4],
 }
 
-#[cfg(feature = "instancing")]
 impl InstanceData {
     /// 从 ObjectUniform 的 model 矩阵构建。
     pub fn from_object_uniform(uniform: &ObjectUniform) -> Self {
@@ -402,13 +400,12 @@ pub struct WgpuRenderCommand {
     pub object_bind_group: wgpu::BindGroup,
     /// Per-instance model 矩阵（首实例），供 instanced draw 或常规 draw 使用。
     pub model_matrix: [[f32; 4]; 4],
-    /// 实例数量：1 = 常规绘制，>1 = 使用 instanced pipeline。
-    /// Feature gate: `instancing` 启用时有效；禁用时始终为 1。
-    #[cfg(feature = "instancing")]
+    /// 实例数量：1 = 常规绘制，>1 = 使用 instanced 变体。
     pub instance_count: u32,
     /// 所有实例的 model 矩阵（仅当 instance_count > 1 时填充多个元素）。
-    #[cfg(feature = "instancing")]
     pub instance_models: Vec<[[f32; 4]; 4]>,
+    /// 本命令使用的着色器变体（`build_command` 按蒙皮决定，实例化归并时改写）。
+    pub variant: crate::shader::ShaderVariant,
 }
 
 pub struct WgpuRenderQueue {

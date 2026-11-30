@@ -26,7 +26,8 @@
 
 ### 0.3 验证基线
 
-本次盘点在 `crates/render` 上执行 `cargo test`：**113 passed / 0 failed**（另有 2 个 ignored），说明下文所述的缺陷不是编译或测试失败，而是**逻辑/契约层面的问题**——现有测试没有覆盖到它们（见 §8 M-20）。后续落地（默认材质 + 材质 crate 拆分）后的基线：`crates/material` **24 passed**、`crates/render` **110 passed**、`crates/scene` **59 passed**，`game_runtime` / `py_engine` `cargo check` 通过。
+本次盘点在 `crates/render` 上执行 `cargo test`：**113 passed / 0 failed**（WESL 重构后的当前值为
+`render` 111 / `material` 24 / `scene` 60 / `vfx` 10，全部通过）（另有 2 个 ignored），说明下文所述的缺陷不是编译或测试失败，而是**逻辑/契约层面的问题**——现有测试没有覆盖到它们（见 §8 M-20）。后续落地（默认材质 + 材质 crate 拆分）后的基线：`crates/material` **24 passed**、`crates/render` **110 passed**、`crates/scene` **59 passed**，`game_runtime` / `py_engine` `cargo check` 通过。
 
 ### 0.4 结论摘要（TL;DR）
 
@@ -60,7 +61,7 @@ crates/render/                       ← 只负责"怎么上 GPU"
   shaders/forward_plus.wgsl    ← 采样 + 直接光照
   shaders/deferred_geometry.wgsl ← 采样 + G-Buffer 打包
   shaders/deferred_lighting.wgsl ← G-Buffer 解码 + 光照
-  src/shader_library.rs        ← 上述 WGSL 的"程序化生成"版本（feature 开关）
+  src/shader.rs               ← WESL 链接 / 变体 / 热重载（见 crates/render/SPEC-shader.md）
 
 crates/scene/
   src/gltf_material.rs ← glTF → material::Material 的转换
@@ -310,12 +311,19 @@ build_command()                                (每条 RenderCommand / 每帧)
 
 两条路径共用 [`pbr_common.wgsl`](crates/render/shaders/pbr_common.wgsl) 的 GGX / Smith / Schlick 与 `shade_light`（Cook-Torrance + Lambertian）。这是当前 Shader 组织里最干净的部分：**材质作为 uniform 输入的约定稳定，着色公式单点维护**。
 
-### 4.4 Shader 生成的双轨制
+### 4.4 Shader 组织：单一 WESL 源 + 变体
 
-- 默认：`include_str!` 拼接手写 WGSL。
-- `feature = "use-shader-framework"`：由 [`shader_library.rs`](crates/render/src/shader_library.rs#L234-L269) 程序化生成同一套结构体与函数。
-- 两条路径靠**测试**保证一致性（`MaterialUniform` 字段名/类型断言，[`shader_library.rs`](crates/render/src/shader_library.rs#L577-L900)）。
-- 风险：新增材质字段必须同时改手写 WGSL、`shader_library.rs`、`MaterialUniform`、`from_material` 四处（见附录 B）。
+> 本节已随 WESL 重构更新（原「双轨制」描述作废）：`shader_library.rs` 与手写 WGSL 的并存、
+> 以及 `use-shader-framework` feature 都已删除。着色器组织的契约见
+> [`crates/render/SPEC-shader.md`](crates/render/SPEC-shader.md)。
+
+
+- 着色器源是 `.wesl` 模块，运行期由 WESL 链接器展平成纯 WGSL；`pbr_common.wesl` 被管线
+  `import`，不再由 Rust 侧拼字符串。
+- `MaterialUniform` 现在只有两处：`common.rs` 的 Rust 结构体与 `pbr_common.wesl` 的 WGSL 声明。
+  新增材质字段的同步点从四处降到两处（另加 `from_material` 的填值）。
+- `MAX_LIGHTS` / `MAX_JOINTS` / cluster 参数由 Rust 常量注入 WESL 虚拟包 `constants`，
+  WGSL 里不再有字面量副本。
 
 ---
 
@@ -466,6 +474,11 @@ let scene_renderer = SceneRenderer::new(material::asset::default_material(&scene
 
 ## 8. 问题清单
 
+> **WESL 重构后的状态说明**：涉及「着色器生成双轨 / 字符串拼接 / `shader_library.rs`」的条目
+> （附录 A、B 与 M-21 里的对应行）已随 `crates/render/SPEC-shader.md` 描述的 WESL 方案解决——
+> 源只剩一份 `.wesl`，`MaterialUniform` 的 WGSL 声明与 Rust 结构体是唯一的两处，`MAX_*` 常量
+> 由 Rust 注入。其余条目（材质侧）状态不变。
+>
 > 优先级：**P0** 立即修复（画面明显错误/必崩）；**P1** 项目可用性阻塞；**P2** 架构债；**P3** 优化/打磨。
 
 ### M-01 [P0] 多模型/Prefab 合并时 `TextureHandle` 未偏移

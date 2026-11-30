@@ -200,6 +200,37 @@ impl ShaderVariant {
         ..Self::NONE
     };
 
+    /// 网格 → 变体：**唯一的映射点**。
+    ///
+    /// 下一个变体维度（顶点布局）就接在这里：`MeshFlags` 里已经有
+    /// `has_normals` / `has_uv0` / `has_tangents` / `has_skin`，加一维时只改这个函数与
+    /// [`ShaderVariant`]，各渲染器不需要知道新维度的存在。
+    pub fn for_mesh(flags: &crate::mesh::MeshFlags, instanced: bool) -> Self {
+        Self {
+            instanced,
+            skin: !instanced && flags.has_skin,
+            shadow: false,
+        }
+    }
+
+    /// 阴影通道用的变体：只有蒙皮与否有意义。
+    pub fn for_shadow(mesh_variant: Self) -> Self {
+        Self {
+            instanced: false,
+            skin: mesh_variant.skin,
+            shadow: mesh_variant.skin,
+        }
+    }
+
+    /// G-Buffer 几何通道用的变体（不支持实例化）。
+    pub fn for_gbuffer(mesh_variant: Self) -> Self {
+        Self {
+            instanced: false,
+            skin: mesh_variant.skin,
+            shadow: false,
+        }
+    }
+
     /// 交给 WESL 的 flag 列表；未列出的 flag 由 `Features::default()` 视为 `Disable`。
     fn features(self) -> [(&'static str, bool); 3] {
         [
@@ -528,6 +559,20 @@ pub fn create_module(
     }))
 }
 
+/// 链接并创建模块；失败即 panic —— 没有任何可用着色器时无法渲染。
+///
+/// 只在创建/重建 pipeline 时调用：热重载失败会保留上一份 pipeline，不会走到这里。
+pub fn require_module(
+    device: &wgpu::Device,
+    root: ShaderRoot,
+    variant: ShaderVariant,
+) -> wgpu::ShaderModule {
+    create_module(device, root, variant).unwrap_or_else(|err| {
+        log::error!("{err}");
+        panic!("{err}")
+    })
+}
+
 /// 当前 shader 代次。渲染器在创建 pipeline 时记下它，发现变化就重建 pipeline。
 pub fn generation() -> u64 {
     registry().generation.load(Ordering::Acquire)
@@ -741,6 +786,79 @@ mod tests {
                 panic!("{} ({variant}): failed validation: {err:?}", root.stem())
             });
         }
+    }
+
+    /// 工程目录里的 `.wesl` 是可用的真源：落盘 → 从磁盘链接 → 改一行 → 链接结果跟着变。
+    #[test]
+    fn disk_source_round_trip() {
+        let root = std::env::temp_dir().join(format!(
+            "geese-shader-test-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+
+        // 首次落盘：写满内嵌源
+        let written = ensure_shader_files(&root).expect("ensure_shader_files");
+        assert!(!written.is_empty(), "no shader files were materialised");
+        let dir = root.join("assets").join("shaders");
+
+        // 第二次调用不应覆盖（工程已接管该目录）
+        let again = ensure_shader_files(&root).expect("ensure_shader_files");
+        assert!(again.is_empty(), "second call must not overwrite project files");
+
+        let library = ShaderLibrary::new(ShaderSource::from_dir(&dir));
+        library
+            .link(ShaderRoot::PostTonemap, ShaderVariant::NONE)
+            .expect("disk source must link");
+
+        // 把工程里的一个文件改坏 → 链接失败。这正是「磁盘是真源」的证据（热重载读的就是它）。
+        std::fs::write(dir.join("post_tonemap.wesl"), "this is not wgsl").unwrap();
+        let library = ShaderLibrary::new(ShaderSource::from_dir(&dir));
+        assert!(
+            library.link(ShaderRoot::PostTonemap, ShaderVariant::NONE).is_err(),
+            "edits on disk did not reach the linker"
+        );
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// 网格 → 变体只有一个映射点，蒙皮与实例化互斥。
+    #[test]
+    fn mesh_flags_mapping() {
+        use crate::mesh::MeshFlags;
+
+        let plain = MeshFlags {
+            has_normals: true,
+            has_uv0: true,
+            has_tangents: false,
+            has_skin: false,
+        };
+        assert_eq!(ShaderVariant::for_mesh(&plain, false), ShaderVariant::NONE);
+
+        let skinned = MeshFlags {
+            has_skin: true,
+            ..plain
+        };
+        assert_eq!(ShaderVariant::for_mesh(&skinned, false), ShaderVariant::SKIN);
+        // 实例化路径不做蒙皮：变体必须是 INSTANCED
+        assert_eq!(
+            ShaderVariant::for_mesh(&skinned, true),
+            ShaderVariant::INSTANCED
+        );
+        // 阴影通道只有蒙皮与否有意义
+        assert_eq!(
+            ShaderVariant::for_shadow(ShaderVariant::SKIN),
+            ShaderVariant {
+                instanced: false,
+                skin: true,
+                shadow: true
+            }
+        );
+        assert_eq!(
+            ShaderVariant::for_shadow(ShaderVariant::INSTANCED),
+            ShaderVariant::NONE
+        );
     }
 
     /// `instanced` flag 打开才出现 storage 绑定，关闭时必须被裁掉。

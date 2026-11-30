@@ -10,12 +10,6 @@ use bytemuck::{Pod, Zeroable};
 use std::num::NonZeroU64;
 use wgpu::util::DeviceExt;
 
-const POST_TONEMAP_WGSL: &str = include_str!("../shaders/post_tonemap.wgsl");
-const POST_BLOOM_WGSL: &str = include_str!("../shaders/post_bloom.wgsl");
-const POST_SSAO_WGSL: &str = include_str!("../shaders/post_ssao.wgsl");
-const POST_SSR_WGSL: &str = include_str!("../shaders/post_ssr.wgsl");
-const POST_DOF_WGSL: &str = include_str!("../shaders/post_dof.wgsl");
-const POST_MOTION_BLUR_WGSL: &str = include_str!("../shaders/post_motion_blur.wgsl");
 
 /// 后处理管线：持 HDR 中间纹理 + ping-pong 纹理 + uniform buffer + render pipeline。
 ///
@@ -60,6 +54,66 @@ pub struct PostProcessPipeline {
     // Motion Blur
     motion_blur_pipeline: wgpu::RenderPipeline,
     motion_blur_output: wgpu::TextureView,
+
+    /// 创建当前 pipeline 时的 shader 代次（热重载时重建）
+    shader_generation: u64,
+}
+
+/// 后处理用到的着色器模块集合（热重载时整体重建）。
+struct PostShaders {
+    tonemap: wgpu::ShaderModule,
+    bloom: wgpu::ShaderModule,
+    ssao: wgpu::ShaderModule,
+    ssr: wgpu::ShaderModule,
+    dof: wgpu::ShaderModule,
+    motion_blur: wgpu::ShaderModule,
+}
+
+/// 后处理 pipeline 集合。
+struct PostPipelines {
+    tonemap: wgpu::RenderPipeline,
+    bloom_downsample: wgpu::RenderPipeline,
+    bloom_upsample: wgpu::RenderPipeline,
+    ssao: wgpu::RenderPipeline,
+    ssr: wgpu::RenderPipeline,
+    dof: wgpu::RenderPipeline,
+    motion_blur: wgpu::RenderPipeline,
+}
+
+fn load_post_shaders(device: &wgpu::Device) -> PostShaders {
+    use crate::shader::{require_module, ShaderRoot, ShaderVariant};
+    PostShaders {
+        tonemap: require_module(device, ShaderRoot::PostTonemap, ShaderVariant::NONE),
+        bloom: require_module(device, ShaderRoot::PostBloom, ShaderVariant::NONE),
+        ssao: require_module(device, ShaderRoot::PostSsao, ShaderVariant::NONE),
+        ssr: require_module(device, ShaderRoot::PostSsr, ShaderVariant::NONE),
+        dof: require_module(device, ShaderRoot::PostDof, ShaderVariant::NONE),
+        motion_blur: require_module(device, ShaderRoot::PostMotionBlur, ShaderVariant::NONE),
+    }
+}
+
+fn build_post_pipelines(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    shaders: &PostShaders,
+    color_format: wgpu::TextureFormat,
+    hdr_format: wgpu::TextureFormat,
+) -> PostPipelines {
+    PostPipelines {
+        tonemap: create_post_pipeline(device, layout, &shaders.tonemap, "fs_tonemap", color_format),
+        bloom_downsample: create_post_pipeline(
+            device, layout, &shaders.bloom, "fs_bloom_downsample", hdr_format,
+        ),
+        bloom_upsample: create_post_pipeline(
+            device, layout, &shaders.bloom, "fs_bloom_upsample", hdr_format,
+        ),
+        ssao: create_post_pipeline(device, layout, &shaders.ssao, "fs_ssao", hdr_format),
+        ssr: create_post_pipeline(device, layout, &shaders.ssr, "fs_ssr", hdr_format),
+        dof: create_post_pipeline(device, layout, &shaders.dof, "fs_dof", hdr_format),
+        motion_blur: create_post_pipeline(
+            device, layout, &shaders.motion_blur, "fs_motion_blur", hdr_format,
+        ),
+    }
 }
 
 /// Uniform data matching WGSL `PostUniformData` (std140-compatible).
@@ -182,80 +236,17 @@ impl PostProcessPipeline {
             push_constant_ranges: &[],
         });
 
-        let tonemap_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("post tonemap shader"),
-            source: wgpu::ShaderSource::Wgsl(POST_TONEMAP_WGSL.into()),
-        });
-        let bloom_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("post bloom shader"),
-            source: wgpu::ShaderSource::Wgsl(POST_BLOOM_WGSL.into()),
-        });
-        let ssao_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("post ssao shader"),
-            source: wgpu::ShaderSource::Wgsl(POST_SSAO_WGSL.into()),
-        });
-        let ssr_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("post ssr shader"),
-            source: wgpu::ShaderSource::Wgsl(POST_SSR_WGSL.into()),
-        });
-        let dof_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("post dof shader"),
-            source: wgpu::ShaderSource::Wgsl(POST_DOF_WGSL.into()),
-        });
-        let motion_blur_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("post motion blur shader"),
-            source: wgpu::ShaderSource::Wgsl(POST_MOTION_BLUR_WGSL.into()),
-        });
+        // 六个后处理 pass 的着色器都走 WESL 链接（见 crate::shader）
+        let shaders = load_post_shaders(device);
 
-        let tonemap_pipeline = create_post_pipeline(
-            device,
-            &pipeline_layout,
-            &tonemap_shader,
-            "fs_tonemap",
-            color_format,
-        );
-        let bloom_downsample_pipeline = create_post_pipeline(
-            device,
-            &pipeline_layout,
-            &bloom_shader,
-            "fs_bloom_downsample",
-            hdr_format,
-        );
-        let bloom_upsample_pipeline = create_post_pipeline(
-            device,
-            &pipeline_layout,
-            &bloom_shader,
-            "fs_bloom_upsample",
-            hdr_format,
-        );
-        let ssao_pipeline = create_post_pipeline(
-            device,
-            &pipeline_layout,
-            &ssao_shader,
-            "fs_ssao",
-            hdr_format,
-        );
-        let ssr_pipeline = create_post_pipeline(
-            device,
-            &pipeline_layout,
-            &ssr_shader,
-            "fs_ssr",
-            hdr_format,
-        );
-        let dof_pipeline = create_post_pipeline(
-            device,
-            &pipeline_layout,
-            &dof_shader,
-            "fs_dof",
-            hdr_format,
-        );
-        let motion_blur_pipeline = create_post_pipeline(
-            device,
-            &pipeline_layout,
-            &motion_blur_shader,
-            "fs_motion_blur",
-            hdr_format,
-        );
+        let pipelines = build_post_pipelines(device, &pipeline_layout, &shaders, color_format, hdr_format);
+        let tonemap_pipeline = pipelines.tonemap;
+        let bloom_downsample_pipeline = pipelines.bloom_downsample;
+        let bloom_upsample_pipeline = pipelines.bloom_upsample;
+        let ssao_pipeline = pipelines.ssao;
+        let ssr_pipeline = pipelines.ssr;
+        let dof_pipeline = pipelines.dof;
+        let motion_blur_pipeline = pipelines.motion_blur;
 
         // ---- initial bind groups ----
         let bloom_downsample_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -306,6 +297,7 @@ impl PostProcessPipeline {
         let _ = queue; // queue not needed at creation time (no data upload)
 
         Self {
+            shader_generation: crate::shader::generation(),
             color_format,
             width,
             height,
@@ -400,6 +392,35 @@ impl PostProcessPipeline {
     }
 
     /// 更新 uniform buffer。
+    /// 着色器代次变化后重建全部后处理 pipeline（纹理、bind group、uniform 保持不变）。
+    fn rebuild_if_stale(&mut self, device: &wgpu::Device) {
+        if self.shader_generation == crate::shader::generation() {
+            return;
+        }
+        log::info!("[render] post pipelines rebuilt for new shader generation");
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("post pipeline layout"),
+            bind_group_layouts: &[&self.bind_group_layout],
+            push_constant_ranges: &[],
+        });
+        let shaders = load_post_shaders(device);
+        let pipelines = build_post_pipelines(
+            device,
+            &layout,
+            &shaders,
+            self.color_format,
+            wgpu::TextureFormat::Rgba16Float,
+        );
+        self.tonemap_pipeline = pipelines.tonemap;
+        self.bloom_downsample_pipeline = pipelines.bloom_downsample;
+        self.bloom_upsample_pipeline = pipelines.bloom_upsample;
+        self.ssao_pipeline = pipelines.ssao;
+        self.ssr_pipeline = pipelines.ssr;
+        self.dof_pipeline = pipelines.dof;
+        self.motion_blur_pipeline = pipelines.motion_blur;
+        self.shader_generation = crate::shader::generation();
+    }
+
     pub fn update_uniform(&self, queue: &wgpu::Queue, uniform: &PostUniform) {
         let data = PostUniformData::from(*uniform);
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&data));
@@ -412,7 +433,7 @@ impl PostProcessPipeline {
     ///
     /// 效果链顺序: SSAO → SSR → DoF → MotionBlur → Bloom → Tonemap
     pub fn process(
-        &self,
+        &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
@@ -420,6 +441,8 @@ impl PostProcessPipeline {
         output_view: &wgpu::TextureView,
         uniform: &PostUniform,
     ) {
+        self.rebuild_if_stale(device);
+
         self.update_uniform(queue, uniform);
 
         let mask = EffectMask::from_bits_truncate(uniform.frame[3].to_bits());

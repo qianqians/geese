@@ -17,9 +17,6 @@ use wgpu::util::DeviceExt;
 
 use crate::ibl::{IblBaker, IblConfig, IblResources, SkyboxKind};
 
-const IBL_BRDF_LUT_WGSL: &str = include_str!("../shaders/ibl_brdf_lut.wgsl");
-const IBL_IRRADIANCE_WGSL: &str = include_str!("../shaders/ibl_irradiance.wgsl");
-
 /// 烘焙得到的 GPU 纹理资源。
 pub struct BakedIblTextures {
     pub irradiance: wgpu::TextureView,
@@ -120,10 +117,11 @@ impl<'a> WgpuIblBaker<'a> {
                 ],
             });
 
-        let brdf_lut_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("ibl brdf lut shader"),
-            source: wgpu::ShaderSource::Wgsl(IBL_BRDF_LUT_WGSL.into()),
-        });
+        let brdf_lut_shader = crate::shader::require_module(
+            device,
+            crate::shader::ShaderRoot::IblBrdfLut,
+            crate::shader::ShaderVariant::NONE,
+        );
 
         let brdf_lut_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -170,10 +168,11 @@ impl<'a> WgpuIblBaker<'a> {
                 ],
             });
 
-        let irradiance_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("ibl irradiance shader"),
-            source: wgpu::ShaderSource::Wgsl(IBL_IRRADIANCE_WGSL.into()),
-        });
+        let irradiance_shader = crate::shader::require_module(
+            device,
+            crate::shader::ShaderRoot::IblIrradiance,
+            crate::shader::ShaderVariant::NONE,
+        );
 
         let irradiance_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {

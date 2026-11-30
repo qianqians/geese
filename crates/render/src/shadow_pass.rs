@@ -6,16 +6,16 @@
 //! 复用 `compute_cascade_splits()` + `compute_atlas_layout()`（shadow.rs 已有）。
 //! Shadow atlas 使用独立 bind group（group 0），不修改 ForwardPlusPipeline 的 bind group layout。
 
+use std::collections::HashMap;
 use std::num::NonZeroU64;
 
 use bytemuck::{Pod, Zeroable};
 
 use crate::common::{GpuResourceCache, GpuVertex, WgpuRenderCommand};
+use crate::shader::{ShaderRoot, ShaderVariant};
 use crate::shadow::{
     compute_atlas_layout, CsmUniform, ShadowAtlas, MAX_CASCADES, CascadeConfig,
 };
-
-const SHADOW_DEPTH_WGSL: &str = include_str!("../shaders/shadow_depth.wgsl");
 
 /// 单 cascade 的 VP 矩阵（std140 对齐：64 bytes）。
 #[repr(C)]
@@ -136,7 +136,11 @@ impl WgpuShadowAtlas {
 /// 逐 cascade 设置 viewport + VP uniform，渲染所有 shadow casters 到 atlas 对应区域。
 /// 复用 ForwardPlusPipeline 的 object bind group（group 1）和 mesh buffers。
 pub struct ShadowPass {
-    pipeline: wgpu::RenderPipeline,
+    /// 按变体分派：base（不做蒙皮）/ `shadow`（蒙皮）。
+    pipelines: HashMap<ShaderVariant, wgpu::RenderPipeline>,
+    pipeline_layout: wgpu::PipelineLayout,
+    /// 创建当前 pipeline 时的 shader 代次
+    shader_generation: u64,
     /// Per-cascade VP uniform buffer（动态偏移，64 bytes × MAX_CASCADES）
     vp_buffer: wgpu::Buffer,
     /// Shadow VP bind group（group 0，动态偏移）
@@ -202,48 +206,18 @@ impl ShadowPass {
             }],
         });
 
-        // ---- shader + pipeline ----
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("shadow depth shader"),
-            source: wgpu::ShaderSource::Wgsl(SHADOW_DEPTH_WGSL.into()),
-        });
-
+        // ---- pipeline layout + 基础变体 pipeline ----
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("shadow pipeline layout"),
             bind_group_layouts: &[&bind_group_layout, object_bind_group_layout],
             push_constant_ranges: &[],
         });
 
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("shadow depth pipeline"),
-            layout: Some(&pipeline_layout),
-            cache: None,
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: "vs_main",
-                buffers: &[GpuVertex::layout()],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: None, // depth-only, no fragment
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: Some(wgpu::Face::Front), // Reversed culling for shadow maps
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: true,
-                depth_compare: wgpu::CompareFunction::LessEqual,
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState {
-                    constant: config.depth_bias as i32,
-                    slope_scale: 1.5,
-                    clamp: 0.0,
-                },
-            }),
-            multisample: wgpu::MultisampleState::default(),
-            multiview: None,
-        });
+        let mut pipelines = HashMap::new();
+        pipelines.insert(
+            ShaderVariant::NONE,
+            build_shadow_pipeline(device, &pipeline_layout, config, ShaderVariant::NONE),
+        );
 
         let atlas_layout = compute_atlas_layout(
             config.count.clamp(1, MAX_CASCADES),
@@ -251,13 +225,45 @@ impl ShadowPass {
         );
 
         Self {
-            pipeline,
+            pipelines,
+            pipeline_layout,
+            shader_generation: crate::shader::generation(),
             vp_buffer,
             bind_group,
             bind_group_layout,
             config: config.clone(),
             atlas_layout,
         }
+    }
+
+    /// 着色器代次变化后重建 pipeline（蒙皮阴影变体按需创建）。
+    pub fn rebuild_if_stale(&mut self, device: &wgpu::Device) {
+        if self.shader_generation == crate::shader::generation() {
+            return;
+        }
+        log::info!("[render] shadow pass pipelines rebuilt for new shader generation");
+        self.pipelines.clear();
+        self.shader_generation = crate::shader::generation();
+        let pipeline = build_shadow_pipeline(
+            device,
+            &self.pipeline_layout,
+            &self.config,
+            ShaderVariant::NONE,
+        );
+        self.pipelines.insert(ShaderVariant::NONE, pipeline);
+    }
+
+    /// 需要蒙皮阴影时创建 `shadow` 变体的 pipeline（惰性，避免无蒙皮场景多编一份 shader）。
+    pub fn ensure_skin_variant(&mut self, device: &wgpu::Device, needed: bool) {
+        let variant = ShaderVariant {
+            shadow: true,
+            ..ShaderVariant::NONE
+        };
+        if !needed || self.pipelines.contains_key(&variant) {
+            return;
+        }
+        let pipeline = build_shadow_pipeline(device, &self.pipeline_layout, &self.config, variant);
+        self.pipelines.insert(variant, pipeline);
     }
 
     /// 返回 shadow VP bind group layout（用于创建额外 bind groups）。
@@ -310,8 +316,6 @@ impl ShadowPass {
             occlusion_query_set: None,
         });
 
-        pass.set_pipeline(&self.pipeline);
-
         let vp_size = std::mem::size_of::<CascadeVp>() as u32;
         for (cascade_idx, rect) in self.atlas_layout.iter().enumerate() {
             pass.set_viewport(
@@ -324,11 +328,20 @@ impl ShadowPass {
             );
             pass.set_bind_group(0, &self.bind_group, &[(cascade_idx as u32) * vp_size]);
 
+            let mut active_variant: Option<ShaderVariant> = None;
             for command in commands {
                 let mesh = match cache.mesh_buffers.get(&command.mesh_key) {
                     Some(m) => m,
                     None => continue,
                 };
+                // 蒙皮网格走 `shadow` 变体（真实动画姿势）；其余走 base。
+                let variant = ShaderVariant::for_shadow(command.variant);
+                if active_variant != Some(variant) {
+                    if let Some(pipeline) = self.pipelines.get(&variant) {
+                        pass.set_pipeline(pipeline);
+                        active_variant = Some(variant);
+                    }
+                }
                 pass.set_bind_group(1, &command.object_bind_group, &[]);
                 pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
                 pass.set_index_buffer(
@@ -339,6 +352,46 @@ impl ShadowPass {
             }
         }
     }
+}
+
+/// 构建一条 shadow depth pipeline。`shadow` 变体额外读取蒙皮数据。
+fn build_shadow_pipeline(
+    device: &wgpu::Device,
+    pipeline_layout: &wgpu::PipelineLayout,
+    config: &CascadeConfig,
+    variant: ShaderVariant,
+) -> wgpu::RenderPipeline {
+    let shader = crate::shader::require_module(device, ShaderRoot::ShadowDepth, variant);
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("shadow depth pipeline"),
+        layout: Some(pipeline_layout),
+        cache: None,
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: "vs_main",
+            buffers: &[GpuVertex::layout()],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        },
+        fragment: None, // depth-only, no fragment
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            cull_mode: Some(wgpu::Face::Front), // Reversed culling for shadow maps
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_write_enabled: true,
+            depth_compare: wgpu::CompareFunction::LessEqual,
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState {
+                constant: config.depth_bias as i32,
+                slope_scale: 1.5,
+                clamp: 0.0,
+            },
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        multiview: None,
+    })
 }
 
 #[cfg(test)]

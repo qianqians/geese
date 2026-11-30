@@ -25,6 +25,7 @@ impl From<config::ConfigRenderingPath> for RenderingPath {
 }
 
 /// 渲染管线统一构造参数。
+#[derive(Clone, Copy, Debug)]
 pub struct ScenePipelineDescriptor {
     pub rendering_path: RenderingPath,
     pub color_format: wgpu::TextureFormat,

@@ -15,7 +15,9 @@ pub struct GBufferViews<'a> {
 ///
 /// 将场景 mesh 渲染到 G-Buffer（base color + normal + emissive + depth）。
 pub struct DeferredGeometryNode<'a> {
-    pub geometry_pipeline: &'a wgpu::RenderPipeline,
+    /// 按着色器变体分派的几何 pipeline（base / skin）
+    pub geometry_pipelines:
+        &'a std::collections::HashMap<crate::shader::ShaderVariant, wgpu::RenderPipeline>,
     pub geometry_frame_bind_group: &'a wgpu::BindGroup,
     pub commands: &'a [WgpuRenderCommand],
     pub cache: &'a GpuResourceCache,
@@ -82,14 +84,21 @@ impl<'a> RenderPassNode<'a> for DeferredGeometryNode<'a> {
             occlusion_query_set: None,
         });
 
-        pass.set_pipeline(self.geometry_pipeline);
         pass.set_bind_group(0, self.geometry_frame_bind_group, &[]);
+        let mut active_variant: Option<crate::shader::ShaderVariant> = None;
 
         for command in self.commands {
             let mesh = match self.cache.mesh_buffers.get(&command.mesh_key) {
                 Some(m) => m,
                 None => continue,
             };
+            let variant = crate::shader::ShaderVariant::for_gbuffer(command.variant);
+            if active_variant != Some(variant) {
+                if let Some(pipeline) = self.geometry_pipelines.get(&variant) {
+                    pass.set_pipeline(pipeline);
+                    active_variant = Some(variant);
+                }
+            }
             pass.set_bind_group(1, &command.material_bind_group, &[]);
             pass.set_bind_group(2, &command.object_bind_group, &[]);
             pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));

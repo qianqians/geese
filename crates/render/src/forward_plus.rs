@@ -1,6 +1,9 @@
+use std::collections::HashMap;
+
 use wgpu::util::DeviceExt;
 
 use crate::cluster::{ClusterUniform, TOTAL_CLUSTERS};
+use crate::shader::{ShaderRoot, ShaderVariant};
 use crate::common::{
     compute_mesh_key, create_sampler, identity_matrix, joint_uniforms, upload_texture,
     CameraUniform, CachedEntityResources, CachedMeshBuffers, CachedTexture, DefaultTextures,
@@ -16,7 +19,6 @@ use crate::{MaterialLibrary, RenderQueue};
 #[cfg(feature = "profiling")]
 use crate::profiler::GpuProfiler;
 
-#[cfg(feature = "instancing")]
 use crate::common::InstanceData;
 
 const CLUSTER_BITMASK_SIZE: u64 = (TOTAL_CLUSTERS as u64) * 4;
@@ -39,20 +41,25 @@ pub struct ForwardPlusPipeline {
     material_bind_group_layout: wgpu::BindGroupLayout,
     object_bind_group_layout: wgpu::BindGroupLayout,
 
-    forward_pipeline: wgpu::RenderPipeline,
+    /// 常规变体的 pipeline layout（group 2 = `Object` uniform）
+    pipeline_layout: wgpu::PipelineLayout,
+    /// 实例化变体的 pipeline layout（group 2 = instance storage buffer）
+    instanced_pipeline_layout: wgpu::PipelineLayout,
+    culling_pipeline_layout: wgpu::PipelineLayout,
+
+    /// 构造参数，供着色器热重载时重建 pipeline
+    descriptor: ScenePipelineDescriptor,
+    /// 创建当前 pipeline 时的 [`crate::shader::generation`]；不一致就重建
+    shader_generation: u64,
+    /// 按着色器变体惰性创建的渲染 pipeline（base / instanced / skin）
+    pipelines: HashMap<ShaderVariant, wgpu::RenderPipeline>,
     culling_pipeline: wgpu::ComputePipeline,
 
-    /// Instanced 渲染管线（feature = "instancing" 时启用）
-    #[cfg(feature = "instancing")]
-    instanced_pipeline: wgpu::RenderPipeline,
-    /// 实例数据 buffer，每帧重建
-    #[cfg(feature = "instancing")]
+    /// 实例数据 buffer（每帧重写）
     instance_buffer: wgpu::Buffer,
     /// Instance bind group（绑定 instance buffer 到 group 2）
-    #[cfg(feature = "instancing")]
     instance_bind_group: wgpu::BindGroup,
     /// Instance bind group layout
-    #[cfg(feature = "instancing")]
     #[allow(dead_code)]
     instance_bind_group_layout: wgpu::BindGroupLayout,
 
@@ -82,18 +89,13 @@ impl ForwardPlusPipeline {
     ) -> Self {
         debug_assert_eq!(descriptor.rendering_path, RenderingPath::ForwardPlus);
 
-        // ---- shader 生成 ----
-        let forward_src = crate::shader_library::generate_forward_plus_wgsl();
-        let culling_src = crate::shader_library::generate_cluster_culling_wgsl();
-
-        let forward_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("forward_plus shader"),
-            source: wgpu::ShaderSource::Wgsl(forward_src.into()),
-        });
-        let culling_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("cluster_culling shader"),
-            source: wgpu::ShaderSource::Wgsl(culling_src.into()),
-        });
+        // ---- shader 模块（WESL 链接，见 crate::shader）----
+        let forward_shader =
+            crate::shader::require_module(device, ShaderRoot::ForwardPlus, ShaderVariant::NONE);
+        let instanced_shader =
+            crate::shader::require_module(device, ShaderRoot::ForwardPlus, ShaderVariant::INSTANCED);
+        let culling_shader =
+            crate::shader::require_module(device, ShaderRoot::ClusterCulling, ShaderVariant::NONE);
 
         // ---- frame bind group layout (group 0) ----
         let frame_bind_group_layout =
@@ -121,7 +123,14 @@ impl ForwardPlusPipeline {
                 entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT)],
             });
 
-        // ---- 渲染 pipeline ----
+        // ---- 渲染 pipeline（按变体懒建，见 pipeline_for）----
+        let vertex_buffers = [GpuVertex::layout()];
+        let color_targets = [Some(wgpu::ColorTargetState {
+            format: descriptor.color_format,
+            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+            write_mask: wgpu::ColorWrites::ALL,
+        })];
+
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("forward+ pipeline layout"),
             bind_group_layouts: &[
@@ -132,151 +141,75 @@ impl ForwardPlusPipeline {
             push_constant_ranges: &[],
         });
 
-        let vertex_buffers = [GpuVertex::layout()];
-        let color_targets = [Some(wgpu::ColorTargetState {
-            format: descriptor.color_format,
-            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-            write_mask: wgpu::ColorWrites::ALL,
-        })];
-
-        let forward_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("forward+ pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &forward_shader,
-                entry_point: "vs_main",
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &vertex_buffers,
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                strip_index_format: None,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: None,
-                polygon_mode: wgpu::PolygonMode::Fill,
-                unclipped_depth: false,
-                conservative: false,
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: descriptor.depth_format,
-                depth_write_enabled: true,
-                depth_compare: wgpu::CompareFunction::Less,
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState {
-                count: descriptor.sample_count,
-                mask: !0,
-                alpha_to_coverage_enabled: false,
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &forward_shader,
-                entry_point: "fs_main",
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &color_targets,
-            }),
-            multiview: None,
-            cache: None,
-        });
-
-        // ---- instanced 渲染 pipeline ----
-        #[cfg(feature = "instancing")]
-        let (instanced_pipeline, instance_bind_group_layout, instance_buffer, instance_bind_group) = {
-            let instanced_src = crate::shader_library::generate_forward_plus_instanced_wgsl();
-            let instanced_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("forward+ instanced shader"),
-                source: wgpu::ShaderSource::Wgsl(instanced_src.into()),
-            });
-
-            // Group 2 for instances: storage buffer (read-only)
-            let instance_layout =
-                device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                    label: Some("forward+ instance bind group layout"),
-                    entries: &[wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::VERTEX,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: true },
-                            has_dynamic_offset: false,
-                            min_binding_size: std::num::NonZeroU64::new(
-                                std::mem::size_of::<InstanceData>() as u64,
-                            ),
-                        },
-                        count: None,
-                    }],
-                });
-
-            let instanced_pipeline_layout =
-                device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                    label: Some("forward+ instanced pipeline layout"),
-                    bind_group_layouts: &[
-                        &frame_bind_group_layout,
-                        &material_bind_group_layout,
-                        &instance_layout,
-                    ],
-                    push_constant_ranges: &[],
-                });
-
-            let instanced_pipeline =
-                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some("forward+ instanced pipeline"),
-                    layout: Some(&instanced_pipeline_layout),
-                    vertex: wgpu::VertexState {
-                        module: &instanced_shader,
-                        entry_point: "vs_main_instanced",
-                        compilation_options: wgpu::PipelineCompilationOptions::default(),
-                        buffers: &vertex_buffers,
-                    },
-                    primitive: wgpu::PrimitiveState {
-                        topology: wgpu::PrimitiveTopology::TriangleList,
-                        strip_index_format: None,
-                        front_face: wgpu::FrontFace::Ccw,
-                        cull_mode: None,
-                        polygon_mode: wgpu::PolygonMode::Fill,
-                        unclipped_depth: false,
-                        conservative: false,
-                    },
-                    depth_stencil: Some(wgpu::DepthStencilState {
-                        format: descriptor.depth_format,
-                        depth_write_enabled: true,
-                        depth_compare: wgpu::CompareFunction::Less,
-                        stencil: wgpu::StencilState::default(),
-                        bias: wgpu::DepthBiasState::default(),
-                    }),
-                    multisample: wgpu::MultisampleState {
-                        count: descriptor.sample_count,
-                        mask: !0,
-                        alpha_to_coverage_enabled: false,
-                    },
-                    fragment: Some(wgpu::FragmentState {
-                        module: &instanced_shader,
-                        entry_point: "fs_main",
-                        compilation_options: wgpu::PipelineCompilationOptions::default(),
-                        targets: &color_targets,
-                    }),
-                    multiview: None,
-                    cache: None,
-                });
-
-            // 预分配 instance buffer（可容纳 1024 个实例）
-            let max_instances: u64 = 1024;
-            let instance_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("forward+ instance buffer"),
-                size: max_instances * std::mem::size_of::<InstanceData>() as u64,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            let instance_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("forward+ instance bind group"),
-                layout: &instance_layout,
-                entries: &[wgpu::BindGroupEntry {
+        // ---- 实例化变体的 group 2：instance storage buffer ----
+        let instance_bind_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("forward+ instance bind group layout"),
+                entries: &[wgpu::BindGroupLayoutEntry {
                     binding: 0,
-                    resource: instance_buf.as_entire_binding(),
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: std::num::NonZeroU64::new(
+                            std::mem::size_of::<InstanceData>() as u64,
+                        ),
+                    },
+                    count: None,
                 }],
             });
 
-            (instanced_pipeline, instance_layout, instance_buf, instance_bg)
-        };
+        let instanced_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("forward+ instanced pipeline layout"),
+                bind_group_layouts: &[
+                    &frame_bind_group_layout,
+                    &material_bind_group_layout,
+                    &instance_bind_group_layout,
+                ],
+                push_constant_ranges: &[],
+            });
+
+        let mut pipelines = HashMap::new();
+        pipelines.insert(
+            ShaderVariant::NONE,
+            build_forward_pipeline(
+                device,
+                &pipeline_layout,
+                &forward_shader,
+                descriptor,
+                &color_targets,
+                &vertex_buffers,
+            ),
+        );
+        pipelines.insert(
+            ShaderVariant::INSTANCED,
+            build_forward_pipeline(
+                device,
+                &instanced_pipeline_layout,
+                &instanced_shader,
+                descriptor,
+                &color_targets,
+                &vertex_buffers,
+            ),
+        );
+
+        // 预分配 instance buffer（可容纳 1024 个实例）
+        let max_instances: u64 = 1024;
+        let instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("forward+ instance buffer"),
+            size: max_instances * std::mem::size_of::<InstanceData>() as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let instance_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("forward+ instance bind group"),
+            layout: &instance_bind_group_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: instance_buffer.as_entire_binding(),
+            }],
+        });
 
         // ---- compute pipeline (cluster culling) ----
         let culling_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -387,8 +320,16 @@ impl ForwardPlusPipeline {
             culling_bind_group,
             material_bind_group_layout,
             object_bind_group_layout,
-            forward_pipeline,
+            pipeline_layout,
+            instanced_pipeline_layout,
+            culling_pipeline_layout,
+            descriptor: *descriptor,
+            shader_generation: crate::shader::generation(),
+            pipelines,
             culling_pipeline,
+            instance_buffer,
+            instance_bind_group,
+            instance_bind_group_layout,
             default_textures,
             prepared: WgpuRenderQueue::default(),
             cache: GpuResourceCache::new(),
@@ -397,15 +338,6 @@ impl ForwardPlusPipeline {
 
             #[cfg(feature = "profiling")]
             profiler: GpuProfiler::new(device, 16),
-
-            #[cfg(feature = "instancing")]
-            instanced_pipeline,
-            #[cfg(feature = "instancing")]
-            instance_buffer,
-            #[cfg(feature = "instancing")]
-            instance_bind_group,
-            #[cfg(feature = "instancing")]
-            instance_bind_group_layout,
 
             cluster_width: descriptor.width.max(1),
             cluster_height: descriptor.height.max(1),
@@ -500,13 +432,10 @@ impl ForwardPlusPipeline {
             Some((
                 "forward_main",
                 Box::new(ForwardRenderNode {
-                    forward_pipeline: &self.forward_pipeline,
+                    pipelines: &self.pipelines,
                     frame_bind_group: &self.frame_bind_group,
                     commands: &self.prepared.commands,
                     cache: &self.cache,
-                    #[cfg(feature = "instancing")]
-                    instanced_pipeline: &self.instanced_pipeline,
-                    #[cfg(feature = "instancing")]
                     instance_bind_group: &self.instance_bind_group,
                 }) as Box<dyn crate::graph::RenderPassNode<'a> + 'a>,
                 forward_deps,
@@ -517,6 +446,57 @@ impl ForwardPlusPipeline {
         .collect();
 
         compile_graph(passes).expect("forward+ graph compile")
+    }
+}
+
+impl ForwardPlusPipeline {
+    /// 取（必要时创建）某个着色器变体的 pipeline。
+    fn pipeline_for(&mut self, device: &wgpu::Device, variant: ShaderVariant) -> () {
+        if self.pipelines.contains_key(&variant) {
+            return;
+        }
+        let module = crate::shader::require_module(device, ShaderRoot::ForwardPlus, variant);
+        let layout = if variant.instanced {
+            &self.instanced_pipeline_layout
+        } else {
+            &self.pipeline_layout
+        };
+        let color_targets = [Some(wgpu::ColorTargetState {
+            format: self.descriptor.color_format,
+            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+            write_mask: wgpu::ColorWrites::ALL,
+        })];
+        let vertex_buffers = [GpuVertex::layout()];
+        let pipeline = build_forward_pipeline(
+            device,
+            layout,
+            &module,
+            &self.descriptor,
+            &color_targets,
+            &vertex_buffers,
+        );
+        self.pipelines.insert(variant, pipeline);
+    }
+
+    /// 着色器代次变化后重建全部 pipeline（GPU 资源缓存保留，下一帧照常绘制）。
+    fn rebuild_pipelines(&mut self, device: &wgpu::Device) {
+        log::info!("[render] forward+ pipelines rebuilt for new shader generation");
+        self.pipelines.clear();
+
+        let culling_shader =
+            crate::shader::require_module(device, ShaderRoot::ClusterCulling, ShaderVariant::NONE);
+        self.culling_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("cluster culling pipeline"),
+            layout: Some(&self.culling_pipeline_layout),
+            module: &culling_shader,
+            entry_point: "cs_main",
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+
+        self.shader_generation = crate::shader::generation();
+        self.pipeline_for(device, ShaderVariant::NONE);
+        self.pipeline_for(device, ShaderVariant::INSTANCED);
     }
 }
 
@@ -585,6 +565,11 @@ impl ScenePipeline for ForwardPlusPipeline {
         materials: &MaterialLibrary,
         render_queue: &RenderQueue<'_>,
     ) {
+        // 着色器热重载：代次变了就重建 pipeline（保留 GPU 资源缓存）
+        if self.shader_generation != crate::shader::generation() {
+            self.rebuild_pipelines(device);
+        }
+
         let mut commands: Vec<WgpuRenderCommand> = render_queue
             .commands
             .iter()
@@ -603,9 +588,18 @@ impl ScenePipeline for ForwardPlusPipeline {
             .collect();
 
         // ---- GPU Instancing: 按 mesh_key 分组连续的相同 mesh 命令 ----
-        #[cfg(feature = "instancing")]
-        {
-            commands = group_instanced_commands(commands, &self.instance_buffer, queue);
+        commands = group_instanced_commands(commands, &self.instance_buffer, queue);
+
+        // 为本帧出现的变体预建 pipeline（失败在 render 时也不会再链接着色器）
+        for command in &commands {
+            self.pipeline_for(device, command.variant);
+        }
+
+        // 阴影通道：热重载重建 + 需要时补建蒙皮阴影变体
+        let has_skin = commands.iter().any(|command| command.variant.skin);
+        if let Some(shadow_pass) = &mut self.shadow_pass {
+            shadow_pass.rebuild_if_stale(device);
+            shadow_pass.ensure_skin_variant(device, has_skin);
         }
 
         self.prepared = WgpuRenderQueue { commands };
@@ -707,32 +701,41 @@ impl ScenePipeline for ForwardPlusPipeline {
                 occlusion_query_set: None,
             });
 
-            pass.set_pipeline(&self.forward_pipeline);
             pass.set_bind_group(0, &self.frame_bind_group, &[]);
+            let mut active_variant: Option<ShaderVariant> = None;
             for command in &self.prepared.commands {
                 let mesh = match self.cache.mesh_buffers.get(&command.mesh_key) {
                     Some(m) => m,
                     None => continue,
                 };
+                let pipeline = self
+                    .pipelines
+                    .get(&command.variant)
+                    .or_else(|| self.pipelines.get(&ShaderVariant::NONE));
+                let Some(pipeline) = pipeline else { continue };
+                if active_variant != Some(command.variant) {
+                    pass.set_pipeline(pipeline);
+                    active_variant = Some(command.variant);
+                }
+
+                // group(2) 必须逐命令设置：非实例化时是 per-entity 的 Object uniform
+                pass.set_bind_group(
+                    2,
+                    if command.variant.instanced {
+                        &self.instance_bind_group
+                    } else {
+                        &command.object_bind_group
+                    },
+                    &[],
+                );
                 pass.set_bind_group(1, &command.material_bind_group, &[]);
                 pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
                 pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-
-                // Instanced path: 当 instance_count > 1 时使用 instanced pipeline
-                #[cfg(feature = "instancing")]
-                {
-                    if command.instance_count > 1 {
-                        pass.set_pipeline(&self.instanced_pipeline);
-                        pass.set_bind_group(2, &self.instance_bind_group, &[]);
-                        pass.draw_indexed(0..command.index_count, 0, 0..command.instance_count);
-                        pass.set_pipeline(&self.forward_pipeline);
-                        continue;
-                    }
-                }
-
-                // Regular path: 单实例，使用 Object uniform
-                pass.set_bind_group(2, &command.object_bind_group, &[]);
-                pass.draw_indexed(0..command.index_count, 0, 0..1);
+                pass.draw_indexed(
+                    0..command.index_count,
+                    0,
+                    0..command.instance_count.max(1),
+                );
             }
         }
 
@@ -740,6 +743,57 @@ impl ScenePipeline for ForwardPlusPipeline {
         #[cfg(feature = "profiling")]
         self.profiler.end_frame(encoder, _device);
     }
+}
+
+/// 构建一条 forward+ 渲染 pipeline。变体差异只体现在 layout（group 2 的绑定类型）与
+/// 着色器模块上，其余状态一致。
+fn build_forward_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    module: &wgpu::ShaderModule,
+    descriptor: &ScenePipelineDescriptor,
+    color_targets: &[Option<wgpu::ColorTargetState>],
+    vertex_buffers: &[wgpu::VertexBufferLayout<'static>],
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("forward+ pipeline"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module,
+            entry_point: "vs_main",
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: vertex_buffers,
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            strip_index_format: None,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: None,
+            polygon_mode: wgpu::PolygonMode::Fill,
+            unclipped_depth: false,
+            conservative: false,
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: descriptor.depth_format,
+            depth_write_enabled: true,
+            depth_compare: wgpu::CompareFunction::Less,
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState {
+            count: descriptor.sample_count,
+            mask: !0,
+            alpha_to_coverage_enabled: false,
+        },
+        fragment: Some(wgpu::FragmentState {
+            module,
+            entry_point: "fs_main",
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: color_targets,
+        }),
+        multiview: None,
+        cache: None,
+    })
 }
 
 // -------- helper: bind group layout entries --------
@@ -1107,18 +1161,15 @@ pub(crate) fn build_command(
         material_bind_group,
         object_bind_group,
         model_matrix: command.model_matrix,
-        #[cfg(feature = "instancing")]
         instance_count: 1,
-        #[cfg(feature = "instancing")]
         instance_models: vec![command.model_matrix],
+        variant: ShaderVariant::for_mesh(&command.mesh.flags, false),
     }
 }
 
 // -------- GPU Instancing: 分组连续的相同 mesh 命令，合并实例数据 --------
 
 /// 按 `mesh_key` 分组连续的命令，将同 mesh 的多个绘制合并为一次 instanced draw。
-/// 仅当 `instancing` feature 启用时编译。
-#[cfg(feature = "instancing")]
 fn group_instanced_commands(
     mut commands: Vec<WgpuRenderCommand>,
     instance_buffer: &wgpu::Buffer,
@@ -1151,6 +1202,8 @@ fn group_instanced_commands(
             }
             base.instance_count = models.len() as u32;
             base.instance_models = models;
+            // 实例化路径不做蒙皮，变体直接换成 INSTANCED。
+            base.variant = crate::shader::ShaderVariant::INSTANCED;
             grouped.push(base);
         }
     }

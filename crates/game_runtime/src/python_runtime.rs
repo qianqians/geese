@@ -257,6 +257,11 @@ pub fn run_game(
 
     // ── 渲染器 ──
     let engine_config = EngineConfig::default();
+    // 着色器源与热重载（工程 assets/shaders 为真源；Python 运行时没有 project_dir 参数，
+    // 用 behaviors 已解析的工程根，未设置时退回当前目录）
+    let shader_project_root = crate::behaviors::project_root();
+    render::shader::init(Some(&shader_project_root));
+
     let renderer_desc = match engine_config.render.rendering_path {
         config::ConfigRenderingPath::ForwardPlus => {
             WgpuSceneRendererDescriptor::forward_plus(surface_format, size.width, size.height)

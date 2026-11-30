@@ -8,13 +8,11 @@ use crate::graph::{RenderGraphContext, RenderPassNode, ResourceId};
 /// 执行最终的 color + depth render pass：绑定帧级 uniform、遍历绘制命令、
 /// 支持 GPU Instancing 路径。从 `RenderGraphContext` 获取 color/depth target。
 pub struct ForwardRenderNode<'a> {
-    pub forward_pipeline: &'a wgpu::RenderPipeline,
+    /// 按着色器变体分派的渲染 pipeline（base / instanced / skin）。
+    pub pipelines: &'a std::collections::HashMap<crate::shader::ShaderVariant, wgpu::RenderPipeline>,
     pub frame_bind_group: &'a wgpu::BindGroup,
     pub commands: &'a [WgpuRenderCommand],
     pub cache: &'a GpuResourceCache,
-    #[cfg(feature = "instancing")]
-    pub instanced_pipeline: &'a wgpu::RenderPipeline,
-    #[cfg(feature = "instancing")]
     pub instance_bind_group: &'a wgpu::BindGroup,
 }
 
@@ -77,33 +75,43 @@ impl<'a> RenderPassNode<'a> for ForwardRenderNode<'a> {
             occlusion_query_set: None,
         });
 
-        pass.set_pipeline(self.forward_pipeline);
         pass.set_bind_group(0, self.frame_bind_group, &[]);
+        let mut active_variant: Option<crate::shader::ShaderVariant> = None;
 
         for command in self.commands {
             let mesh = match self.cache.mesh_buffers.get(&command.mesh_key) {
                 Some(m) => m,
                 None => continue,
             };
+            let Some(pipeline) = self
+                .pipelines
+                .get(&command.variant)
+                .or_else(|| self.pipelines.get(&crate::shader::ShaderVariant::NONE))
+            else {
+                continue;
+            };
+            if active_variant != Some(command.variant) {
+                pass.set_pipeline(pipeline);
+                active_variant = Some(command.variant);
+            }
+            // group(2) 逐命令设置：非实例化时是 per-entity 的 Object uniform
+            pass.set_bind_group(
+                2,
+                if command.variant.instanced {
+                    self.instance_bind_group
+                } else {
+                    &command.object_bind_group
+                },
+                &[],
+            );
             pass.set_bind_group(1, &command.material_bind_group, &[]);
             pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
             pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-
-            // Instanced path: 当 instance_count > 1 时使用 instanced pipeline
-            #[cfg(feature = "instancing")]
-            {
-                if command.instance_count > 1 {
-                    pass.set_pipeline(self.instanced_pipeline);
-                    pass.set_bind_group(2, self.instance_bind_group, &[]);
-                    pass.draw_indexed(0..command.index_count, 0, 0..command.instance_count);
-                    pass.set_pipeline(self.forward_pipeline);
-                    continue;
-                }
-            }
-
-            // Regular path: 单实例，使用 Object uniform
-            pass.set_bind_group(2, &command.object_bind_group, &[]);
-            pass.draw_indexed(0..command.index_count, 0, 0..1);
+            pass.draw_indexed(
+                0..command.index_count,
+                0,
+                0..command.instance_count.max(1),
+            );
         }
     }
 }

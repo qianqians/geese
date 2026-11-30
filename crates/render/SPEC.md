@@ -8,7 +8,8 @@ tags: [render, cache]
 
 ## 是什么
 
-`crates/render` 里跨管线共用的一份 GPU 资源缓存（`GpuResourceCache`）**只增不淘汰**，键是 CPU 侧资源的地址或句柄。这份契约只覆盖「谁能安全地重建场景」这一个边界——渲染管线的其余部分还没有 spec，等有了再迁出去。
+`crates/render` 里跨管线共用的一份 GPU 资源缓存（`GpuResourceCache`）**只增不淘汰**，键是 CPU 侧资源的地址或句柄。这份契约只覆盖「谁能安全地重建场景」这一个边界。着色器组织（WESL 模块 / 变体 / 热重载）另有
+spec：`render-shader-modules`；渲染管线的其余部分还没有 spec，等有了再迁出去。
 
 ## 契约
 

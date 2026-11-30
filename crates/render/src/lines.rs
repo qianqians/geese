@@ -6,8 +6,6 @@
 
 use bytemuck::{Pod, Zeroable};
 
-const LINES_WGSL: &str = include_str!("../shaders/lines.wgsl");
-
 /// Line vertex (position + RGBA color, premultiplied alpha).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -56,10 +54,11 @@ impl LineRenderer {
         depth_format: wgpu::TextureFormat,
         sample_count: u32,
     ) -> Self {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("lines shader"),
-            source: wgpu::ShaderSource::Wgsl(LINES_WGSL.into()),
-        });
+        let shader = crate::shader::require_module(
+            device,
+            crate::shader::ShaderRoot::Lines,
+            crate::shader::ShaderVariant::NONE,
+        );
 
         let camera_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("lines camera uniform"),

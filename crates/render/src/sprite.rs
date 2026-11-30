@@ -7,8 +7,6 @@ use bytemuck::{Pod, Zeroable};
 
 use crate::material::TextureHandle;
 
-const SPRITE_WGSL: &str = include_str!("../shaders/sprite.wgsl");
-
 // ---------------------------------------------------------------------------
 // Vertex
 // ---------------------------------------------------------------------------
@@ -271,10 +269,11 @@ impl SpriteRenderer {
         depth_format: wgpu::TextureFormat,
         sample_count: u32,
     ) -> Self {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("sprite shader"),
-            source: wgpu::ShaderSource::Wgsl(SPRITE_WGSL.into()),
-        });
+        let shader = crate::shader::require_module(
+            device,
+            crate::shader::ShaderRoot::Sprite,
+            crate::shader::ShaderVariant::NONE,
+        );
 
         // Camera uniform
         let camera_buffer = device.create_buffer(&wgpu::BufferDescriptor {

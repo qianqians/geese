@@ -45,6 +45,8 @@ struct PreviewState {
 
 impl PreviewState {
     async fn new(window: Arc<Window>, workdir: PathBuf) -> Result<Self, Box<dyn std::error::Error>> {
+        // 着色器源：工作目录的 assets/shaders/ 为真源（缺失时从内嵌源落盘），并启动热重载监听
+        render::shader::init(Some(&workdir));
         let size = window.inner_size();
 
         // ── wgpu 初始化 ──
