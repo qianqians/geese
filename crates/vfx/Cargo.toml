@@ -6,3 +6,9 @@ edition = "2024"
 [dependencies]
 wgpu = "22.1"
 bytemuck = { version = "1.14", features = ["derive"] }
+# WESL 链接器：粒子 shader 也是 `.wesl` 源。版本必须与 crates/render 一致
+# （0.4.3+ 要求 rustc 1.97.1，本项目工具链是 1.96.0）。
+wesl = "=0.4.2"
+wgsl-parse = "=0.4.2"
+wgsl-types = "=0.4.2"
+wesl-macros = "=0.4.2"

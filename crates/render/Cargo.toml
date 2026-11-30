@@ -10,7 +10,15 @@ wgpu = "22.1"
 log = "0.4"
 material = { path = "../material" }
 config = { path = "../config" }
-shader_framework = { path = "../shader_framework", optional = true }
+
+# WESL 链接器。0.4.3+ 要求 rustc 1.97.1，本项目工具链是 1.96.0，因此下面四项必须
+# 一起钉在 0.4.2；只钉 wesl 会解析到传递依赖的 0.4.4 并以 MSRV 报错。
+wesl = "=0.4.2"
+wgsl-parse = "=0.4.2"
+wgsl-types = "=0.4.2"
+wesl-macros = "=0.4.2"
+# shader 热重载的文件监听（wasm32 下 cfg 掉，见 shader.rs）
+notify = "8.2.1"
 
 [dev-dependencies]
 naga = { version = "22.1", features = ["wgsl-in"] }
@@ -18,9 +26,8 @@ naga = { version = "22.1", features = ["wgsl-in"] }
 [features]
 default = []
 profiling = []
-instancing = []
+# instancing 已从编译期 feature 改为运行期着色器变体（见 src/shader.rs 的 ShaderVariant）
 lod = []
 hi-z-occlusion = []
 particles = []
 render-graph = []
-use-shader-framework = ["dep:shader_framework"]

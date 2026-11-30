@@ -91,4 +91,5 @@ pub use wgpu;
 
 pub use sprite::{Sprite, SpriteBatch, SpriteCameraUniform, SpriteRenderer, SpriteVertex};
 
+pub mod shader;
 pub mod shader_library;

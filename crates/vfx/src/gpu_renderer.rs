@@ -7,7 +7,25 @@ use bytemuck::{Pod, Zeroable};
 use std::num::NonZeroU64;
 use wgpu::util::DeviceExt;
 
-const PARTICLE_SHADER_WGSL: &str = include_str!("../shaders/particle_billboard.wgsl");
+/// 粒子着色器源：WESL 链接成纯 WGSL（与 `crates/render` 同一套约定，见 `render::shader`）。
+///
+/// 该 shader 目前没有 `import`（自包含），但同样走链接器，这样它一旦引入共享模块
+/// 也不需要改这里——而 `particle_shader_links` 测试会守住它能链接。
+fn particle_shader_wgsl() -> String {
+    use wesl::{ModulePath, VirtualResolver, Wesl};
+
+    let mut resolver = VirtualResolver::new();
+    let path: ModulePath = "package::particle_billboard"
+        .parse()
+        .expect("particle_billboard is a valid WESL module path");
+    resolver.add_module(path.clone(), include_str!("../shaders/particle_billboard.wesl").into());
+
+    Wesl::new(".")
+        .set_custom_resolver(resolver)
+        .compile(&path)
+        .expect("particle_billboard.wesl failed to link")
+        .to_string()
+}
 
 /// 单个粒子的 GPU instance 数据。
 #[repr(C)]
@@ -120,7 +138,7 @@ impl GpuParticleRenderer {
         // ---- shader + pipeline ----
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("particle billboard shader"),
-            source: wgpu::ShaderSource::Wgsl(PARTICLE_SHADER_WGSL.into()),
+            source: wgpu::ShaderSource::Wgsl(particle_shader_wgsl().into()),
         });
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -290,7 +308,14 @@ mod tests {
 
     #[test]
     fn camera_uniform_size_is_144_bytes() {
-        // 3 x mat4x4 = 3 x 64 = 192
-        assert_eq!(std::mem::size_of::<ParticleCameraUniform>(), 192);
+        // 2 x mat4x4 + vec4 = 64 + 64 + 16 = 144
+        assert_eq!(std::mem::size_of::<ParticleCameraUniform>(), 144);
+    }
+
+    #[test]
+    fn particle_shader_links() {
+        let wgsl = super::particle_shader_wgsl();
+        assert!(wgsl.contains("fn vs_main"), "linked WGSL lost the vertex entry point");
+        assert!(wgsl.contains("fn fs_main"), "linked WGSL lost the fragment entry point");
     }
 }
