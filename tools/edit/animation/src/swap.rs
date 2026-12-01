@@ -164,7 +164,7 @@ fn mesh_bounds(mesh: &ModelMesh) -> (AABB, Point3<f32>) {
 
     let mut min = first.position;
     let mut max = first.position;
-    for vertex in &mesh.vertices {
+    for vertex in mesh.vertices.iter() {
         let p = vertex.position;
         min = Point3::new(min.x.min(p.x), min.y.min(p.y), min.z.min(p.z));
         max = Point3::new(max.x.max(p.x), max.y.max(p.y), max.z.max(p.z));

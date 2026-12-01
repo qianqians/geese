@@ -9,6 +9,7 @@ use crate::forward_plus::{
     build_command, material_layout_entries, storage_read_entry, storage_rw_entry, uniform_entry,
 };
 use crate::light::LightStorage;
+use crate::common::VertexLayoutKind;
 use crate::shader::{ShaderRoot, ShaderVariant};
 use crate::pipeline::{RenderingPath, ScenePipeline, ScenePipelineDescriptor};
 use crate::shadow::{CascadeConfig, CsmUniform};
@@ -61,8 +62,8 @@ pub struct DeferredPlusPipeline {
     gbuffer_bind_group: wgpu::BindGroup,
 
     // ---- pipelines ----
-    /// 按着色器变体分派的 G-Buffer 几何 pipeline（base / skin）
-    geometry_pipelines: std::collections::HashMap<ShaderVariant, wgpu::RenderPipeline>,
+    /// 按 `(着色器变体, 顶点布局)` 分派的 G-Buffer 几何 pipeline（base / skin × 交错/分离）
+    geometry_pipelines: std::collections::HashMap<(ShaderVariant, VertexLayoutKind), wgpu::RenderPipeline>,
     lighting_pipeline: wgpu::RenderPipeline,
     culling_pipeline: wgpu::ComputePipeline,
 
@@ -210,7 +211,6 @@ impl DeferredPlusPipeline {
                 ],
                 push_constant_ranges: &[],
             });
-        let vertex_buffers = [GpuVertex::layout()];
         let geometry_targets = [
             Some(wgpu::ColorTargetState {
                 format: GBUFFER_BASE_FORMAT,
@@ -229,28 +229,24 @@ impl DeferredPlusPipeline {
             }),
         ];
         let mut geometry_pipelines = std::collections::HashMap::new();
-        geometry_pipelines.insert(
-            ShaderVariant::NONE,
-            build_geometry_pipeline(
-                device,
-                &geometry_pipeline_layout,
-                &geometry_shader,
-                &vertex_buffers,
-                &geometry_targets,
-                descriptor,
-            ),
-        );
-        geometry_pipelines.insert(
-            ShaderVariant::SKIN,
-            build_geometry_pipeline(
-                device,
-                &geometry_pipeline_layout,
-                &skin_geometry_shader,
-                &vertex_buffers,
-                &geometry_targets,
-                descriptor,
-            ),
-        );
+        for vertex_layout in VertexLayoutKind::ALL {
+            for (variant, shader) in [
+                (ShaderVariant::NONE, &geometry_shader),
+                (ShaderVariant::SKIN, &skin_geometry_shader),
+            ] {
+                geometry_pipelines.insert(
+                    (variant, vertex_layout),
+                    build_geometry_pipeline(
+                        device,
+                        &geometry_pipeline_layout,
+                        shader,
+                        vertex_layout.layouts(),
+                        &geometry_targets,
+                        descriptor,
+                    ),
+                );
+            }
+        }
 
         let lighting_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -755,22 +751,25 @@ impl ScenePipeline for DeferredPlusPipeline {
                     occlusion_query_set: None,
                 });
                 pass.set_bind_group(0, &self.geometry_frame_bind_group, &[]);
-                let mut active_variant: Option<ShaderVariant> = None;
+                let mut active_variant: Option<(ShaderVariant, VertexLayoutKind)> = None;
                 for command in &self.prepared.commands {
                     let mesh = match self.cache.mesh_buffers.get(&command.mesh_key) {
                         Some(m) => m,
                         None => continue,
                     };
-                    let variant = ShaderVariant::for_gbuffer(command.variant);
-                    if active_variant != Some(variant) {
-                        if let Some(pipeline) = self.geometry_pipelines.get(&variant) {
+                    let key = (
+                        ShaderVariant::for_gbuffer(command.variant),
+                        command.vertex_layout,
+                    );
+                    if active_variant != Some(key) {
+                        if let Some(pipeline) = self.geometry_pipelines.get(&key) {
                             pass.set_pipeline(pipeline);
-                            active_variant = Some(variant);
+                            active_variant = Some(key);
                         }
                     }
                     pass.set_bind_group(1, &command.material_bind_group, &[]);
                     pass.set_bind_group(2, &command.object_bind_group, &[]);
-                    pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+                    mesh.binding.bind(&mut pass);
                     pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
                     pass.draw_indexed(0..command.index_count, 0, 0..1);
                 }

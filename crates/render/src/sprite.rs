@@ -5,6 +5,7 @@
 
 use bytemuck::{Pod, Zeroable};
 
+use crate::common::vertex_attribute;
 use crate::material::TextureHandle;
 
 // ---------------------------------------------------------------------------
@@ -22,26 +23,18 @@ pub struct SpriteVertex {
 
 impl SpriteVertex {
     fn layout<'a>() -> wgpu::VertexBufferLayout<'a> {
+        use std::mem::offset_of;
+
+        static ATTRIBUTES: [wgpu::VertexAttribute; 3] = [
+            vertex_attribute::<[f32; 2]>(offset_of!(SpriteVertex, position), 0),
+            vertex_attribute::<[f32; 2]>(offset_of!(SpriteVertex, uv), 1),
+            vertex_attribute::<[f32; 4]>(offset_of!(SpriteVertex, color), 2),
+        ];
+
         wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<SpriteVertex>() as wgpu::BufferAddress,
             step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &[
-                wgpu::VertexAttribute {
-                    offset: 0,
-                    shader_location: 0,
-                    format: wgpu::VertexFormat::Float32x2,
-                },
-                wgpu::VertexAttribute {
-                    offset: std::mem::size_of::<[f32; 2]>() as wgpu::BufferAddress,
-                    shader_location: 1,
-                    format: wgpu::VertexFormat::Float32x2,
-                },
-                wgpu::VertexAttribute {
-                    offset: std::mem::size_of::<[f32; 4]>() as wgpu::BufferAddress,
-                    shader_location: 2,
-                    format: wgpu::VertexFormat::Float32x4,
-                },
-            ],
+            attributes: &ATTRIBUTES,
         }
     }
 }

@@ -15,9 +15,9 @@ pub struct GBufferViews<'a> {
 ///
 /// 将场景 mesh 渲染到 G-Buffer（base color + normal + emissive + depth）。
 pub struct DeferredGeometryNode<'a> {
-    /// 按着色器变体分派的几何 pipeline（base / skin）
+    /// 按 `(着色器变体, 顶点布局)` 分派的几何 pipeline（base / skin × 交错/分离）
     pub geometry_pipelines:
-        &'a std::collections::HashMap<crate::shader::ShaderVariant, wgpu::RenderPipeline>,
+        &'a std::collections::HashMap<(crate::shader::ShaderVariant, crate::VertexLayoutKind), wgpu::RenderPipeline>,
     pub geometry_frame_bind_group: &'a wgpu::BindGroup,
     pub commands: &'a [WgpuRenderCommand],
     pub cache: &'a GpuResourceCache,
@@ -85,23 +85,26 @@ impl<'a> RenderPassNode<'a> for DeferredGeometryNode<'a> {
         });
 
         pass.set_bind_group(0, self.geometry_frame_bind_group, &[]);
-        let mut active_variant: Option<crate::shader::ShaderVariant> = None;
+        let mut active_variant: Option<(crate::shader::ShaderVariant, crate::VertexLayoutKind)> = None;
 
         for command in self.commands {
             let mesh = match self.cache.mesh_buffers.get(&command.mesh_key) {
                 Some(m) => m,
                 None => continue,
             };
-            let variant = crate::shader::ShaderVariant::for_gbuffer(command.variant);
-            if active_variant != Some(variant) {
-                if let Some(pipeline) = self.geometry_pipelines.get(&variant) {
+            let key = (
+                crate::shader::ShaderVariant::for_gbuffer(command.variant),
+                command.vertex_layout,
+            );
+            if active_variant != Some(key) {
+                if let Some(pipeline) = self.geometry_pipelines.get(&key) {
                     pass.set_pipeline(pipeline);
-                    active_variant = Some(variant);
+                    active_variant = Some(key);
                 }
             }
             pass.set_bind_group(1, &command.material_bind_group, &[]);
             pass.set_bind_group(2, &command.object_bind_group, &[]);
-            pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+            mesh.binding.bind(&mut pass);
             pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..command.index_count, 0, 0..1);
         }

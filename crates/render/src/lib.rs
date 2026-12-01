@@ -34,9 +34,10 @@ pub use cluster::{
     ClusterUniform, CLUSTER_DEPTH_SLICES, CLUSTER_TILES_X, CLUSTER_TILES_Y, TOTAL_CLUSTERS,
 };
 pub use common::{
-    CameraUniform, DefaultTextures, GpuResourceCache, GpuVertex, MaterialUniform, ObjectUniform,
-    WgpuRenderCommand, WgpuRenderQueue, MAX_JOINTS, TEX_BIT_BASE_COLOR, TEX_BIT_EMISSIVE,
-    TEX_BIT_METALLIC_ROUGHNESS, TEX_BIT_NORMAL, TEX_BIT_OCCLUSION,
+    CachedMesh, CameraUniform, DefaultTextures, GpuResourceCache, GpuVertex, MaterialUniform,
+    MeshVertexBinding, ObjectUniform, VertexLayoutKind, WgpuRenderCommand, WgpuRenderQueue,
+    MAX_JOINTS, TEX_BIT_BASE_COLOR, TEX_BIT_EMISSIVE, TEX_BIT_METALLIC_ROUGHNESS, TEX_BIT_NORMAL,
+    TEX_BIT_OCCLUSION,
 };
 pub use deferred_plus::DeferredPlusPipeline;
 pub use forward_plus::ForwardPlusPipeline;
@@ -49,7 +50,7 @@ pub use material::{
     AlphaMode, FilterMode, Material, MaterialHandle, MaterialLibrary, Sampler, Texture,
     TextureFormat, TextureHandle, WrapMode,
 };
-pub use mesh::{LodLevel, MeshFlags, ModelMesh, SkinHandle, Vertex};
+pub use mesh::{LodLevel, MeshFlags, MeshId, MeshVertices, ModelMesh, SkinHandle, Vertex};
 pub use particle::{GpuParticle, ParticleEmitter, ParticleSimUniform};
 pub use pipeline::{
     PreparedFrameKind, RenderingPath, ScenePipeline, ScenePipelineDescriptor,

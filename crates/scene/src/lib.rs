@@ -103,6 +103,35 @@ fn load_indices(prim: &Primitive, buffers: &[gltf::buffer::Data]) -> Vec<u32> {
     indices
 }
 
+/// 源数据是交错还是分离：所有属性共享同一个 bufferView 且 `stride > 单个属性字节数` → 交错；
+/// 每个属性各自一个 view（或 stride 等于元素字节数）→ 分离。
+///
+/// 这一步只决定 GPU 侧要几条 buffer，不改变顶点内容。
+fn detect_vertex_layout(prim: &Primitive) -> render::VertexLayoutKind {
+    use std::collections::BTreeSet;
+
+    let mut views: BTreeSet<usize> = BTreeSet::new();
+    let mut max_stride = 0usize;
+    let mut max_element = 0usize;
+
+    for (_, accessor) in prim.attributes() {
+        let Some(view) = accessor.view() else {
+            // 稀疏 accessor 没有 view，按分离处理最安全。
+            return render::VertexLayoutKind::Planar;
+        };
+        views.insert(view.index());
+        let element = accessor.size();
+        max_element = max_element.max(element);
+        max_stride = max_stride.max(view.stride().unwrap_or(element));
+    }
+
+    if views.len() == 1 && max_stride > max_element {
+        render::VertexLayoutKind::Interleaved
+    } else {
+        render::VertexLayoutKind::Planar
+    }
+}
+
 fn load_primitive(prim: &Primitive, buffers: &[gltf::buffer::Data], out: &mut ModelMesh) {
     let reader = prim.reader(|buffer| Some(buffers[buffer.index()].0.as_slice()));
 
@@ -139,9 +168,15 @@ fn load_primitive(prim: &Primitive, buffers: &[gltf::buffer::Data], out: &mut Mo
     } else {
         vec![[1.0, 0.0, 0.0, 1.0]; positions.len()]
     };
-    let joints: Vec<_> = reader
+    // joints 直接提升到 u32（与 GPU 的 Uint32x4 同宽），上传时零转换。
+    let joints: Vec<[u32; 4]> = reader
         .read_joints(0)
-        .map(|joints| joints.into_u16().collect())
+        .map(|joints| {
+            joints
+                .into_u16()
+                .map(|j| [u32::from(j[0]), u32::from(j[1]), u32::from(j[2]), u32::from(j[3])])
+                .collect()
+        })
         .unwrap_or_else(|| vec![[0, 0, 0, 0]; positions.len()]);
     let weights: Vec<_> = reader
         .read_weights(0)
@@ -164,6 +199,7 @@ fn load_primitive(prim: &Primitive, buffers: &[gltf::buffer::Data], out: &mut Mo
     }
 
     out.indices.extend(indices);
+    out.vertex_layout = detect_vertex_layout(prim);
     out.flags.has_normals = has_normals;
     out.flags.has_uv0 = has_uv0;
     out.flags.has_tangents = has_gltf_tangents || has_uv0;

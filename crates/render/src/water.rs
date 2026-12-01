@@ -11,6 +11,8 @@
 
 use bytemuck::{Pod, Zeroable};
 
+use crate::common::vertex_attribute;
+
 /// 水面 CPU 端参数配置。
 #[derive(Clone, Debug)]
 pub struct WaterSettings {
@@ -119,21 +121,17 @@ pub struct WaterVertex {
 
 impl WaterVertex {
     pub fn layout<'a>() -> wgpu::VertexBufferLayout<'a> {
+        use std::mem::offset_of;
+
+        static ATTRIBUTES: [wgpu::VertexAttribute; 2] = [
+            vertex_attribute::<[f32; 3]>(offset_of!(WaterVertex, position), 0),
+            vertex_attribute::<[f32; 2]>(offset_of!(WaterVertex, uv), 1),
+        ];
+
         wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<WaterVertex>() as wgpu::BufferAddress,
             step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &[
-                wgpu::VertexAttribute {
-                    offset: 0,
-                    shader_location: 0,
-                    format: wgpu::VertexFormat::Float32x3,
-                },
-                wgpu::VertexAttribute {
-                    offset: std::mem::size_of::<[f32; 3]>() as wgpu::BufferAddress,
-                    shader_location: 1,
-                    format: wgpu::VertexFormat::Float32x2,
-                },
-            ],
+            attributes: &ATTRIBUTES,
         }
     }
 }

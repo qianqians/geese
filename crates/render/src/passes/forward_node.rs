@@ -8,8 +8,9 @@ use crate::graph::{RenderGraphContext, RenderPassNode, ResourceId};
 /// 执行最终的 color + depth render pass：绑定帧级 uniform、遍历绘制命令、
 /// 支持 GPU Instancing 路径。从 `RenderGraphContext` 获取 color/depth target。
 pub struct ForwardRenderNode<'a> {
-    /// 按着色器变体分派的渲染 pipeline（base / instanced / skin）。
-    pub pipelines: &'a std::collections::HashMap<crate::shader::ShaderVariant, wgpu::RenderPipeline>,
+    /// 按 `(着色器变体, 顶点布局)` 分派的渲染 pipeline。
+    pub pipelines:
+        &'a std::collections::HashMap<(crate::shader::ShaderVariant, crate::VertexLayoutKind), wgpu::RenderPipeline>,
     pub frame_bind_group: &'a wgpu::BindGroup,
     pub commands: &'a [WgpuRenderCommand],
     pub cache: &'a GpuResourceCache,
@@ -85,8 +86,11 @@ impl<'a> RenderPassNode<'a> for ForwardRenderNode<'a> {
             };
             let Some(pipeline) = self
                 .pipelines
-                .get(&command.variant)
-                .or_else(|| self.pipelines.get(&crate::shader::ShaderVariant::NONE))
+                .get(&(command.variant, command.vertex_layout))
+                .or_else(|| {
+                    self.pipelines
+                        .get(&(crate::shader::ShaderVariant::NONE, command.vertex_layout))
+                })
             else {
                 continue;
             };
@@ -105,7 +109,7 @@ impl<'a> RenderPassNode<'a> for ForwardRenderNode<'a> {
                 &[],
             );
             pass.set_bind_group(1, &command.material_bind_group, &[]);
-            pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+            mesh.binding.bind(&mut pass);
             pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(
                 0..command.index_count,

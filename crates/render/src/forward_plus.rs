@@ -6,7 +6,7 @@ use crate::cluster::{ClusterUniform, TOTAL_CLUSTERS};
 use crate::shader::{ShaderRoot, ShaderVariant};
 use crate::common::{
     compute_mesh_key, create_sampler, identity_matrix, joint_uniforms, upload_texture,
-    CameraUniform, CachedEntityResources, CachedMeshBuffers, CachedTexture, DefaultTextures,
+    CameraUniform, CachedEntityResources, CachedMesh, CachedTexture, DefaultTextures,
     GpuResourceCache, GpuVertex, MaterialUniform, ObjectUniform, WgpuRenderCommand,
     WgpuRenderQueue,
 };
@@ -19,7 +19,7 @@ use crate::{MaterialLibrary, RenderQueue};
 #[cfg(feature = "profiling")]
 use crate::profiler::GpuProfiler;
 
-use crate::common::InstanceData;
+use crate::common::{InstanceData, VertexLayoutKind};
 
 const CLUSTER_BITMASK_SIZE: u64 = (TOTAL_CLUSTERS as u64) * 4;
 const CULLING_WORKGROUP_SIZE: u32 = 64;
@@ -51,8 +51,11 @@ pub struct ForwardPlusPipeline {
     descriptor: ScenePipelineDescriptor,
     /// 创建当前 pipeline 时的 [`crate::shader::generation`]；不一致就重建
     shader_generation: u64,
-    /// 按着色器变体惰性创建的渲染 pipeline（base / instanced / skin）
-    pipelines: HashMap<ShaderVariant, wgpu::RenderPipeline>,
+    /// 按 `(着色器变体, 顶点布局)` 惰性创建的渲染 pipeline。
+    ///
+    /// 布局不改变着色器（`@location` 与「哪个 buffer 提供」无关），但 `VertexState.buffers`
+    /// 烘进 pipeline，所以两种布局必须是两条 pipeline。
+    pipelines: HashMap<(ShaderVariant, VertexLayoutKind), wgpu::RenderPipeline>,
     culling_pipeline: wgpu::ComputePipeline,
 
     /// 实例数据 buffer（每帧重写）
@@ -171,28 +174,30 @@ impl ForwardPlusPipeline {
             });
 
         let mut pipelines = HashMap::new();
-        pipelines.insert(
-            ShaderVariant::NONE,
-            build_forward_pipeline(
-                device,
-                &pipeline_layout,
-                &forward_shader,
-                descriptor,
-                &color_targets,
-                &vertex_buffers,
-            ),
-        );
-        pipelines.insert(
-            ShaderVariant::INSTANCED,
-            build_forward_pipeline(
-                device,
-                &instanced_pipeline_layout,
-                &instanced_shader,
-                descriptor,
-                &color_targets,
-                &vertex_buffers,
-            ),
-        );
+        for vertex_layout in VertexLayoutKind::ALL {
+            pipelines.insert(
+                (ShaderVariant::NONE, vertex_layout),
+                build_forward_pipeline(
+                    device,
+                    &pipeline_layout,
+                    &forward_shader,
+                    descriptor,
+                    &color_targets,
+                    vertex_layout.layouts(),
+                ),
+            );
+            pipelines.insert(
+                (ShaderVariant::INSTANCED, vertex_layout),
+                build_forward_pipeline(
+                    device,
+                    &instanced_pipeline_layout,
+                    &instanced_shader,
+                    descriptor,
+                    &color_targets,
+                    vertex_layout.layouts(),
+                ),
+            );
+        }
 
         // 预分配 instance buffer（可容纳 1024 个实例）
         let max_instances: u64 = 1024;
@@ -451,12 +456,18 @@ impl ForwardPlusPipeline {
 
 impl ForwardPlusPipeline {
     /// 取（必要时创建）某个着色器变体的 pipeline。
-    fn pipeline_for(&mut self, device: &wgpu::Device, variant: ShaderVariant) -> () {
-        if self.pipelines.contains_key(&variant) {
+    fn pipeline_for(
+        &mut self,
+        device: &wgpu::Device,
+        variant: ShaderVariant,
+        vertex_layout: VertexLayoutKind,
+    ) {
+        let key = (variant, vertex_layout);
+        if self.pipelines.contains_key(&key) {
             return;
         }
         let module = crate::shader::require_module(device, ShaderRoot::ForwardPlus, variant);
-        let layout = if variant.instanced {
+        let pipeline_layout = if variant.instanced {
             &self.instanced_pipeline_layout
         } else {
             &self.pipeline_layout
@@ -466,16 +477,15 @@ impl ForwardPlusPipeline {
             blend: Some(wgpu::BlendState::ALPHA_BLENDING),
             write_mask: wgpu::ColorWrites::ALL,
         })];
-        let vertex_buffers = [GpuVertex::layout()];
         let pipeline = build_forward_pipeline(
             device,
-            layout,
+            pipeline_layout,
             &module,
             &self.descriptor,
             &color_targets,
-            &vertex_buffers,
+            vertex_layout.layouts(),
         );
-        self.pipelines.insert(variant, pipeline);
+        self.pipelines.insert(key, pipeline);
     }
 
     /// 着色器代次变化后重建全部 pipeline（GPU 资源缓存保留，下一帧照常绘制）。
@@ -495,8 +505,10 @@ impl ForwardPlusPipeline {
         });
 
         self.shader_generation = crate::shader::generation();
-        self.pipeline_for(device, ShaderVariant::NONE);
-        self.pipeline_for(device, ShaderVariant::INSTANCED);
+        for vertex_layout in VertexLayoutKind::ALL {
+            self.pipeline_for(device, ShaderVariant::NONE, vertex_layout);
+            self.pipeline_for(device, ShaderVariant::INSTANCED, vertex_layout);
+        }
     }
 }
 
@@ -592,7 +604,7 @@ impl ScenePipeline for ForwardPlusPipeline {
 
         // 为本帧出现的变体预建 pipeline（失败在 render 时也不会再链接着色器）
         for command in &commands {
-            self.pipeline_for(device, command.variant);
+            self.pipeline_for(device, command.variant, command.vertex_layout);
         }
 
         // 阴影通道：热重载重建 + 需要时补建蒙皮阴影变体
@@ -710,8 +722,11 @@ impl ScenePipeline for ForwardPlusPipeline {
                 };
                 let pipeline = self
                     .pipelines
-                    .get(&command.variant)
-                    .or_else(|| self.pipelines.get(&ShaderVariant::NONE));
+                    .get(&(command.variant, command.vertex_layout))
+                    .or_else(|| {
+                        self.pipelines
+                            .get(&(ShaderVariant::NONE, command.vertex_layout))
+                    });
                 let Some(pipeline) = pipeline else { continue };
                 if active_variant != Some(command.variant) {
                     pass.set_pipeline(pipeline);
@@ -729,7 +744,7 @@ impl ScenePipeline for ForwardPlusPipeline {
                     &[],
                 );
                 pass.set_bind_group(1, &command.material_bind_group, &[]);
-                pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+                mesh.binding.bind(&mut pass);
                 pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(
                     0..command.index_count,
@@ -881,34 +896,24 @@ pub(crate) fn build_command(
     let entity_id = command.entity_id.to_string();
 
     // ---- 1. Mesh buffers (vertex + index) ----
+    //
+    // 键是 MeshId，上传一次即终身有效：顶点/索引数据在场景生命周期内视为不可变
+    // （蒙皮在 GPU 算、morph 未接线、换网格会得到新 id），所以命中时**不做任何事**——
+    // 既不重新转换 `Vertex → GpuVertex`，也不重传。
     if !cache.mesh_buffers.contains_key(&mesh_key) {
-        let vertices: Vec<_> = command.mesh.vertices.iter().map(GpuVertex::from).collect();
-        let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("cached vertex buffer"),
-            contents: bytemuck::cast_slice(&vertices),
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-        });
+        let binding = crate::common::upload_mesh_vertices(
+            device,
+            &command.mesh.vertices,
+            command.mesh.vertex_layout,
+        );
         let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("cached index buffer"),
             contents: bytemuck::cast_slice(&command.mesh.indices),
             usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
         });
-        cache.mesh_buffers.insert(
-            mesh_key,
-            CachedMeshBuffers {
-                vertex_buffer,
-                index_buffer,
-            },
-        );
-    } else {
-        let mesh_buf = cache.mesh_buffers.get(&mesh_key).unwrap();
-        let vertices: Vec<_> = command.mesh.vertices.iter().map(GpuVertex::from).collect();
-        queue.write_buffer(&mesh_buf.vertex_buffer, 0, bytemuck::cast_slice(&vertices));
-        queue.write_buffer(
-            &mesh_buf.index_buffer,
-            0,
-            bytemuck::cast_slice(&command.mesh.indices),
-        );
+        cache
+            .mesh_buffers
+            .insert(mesh_key, CachedMesh { binding, index_buffer });
     }
 
     // ---- 2. Textures ----
@@ -1164,6 +1169,7 @@ pub(crate) fn build_command(
         instance_count: 1,
         instance_models: vec![command.model_matrix],
         variant: ShaderVariant::for_mesh(&command.mesh.flags, false),
+        vertex_layout: command.mesh.vertex_layout,
     }
 }
 

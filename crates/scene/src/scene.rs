@@ -662,7 +662,7 @@ impl Scene {
             let base_idx = vertices.len() as u32;
 
             // 提取三角形顶点（XZ 平面）并应用世界变换
-            for v in &mesh.vertices {
+            for v in mesh.vertices.iter() {
                 let world_pos = world_matrix * cgmath::Vector4::new(v.position.x, v.position.y, v.position.z, 1.0);
                 vertices.push(navmesh::Vec2::new(world_pos.x, world_pos.z));
             }

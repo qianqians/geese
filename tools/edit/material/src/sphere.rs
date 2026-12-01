@@ -13,7 +13,9 @@ pub fn generate_uv_sphere(segments_u: u32, segments_v: u32) -> ModelMesh {
     let su = segments_u.max(3);
     let sv = segments_v.max(2);
 
-    let mut vertices = Vec::with_capacity(((sv + 1) * (su + 1)) as usize);
+    let mut vertices = render::MeshVertices::new();
+    let mut indices_placeholder = ();
+    let _ = &mut indices_placeholder;
     let mut indices = Vec::with_capacity((sv * su * 6) as usize);
 
     for i in 0..=sv {
@@ -66,8 +68,11 @@ pub fn generate_uv_sphere(segments_u: u32, segments_v: u32) -> ModelMesh {
     }
 
     ModelMesh {
+        // 身份由 `ModelMesh::new()` 的分配逻辑给出；这里只补字段，随手取一个新 id。
+        id: render::MeshId::next(),
         vertices,
         indices,
+        vertex_layout: render::VertexLayoutKind::Interleaved,
         material: Some(MaterialHandle(0)),
         skin: None,
         flags: MeshFlags {

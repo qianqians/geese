@@ -4,7 +4,7 @@
 //! 所有生成的网格包含 position、normal、uv、tangent 数据。
 
 use cgmath::{Point3, Vector2, Vector3};
-use render::{MeshFlags, ModelMesh, Vertex};
+use render::{MeshFlags, MeshVertices, ModelMesh, Vertex};
 
 // ---------------------------------------------------------------------------
 // PrimitiveKind 枚举
@@ -49,7 +49,7 @@ pub fn create_plane_mesh_procedural(size_x: f32, size_z: f32) -> ModelMesh {
     let hx = size_x * 0.5;
     let hz = size_z * 0.5;
 
-    let vertices = vec![
+    let vertices: Vec<Vertex> = vec![
         Vertex {
             position: Point3::new(-hx, 0.0, -hz),
             normal: Vector3::new(0.0, 1.0, 0.0),
@@ -87,7 +87,8 @@ pub fn create_plane_mesh_procedural(size_x: f32, size_z: f32) -> ModelMesh {
     let indices = vec![0, 1, 2, 0, 2, 3];
 
     let mut mesh = ModelMesh::new();
-    mesh.vertices = vertices;
+    mesh.vertices = MeshVertices::new();
+    mesh.vertices.extend(vertices);
     mesh.indices = indices;
     mesh.flags = MeshFlags {
         has_normals: true,
@@ -157,7 +158,8 @@ pub fn create_cube_mesh_procedural(sx: f32, sy: f32, sz: f32) -> ModelMesh {
     ];
 
     let mut mesh = ModelMesh::new();
-    mesh.vertices = vertices;
+    mesh.vertices = MeshVertices::new();
+    mesh.vertices.extend(vertices);
     mesh.indices = indices;
     mesh.flags = MeshFlags {
         has_normals: true,
@@ -178,7 +180,7 @@ pub fn create_cube_mesh_procedural(sx: f32, sy: f32, sz: f32) -> ModelMesh {
 /// - `segments`: 经线分段数（绕 Y 轴）
 /// - `rings`: 纬线分段数（从顶到底）
 pub fn create_sphere_mesh_procedural(radius: f32, segments: u32, rings: u32) -> ModelMesh {
-    let mut vertices: Vec<Vertex> = Vec::new();
+    let mut vertices = MeshVertices::new();
     let mut indices: Vec<u32> = Vec::new();
 
     let pi = std::f32::consts::PI;
@@ -264,7 +266,7 @@ pub fn create_sphere_mesh_procedural(radius: f32, segments: u32, rings: u32) -> 
 /// - `height`: 高度（沿 Y 轴，居中）
 /// - `segments`: 圆周分段数
 pub fn create_cylinder_mesh_procedural(radius: f32, height: f32, segments: u32) -> ModelMesh {
-    let mut vertices: Vec<Vertex> = Vec::new();
+    let mut vertices = MeshVertices::new();
     let mut indices: Vec<u32> = Vec::new();
 
     let half_h = height * 0.5;
@@ -419,7 +421,7 @@ mod tests {
         }
 
         // 法线归一化
-        for v in &mesh.vertices {
+        for v in mesh.vertices.iter() {
             let len = (v.normal.x * v.normal.x + v.normal.y * v.normal.y + v.normal.z * v.normal.z).sqrt();
             assert!(
                 (len - 1.0).abs() < 1e-5,
@@ -429,7 +431,7 @@ mod tests {
         }
 
         // UV 在 [0, 1] 范围
-        for v in &mesh.vertices {
+        for v in mesh.vertices.iter() {
             assert!(v.uv.x >= 0.0 && v.uv.x <= 1.0, "uv.x out of range: {}", v.uv.x);
             assert!(v.uv.y >= 0.0 && v.uv.y <= 1.0, "uv.y out of range: {}", v.uv.y);
         }

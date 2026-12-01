@@ -728,7 +728,7 @@ fn build_cube_mesh(sx: f32, sy: f32, sz: f32, material_index: usize) -> ModelMes
     ];
 
     let mut mesh = ModelMesh::new();
-    mesh.vertices = vertices;
+    mesh.vertices.extend(vertices);
     mesh.indices = indices;
     mesh.material = Some(render::MaterialHandle(material_index));
     mesh.flags = MeshFlags {
@@ -786,7 +786,7 @@ fn build_plane_mesh(sx: f32, sz: f32, material_index: usize) -> ModelMesh {
     let indices = vec![0, 1, 2, 0, 2, 3];
 
     let mut mesh = ModelMesh::new();
-    mesh.vertices = vertices;
+    mesh.vertices.extend(vertices);
     mesh.indices = indices;
     mesh.material = Some(render::MaterialHandle(material_index));
     mesh.flags = MeshFlags {
@@ -855,7 +855,7 @@ fn build_sphere_mesh(radius: f32, segments: u32, material_index: usize) -> Model
     }
 
     let mut mesh = ModelMesh::new();
-    mesh.vertices = vertices;
+    mesh.vertices.extend(vertices);
     mesh.indices = indices;
     mesh.material = Some(render::MaterialHandle(material_index));
     mesh.flags = MeshFlags {
@@ -983,7 +983,7 @@ fn build_cylinder_mesh(
     }
 
     let mut mesh = ModelMesh::new();
-    mesh.vertices = vertices;
+    mesh.vertices.extend(vertices);
     mesh.indices = indices;
     mesh.material = Some(render::MaterialHandle(material_index));
     mesh.flags = MeshFlags {

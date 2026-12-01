@@ -6,6 +6,8 @@
 
 use bytemuck::{Pod, Zeroable};
 
+use crate::common::vertex_attribute;
+
 /// Line vertex (position + RGBA color, premultiplied alpha).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -16,21 +18,17 @@ pub struct LineVertex {
 
 impl LineVertex {
     fn layout<'a>() -> wgpu::VertexBufferLayout<'a> {
+        use std::mem::offset_of;
+
+        static ATTRIBUTES: [wgpu::VertexAttribute; 2] = [
+            vertex_attribute::<[f32; 3]>(offset_of!(LineVertex, position), 0),
+            vertex_attribute::<[f32; 4]>(offset_of!(LineVertex, color), 1),
+        ];
+
         wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<LineVertex>() as wgpu::BufferAddress,
             step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &[
-                wgpu::VertexAttribute {
-                    offset: 0,
-                    shader_location: 0,
-                    format: wgpu::VertexFormat::Float32x3,
-                },
-                wgpu::VertexAttribute {
-                    offset: std::mem::size_of::<[f32; 3]>() as wgpu::BufferAddress,
-                    shader_location: 1,
-                    format: wgpu::VertexFormat::Float32x4,
-                },
-            ],
+            attributes: &ATTRIBUTES,
         }
     }
 }

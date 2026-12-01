@@ -100,7 +100,7 @@ references: [render-gpu-cache]
 
 **材质**：源文件加载时 `MaterialLibrary::append_library` 整库搬一次拿到偏移（纹理句柄由它重映射），替换时源网格的材质句柄只加偏移；同一路径重复载入复用已有容器。
 
-**被换下来的网格必须继续存活**：`render` 的 mesh 缓冲缓存键是「顶点指针 + 长度」且只插不淘汰（`crates/render/src/common.rs` 的 `compute_mesh_key` / `forward_plus.rs` 的 `cache.mesh_buffers`）。若旧网格被释放后新分配的顶点数组复用了同一地址，就会命中旧键渲染出上一套几何。因此 `swap::apply`/`swap::restore` 都把换下来的网格**返回给调用方**，由 `LoadedModel::retired_meshes` 持有、永不释放；代价只是一点内存。这是本模块最容易被后人「优化掉」的一处。
+**被换下来的网格由调用方持有**：`swap::apply`/`swap::restore` 把换下来的网格**返回给调用方**，由 `LoadedModel::retired_meshes` 持有。历史上这是必须的——那时 `render` 的 mesh 缓冲缓存键是「顶点指针 + 长度」，旧网格释放后新网格若复用同一地址就会命中旧键、渲染出上一套几何；现在键换成了构造时分配的 `MeshId`（见 `render-gpu-cache`），这个隐患已经不存在，保留机制只是**无害的冗余**（不再释放内存）。将来清理时可以直接改成 `drop`，不必再维护「永不释放」这条纪律。
 
 **网格名字**：`crates/scene` 导入时把 glTF 的 node/mesh 名字记进 `SceneNode.name` / `SceneObject.mesh_name`（新增字段）。它们**只用于显示**，缺失时退化为 `节点 #id` / `网格 #index`，不参与任何查找。
 

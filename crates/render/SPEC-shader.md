@@ -45,6 +45,32 @@ references: [render-gpu-cache]
 - 渲染器按 `HashMap<ShaderVariant, wgpu::RenderPipeline>` 缓存 pipeline：base 与 instanced 在
   构造时建，skin / 蒙皮阴影按需惰性建。
 
+## 顶点布局（交错 / 分离）
+
+网格顶点在 CPU 侧按属性分平面存储（`MeshVertices`：position / normal / uv / tangent / joints /
+weights 各一条 `Vec`），`joints` 直接用 `u32` 与 GPU 的 `Uint32x4` 同宽——**上传时不做任何逐元素转换**。
+
+GPU 侧支持两种布局，由 [`VertexLayoutKind`] 表达：
+
+| 布局 | buffer 数 | 上传 |
+| --- | --- | --- |
+| `Interleaved`（默认） | 1（`GpuVertex`，stride 80） | 从平面组装 `GpuVertex` 数组后上传（一次性合并） |
+| `Planar` | 6（每属性一条，stride = 属性字节数） | 六平面各自原始字节 `memcpy`（**零重排**） |
+
+三条不变量：
+
+1. **`VertexLayoutKind::layouts()` 是唯一来源**：管线的 `VertexState.buffers` 与网格的
+   `MeshVertexBinding` 都从它取，不允许各写一份——两者漂移只会在绘制时变成一条难读的 wgpu 校验错误。
+2. **布局对 shader 不可见**：`@location(N)` 与「哪个 buffer 提供它」无关，所以两种布局**共用同一份
+   着色器模块**（不重新链接）；但 `VertexState.buffers` 烘进 pipeline，所以 pipeline 缓存键是
+   `(ShaderVariant, VertexLayoutKind)`。
+3. **两种布局暴露同一组 `(location, format)`**，只是属性放在几条 buffer 里。这条由
+   `both_layouts_expose_the_same_attributes` 测试守住。
+
+源布局由导入层判定：所有属性共享同一个 `bufferView` 且 `View::stride() > 单个属性字节数` → 交错，
+否则分离（`crates/scene/src/lib.rs` 的 `detect_vertex_layout`）。属性缺失仍按旧规则填默认值，平面
+永远满长——「属性可选」是另一个变体维度，不在这里表达。
+
 ## 变体与 uniform 的分界线（决策）
 
 > 影响 pipeline 状态、bind group layout、entry point 签名的差异 → **编译期变体**；
@@ -77,6 +103,18 @@ Rust 侧常量（`light.rs` / `common.rs` / `cluster.rs`）在链接时注入 WE
 - `LightStorage.lights` 的数组长度在 naga IR 里等于 `light::MAX_LIGHTS`（常量单源）；
 - `instanced = false` 的产物里不存在 `InstanceData` storage 绑定（变体裁剪）；
 - 落盘 → 从磁盘链接 → 改坏磁盘文件后链接失败的往返（磁盘是真源）。
+
+顶点布局与着色器输入的对齐也在测试里守住，这两者以前是手写的两套东西：
+
+- `GpuVertex::layout()` 的 offset 全部来自 `std::mem::offset_of!`、format 来自字段类型
+  （`VertexFormatOf`），属性必须首尾相接覆盖整个 stride——**加字段忘了加属性**、**改字段宽度没改
+  format** 都会在测试里失败（前者还会先在 `From<&Vertex>` 构造点编译失败）。
+- `vertex_inputs_match_shader_locations`：用 naga 反射读出声明的 `@location` 与类型，与**两种布局**
+  逐槽比对。判据是**子集**——shader 可以只声明用到的槽位（`shadow_depth` 非蒙皮变体只读
+  `@location(0)`），但声明了的必须存在且类型一致；`forward_plus` 额外要求用满六个。
+- `both_layouts_expose_the_same_attributes`：交错与分离必须暴露同一组 `(location, format)`，
+  分离布局每条 buffer 只有一个属性、`offset == 0`、`stride` 等于该属性字节数。
+- `planar_vertices_stay_consistent`：`MeshVertices` 六个平面必须等长、`iter()` 能还原写入值。
 
 ## 已知限制
 

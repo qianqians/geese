@@ -12,6 +12,7 @@ use std::num::NonZeroU64;
 use bytemuck::{Pod, Zeroable};
 
 use crate::common::{GpuResourceCache, GpuVertex, WgpuRenderCommand};
+use crate::common::VertexLayoutKind;
 use crate::shader::{ShaderRoot, ShaderVariant};
 use crate::shadow::{
     compute_atlas_layout, CsmUniform, ShadowAtlas, MAX_CASCADES, CascadeConfig,
@@ -136,8 +137,8 @@ impl WgpuShadowAtlas {
 /// 逐 cascade 设置 viewport + VP uniform，渲染所有 shadow casters 到 atlas 对应区域。
 /// 复用 ForwardPlusPipeline 的 object bind group（group 1）和 mesh buffers。
 pub struct ShadowPass {
-    /// 按变体分派：base（不做蒙皮）/ `shadow`（蒙皮）。
-    pipelines: HashMap<ShaderVariant, wgpu::RenderPipeline>,
+    /// 按 `(变体, 顶点布局)` 分派：base（不做蒙皮）/ `shadow`（蒙皮）× 交错/分离。
+    pipelines: HashMap<(ShaderVariant, VertexLayoutKind), wgpu::RenderPipeline>,
     pipeline_layout: wgpu::PipelineLayout,
     /// 创建当前 pipeline 时的 shader 代次
     shader_generation: u64,
@@ -214,10 +215,18 @@ impl ShadowPass {
         });
 
         let mut pipelines = HashMap::new();
-        pipelines.insert(
-            ShaderVariant::NONE,
-            build_shadow_pipeline(device, &pipeline_layout, config, ShaderVariant::NONE),
-        );
+        for vertex_layout in VertexLayoutKind::ALL {
+            pipelines.insert(
+                (ShaderVariant::NONE, vertex_layout),
+                build_shadow_pipeline(
+                    device,
+                    &pipeline_layout,
+                    config,
+                    ShaderVariant::NONE,
+                    vertex_layout,
+                ),
+            );
+        }
 
         let atlas_layout = compute_atlas_layout(
             config.count.clamp(1, MAX_CASCADES),
@@ -244,26 +253,40 @@ impl ShadowPass {
         log::info!("[render] shadow pass pipelines rebuilt for new shader generation");
         self.pipelines.clear();
         self.shader_generation = crate::shader::generation();
-        let pipeline = build_shadow_pipeline(
-            device,
-            &self.pipeline_layout,
-            &self.config,
-            ShaderVariant::NONE,
-        );
-        self.pipelines.insert(ShaderVariant::NONE, pipeline);
+        for vertex_layout in VertexLayoutKind::ALL {
+            let pipeline = build_shadow_pipeline(
+                device,
+                &self.pipeline_layout,
+                &self.config,
+                ShaderVariant::NONE,
+                vertex_layout,
+            );
+            self.pipelines.insert((ShaderVariant::NONE, vertex_layout), pipeline);
+        }
     }
 
     /// 需要蒙皮阴影时创建 `shadow` 变体的 pipeline（惰性，避免无蒙皮场景多编一份 shader）。
     pub fn ensure_skin_variant(&mut self, device: &wgpu::Device, needed: bool) {
+        if !needed {
+            return;
+        }
         let variant = ShaderVariant {
             shadow: true,
             ..ShaderVariant::NONE
         };
-        if !needed || self.pipelines.contains_key(&variant) {
-            return;
+        for vertex_layout in VertexLayoutKind::ALL {
+            if self.pipelines.contains_key(&(variant, vertex_layout)) {
+                continue;
+            }
+            let pipeline = build_shadow_pipeline(
+                device,
+                &self.pipeline_layout,
+                &self.config,
+                variant,
+                vertex_layout,
+            );
+            self.pipelines.insert((variant, vertex_layout), pipeline);
         }
-        let pipeline = build_shadow_pipeline(device, &self.pipeline_layout, &self.config, variant);
-        self.pipelines.insert(variant, pipeline);
     }
 
     /// 返回 shadow VP bind group layout（用于创建额外 bind groups）。
@@ -328,7 +351,7 @@ impl ShadowPass {
             );
             pass.set_bind_group(0, &self.bind_group, &[(cascade_idx as u32) * vp_size]);
 
-            let mut active_variant: Option<ShaderVariant> = None;
+            let mut active_variant: Option<(ShaderVariant, VertexLayoutKind)> = None;
             for command in commands {
                 let mesh = match cache.mesh_buffers.get(&command.mesh_key) {
                     Some(m) => m,
@@ -336,14 +359,15 @@ impl ShadowPass {
                 };
                 // 蒙皮网格走 `shadow` 变体（真实动画姿势）；其余走 base。
                 let variant = ShaderVariant::for_shadow(command.variant);
-                if active_variant != Some(variant) {
-                    if let Some(pipeline) = self.pipelines.get(&variant) {
+                let key = (variant, command.vertex_layout);
+                if active_variant != Some(key) {
+                    if let Some(pipeline) = self.pipelines.get(&key) {
                         pass.set_pipeline(pipeline);
-                        active_variant = Some(variant);
+                        active_variant = Some(key);
                     }
                 }
                 pass.set_bind_group(1, &command.object_bind_group, &[]);
-                pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+                mesh.binding.bind(&mut pass);
                 pass.set_index_buffer(
                     mesh.index_buffer.slice(..),
                     wgpu::IndexFormat::Uint32,
@@ -360,6 +384,7 @@ fn build_shadow_pipeline(
     pipeline_layout: &wgpu::PipelineLayout,
     config: &CascadeConfig,
     variant: ShaderVariant,
+    vertex_layout: VertexLayoutKind,
 ) -> wgpu::RenderPipeline {
     let shader = crate::shader::require_module(device, ShaderRoot::ShadowDepth, variant);
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -369,7 +394,7 @@ fn build_shadow_pipeline(
         vertex: wgpu::VertexState {
             module: &shader,
             entry_point: "vs_main",
-            buffers: &[GpuVertex::layout()],
+            buffers: vertex_layout.layouts(),
             compilation_options: wgpu::PipelineCompilationOptions::default(),
         },
         fragment: None, // depth-only, no fragment

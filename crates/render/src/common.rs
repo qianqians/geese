@@ -9,7 +9,146 @@ use crate::{FilterMode, Material, MaterialLibrary, Texture, TextureFormat, Verte
 /// 若后续需要支持更多骨骼，可增大此值或改用独立的 storage buffer。
 pub const MAX_JOINTS: usize = 32;
 
-/// 共享给 forward+ 与 deferred+ 两条管线的 GPU 顶点格式。
+/// 顶点字段类型 → [`wgpu::VertexFormat`] 的编译期映射。
+///
+/// 顶点结构体新增/修改字段时，字段类型必须在这里有实现，否则**编译失败**——这让
+/// `layout()` 的 format 列不会和结构体字段类型悄悄脱节（例如把 `normal` 改成 `[f32; 4]`
+/// 却仍按 `Float32x3` 读取）。
+pub trait VertexFormatOf {
+    const FORMAT: wgpu::VertexFormat;
+}
+
+impl VertexFormatOf for [f32; 2] {
+    const FORMAT: wgpu::VertexFormat = wgpu::VertexFormat::Float32x2;
+}
+impl VertexFormatOf for [f32; 3] {
+    const FORMAT: wgpu::VertexFormat = wgpu::VertexFormat::Float32x3;
+}
+impl VertexFormatOf for [f32; 4] {
+    const FORMAT: wgpu::VertexFormat = wgpu::VertexFormat::Float32x4;
+}
+impl VertexFormatOf for [u32; 4] {
+    const FORMAT: wgpu::VertexFormat = wgpu::VertexFormat::Uint32x4;
+}
+
+/// 构造一个顶点属性。`offset` 必须来自 `std::mem::offset_of!`、format 必须来自字段类型，
+/// 两者都不许手写——字段换个顺序或换个宽度，layout 自动跟着走。
+pub const fn vertex_attribute<T: VertexFormatOf>(
+    offset: usize,
+    shader_location: u32,
+) -> wgpu::VertexAttribute {
+    wgpu::VertexAttribute {
+        offset: offset as wgpu::BufferAddress,
+        shader_location,
+        format: T::FORMAT,
+    }
+}
+
+/// 顶点数据的存储布局。
+///
+/// 两者对**着色器完全等价**：`@location(N)` 与「哪个 buffer 提供它」无关。差别只在
+/// `VertexState.buffers` 与 `set_vertex_buffer` 的槽位安排——所以两种布局必须是两条 pipeline，
+/// 但共享同一份着色器模块（布局不是 WESL 编译期 flag）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum VertexLayoutKind {
+    /// 一个 buffer、stride 80 的 `GpuVertex`（默认）。
+    #[default]
+    Interleaved,
+    /// 每个属性一个 buffer（位置 / 法线 / UV / 切线 / 关节 / 权重）。
+    Planar,
+}
+
+impl VertexLayoutKind {
+    /// 所有布局，供测试与遍历用。
+    pub const ALL: [Self; 2] = [Self::Interleaved, Self::Planar];
+
+    /// 管线的 `VertexState.buffers`，同时决定网格绑定要传几个 buffer、各是什么 stride。
+    ///
+    /// **这是唯一来源**：管线创建与网格上传都必须调它，否则管线里的 buffer 描述会和网格实际
+    /// 提供的 buffer 漂移（两者对不上时 wgpu 只会在绘制时报一条难读的校验错误）。
+    pub fn layouts(self) -> &'static [wgpu::VertexBufferLayout<'static>] {
+        match self {
+            Self::Interleaved => &INTERLEAVED_LAYOUTS,
+            Self::Planar => &PLANAR_LAYOUTS,
+        }
+    }
+}
+
+/// 交错：一个 buffer，六属性。
+static INTERLEAVED_LAYOUTS: [wgpu::VertexBufferLayout<'static>; 1] = [wgpu::VertexBufferLayout {
+    array_stride: std::mem::size_of::<GpuVertex>() as wgpu::BufferAddress,
+    step_mode: wgpu::VertexStepMode::Vertex,
+    attributes: &INTERLEAVED_ATTRIBUTES,
+}];
+
+static INTERLEAVED_ATTRIBUTES: [wgpu::VertexAttribute; 6] = [
+    vertex_attribute::<[f32; 3]>(std::mem::offset_of!(GpuVertex, position), 0),
+    vertex_attribute::<[f32; 3]>(std::mem::offset_of!(GpuVertex, normal), 1),
+    vertex_attribute::<[f32; 2]>(std::mem::offset_of!(GpuVertex, uv), 2),
+    vertex_attribute::<[f32; 4]>(std::mem::offset_of!(GpuVertex, tangent), 3),
+    vertex_attribute::<[u32; 4]>(std::mem::offset_of!(GpuVertex, joints), 4),
+    vertex_attribute::<[f32; 4]>(std::mem::offset_of!(GpuVertex, weights), 5),
+];
+
+// 分离：每个属性一个 buffer、一个属性、offset 0。属性表得各自成静态常量，
+// `VertexBufferLayout` 借的是切片，不能指向临时值。
+static PLANAR_POSITION: [wgpu::VertexAttribute; 1] = [vertex_attribute::<[f32; 3]>(0, 0)];
+static PLANAR_NORMAL: [wgpu::VertexAttribute; 1] = [vertex_attribute::<[f32; 3]>(0, 1)];
+static PLANAR_UV: [wgpu::VertexAttribute; 1] = [vertex_attribute::<[f32; 2]>(0, 2)];
+static PLANAR_TANGENT: [wgpu::VertexAttribute; 1] = [vertex_attribute::<[f32; 4]>(0, 3)];
+static PLANAR_JOINTS: [wgpu::VertexAttribute; 1] = [vertex_attribute::<[u32; 4]>(0, 4)];
+static PLANAR_WEIGHTS: [wgpu::VertexAttribute; 1] = [vertex_attribute::<[f32; 4]>(0, 5)];
+
+/// 分离：每个属性一条 buffer（stride = 该属性字节数）。
+static PLANAR_LAYOUTS: [wgpu::VertexBufferLayout<'static>; 6] = [
+    wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<[f32; 3]>() as wgpu::BufferAddress,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &PLANAR_POSITION,
+    },
+    wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<[f32; 3]>() as wgpu::BufferAddress,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &PLANAR_NORMAL,
+    },
+    wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<[f32; 2]>() as wgpu::BufferAddress,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &PLANAR_UV,
+    },
+    wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<[f32; 4]>() as wgpu::BufferAddress,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &PLANAR_TANGENT,
+    },
+    wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<[u32; 4]>() as wgpu::BufferAddress,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &PLANAR_JOINTS,
+    },
+    wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<[f32; 4]>() as wgpu::BufferAddress,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &PLANAR_WEIGHTS,
+    },
+];
+
+/// 一个网格的 GPU 顶点绑定：`buffers` 与 `layouts` 一一对应（交错 1 条、分离 6 条）。
+pub struct MeshVertexBinding {
+    pub buffers: Vec<wgpu::Buffer>,
+    pub layouts: &'static [wgpu::VertexBufferLayout<'static>],
+}
+
+impl MeshVertexBinding {
+    /// 逐槽位绑定。绘制前调用。
+    pub fn bind<'pass>(&'pass self, pass: &mut wgpu::RenderPass<'pass>) {
+        for (slot, buffer) in self.buffers.iter().enumerate() {
+            pass.set_vertex_buffer(slot as u32, buffer.slice(..));
+        }
+    }
+}
+
+/// 共享给 forward+、deferred+ 与 shadow pass 的 GPU 顶点格式。
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct GpuVertex {
@@ -22,47 +161,23 @@ pub struct GpuVertex {
 }
 
 impl GpuVertex {
-    pub fn layout<'a>() -> wgpu::VertexBufferLayout<'a> {
+    /// 单缓冲、六属性、`step_mode: Vertex`。
+    ///
+    /// offset 由 `offset_of!` 给出、format 由字段类型给出，因此这个布局**总是**跟结构体一致；
+    /// `gpu_vertex_layout_is_packed` 再保证「结构体里的每个字节都被某个属性覆盖」。
+    /// 交错布局的那一条 buffer 描述（属性表与 [`VertexLayoutKind::Interleaved`] 共用同一份）。
+    pub fn layout() -> wgpu::VertexBufferLayout<'static> {
         wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<GpuVertex>() as wgpu::BufferAddress,
             step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &[
-                wgpu::VertexAttribute {
-                    offset: 0,
-                    shader_location: 0,
-                    format: wgpu::VertexFormat::Float32x3,
-                },
-                wgpu::VertexAttribute {
-                    offset: std::mem::size_of::<[f32; 3]>() as wgpu::BufferAddress,
-                    shader_location: 1,
-                    format: wgpu::VertexFormat::Float32x3,
-                },
-                wgpu::VertexAttribute {
-                    offset: std::mem::size_of::<[f32; 6]>() as wgpu::BufferAddress,
-                    shader_location: 2,
-                    format: wgpu::VertexFormat::Float32x2,
-                },
-                wgpu::VertexAttribute {
-                    offset: std::mem::size_of::<[f32; 8]>() as wgpu::BufferAddress,
-                    shader_location: 3,
-                    format: wgpu::VertexFormat::Float32x4,
-                },
-                wgpu::VertexAttribute {
-                    offset: (std::mem::size_of::<[f32; 8]>() + std::mem::size_of::<[f32; 4]>())
-                        as wgpu::BufferAddress,
-                    shader_location: 4,
-                    format: wgpu::VertexFormat::Uint32x4,
-                },
-                wgpu::VertexAttribute {
-                    offset: (std::mem::size_of::<[f32; 8]>()
-                        + std::mem::size_of::<[f32; 4]>()
-                        + std::mem::size_of::<[u32; 4]>())
-                        as wgpu::BufferAddress,
-                    shader_location: 5,
-                    format: wgpu::VertexFormat::Float32x4,
-                },
-            ],
+            attributes: &INTERLEAVED_ATTRIBUTES,
         }
+    }
+}
+
+impl From<Vertex> for GpuVertex {
+    fn from(vertex: Vertex) -> Self {
+        Self::from(&vertex)
     }
 }
 
@@ -73,14 +188,58 @@ impl From<&Vertex> for GpuVertex {
             normal: [vertex.normal.x, vertex.normal.y, vertex.normal.z],
             uv: [vertex.uv.x, vertex.uv.y],
             tangent: vertex.tangent,
-            joints: [
-                u32::from(vertex.joints[0]),
-                u32::from(vertex.joints[1]),
-                u32::from(vertex.joints[2]),
-                u32::from(vertex.joints[3]),
-            ],
+            joints: vertex.joints,
             weights: vertex.weights,
         }
+    }
+}
+
+/// 把分平面顶点数据上传成 `MeshVertexBinding`。
+///
+/// - `Planar`：六个平面各一次原始字节拷贝（**零重排**）。
+/// - `Interleaved`：先把平面组装成 `GpuVertex` 数组再上传（一次性合并）。
+pub fn upload_mesh_vertices(
+    device: &wgpu::Device,
+    vertices: &crate::MeshVertices,
+    layout: VertexLayoutKind,
+) -> MeshVertexBinding {
+    debug_assert!(
+        vertices.is_consistent(),
+        "mesh vertex planes have inconsistent lengths"
+    );
+
+    fn buffer(device: &wgpu::Device, label: &str, bytes: &[u8]) -> wgpu::Buffer {
+        // 空缓冲在 wgpu 里非法；空网格本来也不该被绘制，这里兜个 4 字节。
+        let contents: &[u8] = if bytes.is_empty() { &[0u8; 4] } else { bytes };
+        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some(label),
+            contents,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        })
+    }
+
+    let buffers = match layout {
+        VertexLayoutKind::Planar => vec![
+            buffer(device, "mesh positions", bytemuck::cast_slice(&vertices.positions)),
+            buffer(device, "mesh normals", bytemuck::cast_slice(&vertices.normals)),
+            buffer(device, "mesh uvs", bytemuck::cast_slice(&vertices.uvs)),
+            buffer(device, "mesh tangents", bytemuck::cast_slice(&vertices.tangents)),
+            buffer(device, "mesh joints", bytemuck::cast_slice(&vertices.joints)),
+            buffer(device, "mesh weights", bytemuck::cast_slice(&vertices.weights)),
+        ],
+        VertexLayoutKind::Interleaved => {
+            let assembled: Vec<GpuVertex> = vertices.iter().map(GpuVertex::from).collect();
+            vec![buffer(
+                device,
+                "mesh interleaved vertices",
+                bytemuck::cast_slice(&assembled),
+            )]
+        }
+    };
+
+    MeshVertexBinding {
+        buffers,
+        layouts: layout.layouts(),
     }
 }
 
@@ -300,14 +459,20 @@ pub fn invert_4x4(m: [[f32; 4]; 4]) -> Option<[[f32; 4]; 4]> {
 
 // -------- GPU 资源缓存 --------
 
-/// 网格缓存键：(vertex_ptr, vertex_len, index_ptr, index_len)
-pub type MeshCacheKey = (u64, u64, u64, u64);
+/// 网格缓存键：`(MeshId, 顶点布局, 顶点数, 索引数)`。
+///
+/// 身份来自 [`crate::MeshId`]（构造时分配的自增 id），不是内存地址，所以
+/// 「旧网格释放 → 新网格复用同一地址」不会命中旧条目。两个长度只作冗余的健全性检查。
+pub type MeshCacheKey = (u64, u8, u64, u64);
 
 pub fn compute_mesh_key(mesh: &crate::ModelMesh) -> MeshCacheKey {
     (
-        mesh.vertices.as_ptr() as u64,
+        mesh.id.0,
+        match mesh.vertex_layout {
+            VertexLayoutKind::Interleaved => 0,
+            VertexLayoutKind::Planar => 1,
+        },
         mesh.vertices.len() as u64,
-        mesh.indices.as_ptr() as u64,
         mesh.indices.len() as u64,
     )
 }
@@ -318,8 +483,9 @@ pub struct CachedTexture {
     pub sampler: wgpu::Sampler,
 }
 
-pub struct CachedMeshBuffers {
-    pub vertex_buffer: wgpu::Buffer,
+pub struct CachedMesh {
+    /// 顶点绑定（交错 1 条 buffer / 分离 6 条）。
+    pub binding: MeshVertexBinding,
     pub index_buffer: wgpu::Buffer,
 }
 
@@ -335,7 +501,7 @@ pub struct CachedEntityResources {
 
 /// GPU 资源缓存，避免每帧重建 buffer 和重新上传纹理。
 pub struct GpuResourceCache {
-    pub mesh_buffers: HashMap<MeshCacheKey, CachedMeshBuffers>,
+    pub mesh_buffers: HashMap<MeshCacheKey, CachedMesh>,
     pub textures: HashMap<usize, CachedTexture>,
     pub entity_resources: HashMap<String, CachedEntityResources>,
 }
@@ -406,6 +572,8 @@ pub struct WgpuRenderCommand {
     pub instance_models: Vec<[[f32; 4]; 4]>,
     /// 本命令使用的着色器变体（`build_command` 按蒙皮决定，实例化归并时改写）。
     pub variant: crate::shader::ShaderVariant,
+    /// 网格的顶点存储布局（决定用哪条 pipeline）。
+    pub vertex_layout: VertexLayoutKind,
 }
 
 pub struct WgpuRenderQueue {
@@ -607,6 +775,94 @@ pub fn maybe_upload(
 mod tests {
     use super::*;
     use crate::{AlphaMode, Material, TextureHandle};
+
+    /// 顶点布局必须与结构体严丝合缝：属性按偏移排序后首尾相接，总长等于 stride。
+    ///
+    /// 这挡住的是「给 `GpuVertex` 加了一个字段，却忘了在 `layout()` 里加对应属性」——
+    /// 那种情况下 stride 变大、最后一个属性覆盖不到尾部，测试立刻失败，而不是让 GPU
+    /// 读到错位数据或悄悄丢字段。
+    #[test]
+    fn gpu_vertex_layout_is_packed() {
+        let layout = GpuVertex::layout();
+        assert_eq!(
+            layout.array_stride,
+            std::mem::size_of::<GpuVertex>() as u64,
+            "stride 必须等于结构体大小"
+        );
+
+        let mut attributes: Vec<wgpu::VertexAttribute> = layout.attributes.to_vec();
+        attributes.sort_by_key(|attribute| attribute.offset);
+
+        let mut cursor = 0u64;
+        for attribute in &attributes {
+            assert_eq!(
+                attribute.offset, cursor,
+                "@location({}) 与前一个属性之间有空隙或重叠：结构体字段变了，layout 没跟着变",
+                attribute.shader_location
+            );
+            cursor += attribute.format.size();
+        }
+        assert_eq!(
+            cursor, layout.array_stride,
+            "布局没有覆盖整个 stride：新增了顶点字段却没加对应属性？"
+        );
+    }
+
+    /// 两种布局必须暴露**同一组** `(location, format)`。
+    ///
+    /// 这是「同一份着色器服务两种布局」的前提：布局只改变属性放在几条 buffer、stride 多少，
+    /// 不改变属性集合与类型。否则同一条 pipeline 的着色器在两种布局下会读到不同类型。
+    #[test]
+    fn both_layouts_expose_the_same_attributes() {
+        use std::collections::BTreeMap;
+
+        fn attributes(
+            kind: VertexLayoutKind,
+        ) -> (
+            BTreeMap<u32, wgpu::VertexFormat>,
+            Vec<(u64, u64)>, // (stride, 属性数)
+        ) {
+            let mut map = BTreeMap::new();
+            let mut shape = Vec::new();
+            for layout in kind.layouts() {
+                shape.push((layout.array_stride, layout.attributes.len() as u64));
+                for attribute in layout.attributes {
+                    if kind == VertexLayoutKind::Planar {
+                        assert_eq!(
+                            attribute.offset, 0,
+                            "分离布局里每条 buffer 只有一个属性、offset 必须是 0"
+                        );
+                    }
+                    map.insert(attribute.shader_location, attribute.format);
+                }
+            }
+            (map, shape)
+        }
+
+        let (interleaved, interleaved_shape) = attributes(VertexLayoutKind::Interleaved);
+        let (planar, planar_shape) = attributes(VertexLayoutKind::Planar);
+
+        assert_eq!(
+            interleaved, planar,
+            "两种布局的属性集合/类型必须完全一致"
+        );
+        assert_eq!(interleaved_shape.len(), 1, "交错布局只有一条 buffer");
+        assert_eq!(planar_shape.len(), 6, "分离布局每个属性一条 buffer");
+
+        // 分离布局的 stride 必须等于该属性的字节数（否则就是有 padding 的交错，名不副实）
+        let expected = [
+            std::mem::size_of::<[f32; 3]>(),
+            std::mem::size_of::<[f32; 3]>(),
+            std::mem::size_of::<[f32; 2]>(),
+            std::mem::size_of::<[f32; 4]>(),
+            std::mem::size_of::<[u32; 4]>(),
+            std::mem::size_of::<[f32; 4]>(),
+        ];
+        for (i, (stride, count)) in planar_shape.iter().enumerate() {
+            assert_eq!(*count, 1);
+            assert_eq!(*stride, expected[i] as u64, "planar buffer #{i} stride");
+        }
+    }
 
     #[test]
     fn material_uniform_is_64_bytes() {

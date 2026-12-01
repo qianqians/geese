@@ -861,6 +861,159 @@ mod tests {
         );
     }
 
+    /// 着色器 entry point 在某个 `@location` 上声明的顶点输入类型。
+    fn format_of_naga_type(module: &naga::Module, ty: naga::Handle<naga::Type>) -> Option<wgpu::VertexFormat> {
+        use naga::{ScalarKind, TypeInner, VectorSize};
+
+        let TypeInner::Vector { size, scalar } = module.types[ty].inner else {
+            return None;
+        };
+        let components = match size {
+            VectorSize::Bi => 2,
+            VectorSize::Tri => 3,
+            VectorSize::Quad => 4,
+        };
+        match (scalar.kind, scalar.width, components) {
+            (ScalarKind::Float, 4, 2) => Some(wgpu::VertexFormat::Float32x2),
+            (ScalarKind::Float, 4, 3) => Some(wgpu::VertexFormat::Float32x3),
+            (ScalarKind::Float, 4, 4) => Some(wgpu::VertexFormat::Float32x4),
+            (ScalarKind::Uint, 4, 2) => Some(wgpu::VertexFormat::Uint32x2),
+            (ScalarKind::Uint, 4, 3) => Some(wgpu::VertexFormat::Uint32x3),
+            (ScalarKind::Uint, 4, 4) => Some(wgpu::VertexFormat::Uint32x4),
+            _ => None,
+        }
+    }
+
+    /// 递归收集一个参数（或它的 struct 成员）上的 `@location`。
+    ///
+    /// 两种常见写法都要认：`vs_main(@location(0) pos: vec3f, …)` 是参数自带 binding；
+    /// `vs_main(input: VertexInput)` 则是 binding 落在入参 struct 的成员上。
+    fn collect_locations(
+        module: &naga::Module,
+        ty: naga::Handle<naga::Type>,
+        binding: Option<&naga::Binding>,
+        inputs: &mut std::collections::BTreeMap<u32, wgpu::VertexFormat>,
+    ) {
+        match binding {
+            Some(naga::Binding::Location { location, .. }) => {
+                let format = format_of_naga_type(module, ty).unwrap_or_else(|| {
+                    panic!("@location({location}) 的类型不是受支持的顶点格式")
+                });
+                inputs.insert(*location, format);
+            }
+            Some(naga::Binding::BuiltIn(_)) => {} // instance_index 之类不是顶点属性
+            None => {
+                if let naga::TypeInner::Struct { members, .. } = &module.types[ty].inner {
+                    for member in members {
+                        collect_locations(module, member.ty, member.binding.as_ref(), inputs);
+                    }
+                }
+            }
+        }
+    }
+
+    /// 从链接产物里读出 vertex entry point 的 `(location, 类型)` 集合。
+    fn shader_vertex_inputs(wgsl: &str) -> std::collections::BTreeMap<u32, wgpu::VertexFormat> {
+        let module = naga::front::wgsl::parse_str(wgsl).expect("linked WGSL must parse");
+        let entry = module
+            .entry_points
+            .iter()
+            .find(|entry| entry.stage == naga::ShaderStage::Vertex)
+            .expect("shader has no vertex entry point");
+
+        let mut inputs = std::collections::BTreeMap::new();
+        for argument in &entry.function.arguments {
+            collect_locations(&module, argument.ty, argument.binding.as_ref(), &mut inputs);
+        }
+        inputs
+    }
+
+    /// **Rust 侧顶点布局 ↔ WGSL 侧 `@location` 的自动校验**。
+    ///
+    /// 这两处是手写的两套东西：`GpuVertex::layout()` 给出 `(shader_location, format)`，
+    /// `.wesl` 里写 `@location(N)` 与字段类型。以前它们只靠"看起来一样"对齐——给 shader
+    /// 换个 location 或改个字段宽度都不会有任何报错。这里用 naga 反射把两边逐槽比对。
+    ///
+    /// 判据是**子集**而非相等：shader 可以只声明它用到的槽位（`shadow_depth` 非蒙皮变体
+    /// 只读 `@location(0)`），但凡是它声明了的槽位，Rust 布局必须提供且类型一致。
+    #[test]
+    fn vertex_inputs_match_shader_locations() {
+        use std::collections::BTreeMap;
+
+        let library = embedded();
+        // 两种顶点布局都必须提供着色器声明的那些槽位（布局对 shader 不可见，所以逐个校验）。
+        let rust_inputs_of = |kind: crate::VertexLayoutKind| -> BTreeMap<u32, wgpu::VertexFormat> {
+            kind.layouts()
+                .iter()
+                .flat_map(|layout| layout.attributes.iter())
+                .map(|attribute| (attribute.shader_location, attribute.format))
+                .collect()
+        };
+        let layouts: Vec<(crate::VertexLayoutKind, BTreeMap<u32, wgpu::VertexFormat>)> =
+            crate::VertexLayoutKind::ALL
+                .into_iter()
+                .map(|kind| (kind, rust_inputs_of(kind)))
+                .collect();
+
+        let cases = [
+            (ShaderRoot::ForwardPlus, ShaderVariant::NONE),
+            (ShaderRoot::ForwardPlus, ShaderVariant::INSTANCED),
+            (ShaderRoot::ForwardPlus, ShaderVariant::SKIN),
+            (ShaderRoot::DeferredGeometry, ShaderVariant::NONE),
+            (
+                ShaderRoot::DeferredGeometry,
+                ShaderVariant {
+                    skin: true,
+                    ..ShaderVariant::NONE
+                },
+            ),
+            (ShaderRoot::ShadowDepth, ShaderVariant::NONE),
+            (
+                ShaderRoot::ShadowDepth,
+                ShaderVariant {
+                    shadow: true,
+                    ..ShaderVariant::NONE
+                },
+            ),
+        ];
+
+        for (root, variant) in cases {
+            let wgsl = library
+                .link(root, variant)
+                .unwrap_or_else(|err| panic!("{err}"));
+            let shader_inputs = shader_vertex_inputs(&wgsl);
+
+            for (kind, rust_inputs) in &layouts {
+                for (location, shader_format) in &shader_inputs {
+                    let rust_format = rust_inputs.get(location).unwrap_or_else(|| {
+                        panic!(
+                            "{} ({variant}, {kind:?}): shader 使用 @location({location})，                             但该布局没有这个槽位",
+                            root.stem()
+                        )
+                    });
+                    assert_eq!(
+                        rust_format,
+                        shader_format,
+                        "{} ({variant}, {kind:?}): @location({location}) 类型不一致——                         Rust 布局是 {rust_format:?}，shader 声明的是 {shader_format:?}",
+                        root.stem()
+                    );
+                }
+
+                // 主渲染路径必须用满六个槽位（shadow 的两个变体是刻意的子集）
+                if matches!(root, ShaderRoot::ForwardPlus) {
+                    assert_eq!(
+                        shader_inputs.len(),
+                        rust_inputs.len(),
+                        "{} ({kind:?}): forward_plus 应当声明全部 {} 个属性，实际 {} 个",
+                        root.stem(),
+                        rust_inputs.len(),
+                        shader_inputs.len()
+                    );
+                }
+            }
+        }
+    }
+
     /// `instanced` flag 打开才出现 storage 绑定，关闭时必须被裁掉。
     #[test]
     fn instanced_variant_shape() {
