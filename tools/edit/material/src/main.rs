@@ -149,7 +149,7 @@ impl EditorState {
 
         // ── egui 集成 ──
         let egui_ctx = egui::Context::default();
-        install_cjk_font(&egui_ctx);
+        edit_prefs::install_cjk_font(&egui_ctx);
         let egui_state = egui_winit::State::new(
             egui_ctx.clone(),
             egui::ViewportId::ROOT,
@@ -358,47 +358,6 @@ impl EditorState {
             self.app.zoom(scroll * 0.5);
         }
     }
-}
-
-/// 候选系统中文字体：egui 内置字体不含 CJK，不装就全是空框。
-const CJK_FONT_CANDIDATES: &[&str] = &[
-    "C:/Windows/Fonts/msyh.ttc",
-    "C:/Windows/Fonts/simhei.ttf",
-    "C:/Windows/Fonts/simsun.ttc",
-    "/System/Library/Fonts/PingFang.ttc",
-    "/System/Library/Fonts/STHeiti Medium.ttc",
-    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-    "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
-    "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
-];
-
-/// 装一款系统中文字体作为兜底字体（拉丁字符仍用 egui 自带字体）。
-fn install_cjk_font(ctx: &egui::Context) {
-    let mut fonts = egui::FontDefinitions::default();
-
-    let Some((path, bytes)) = CJK_FONT_CANDIDATES
-        .iter()
-        .find_map(|path| std::fs::read(path).ok().map(|bytes| (*path, bytes)))
-    else {
-        log::warn!("没找到可用的系统中文字体，界面中文会显示为空框");
-        return;
-    };
-
-    fonts
-        .font_data
-        .insert("cjk".to_string(), egui::FontData::from_owned(bytes));
-    for family in [
-        egui::FontFamily::Proportional,
-        egui::FontFamily::Monospace,
-    ] {
-        fonts
-            .families
-            .entry(family)
-            .or_default()
-            .push("cjk".to_string());
-    }
-    ctx.set_fonts(fonts);
-    log::info!("界面中文字体：{path}");
 }
 
 #[allow(deprecated)] // `EventLoop::create_window` 与 `EventLoop::run` 沿用引擎 game_runtime 的写法

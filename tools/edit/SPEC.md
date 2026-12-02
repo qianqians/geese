@@ -19,14 +19,14 @@ references: [render-gpu-cache]
 
 这套栈有两条**每个工具都要做**的硬性动作，缺一个就出可见故障：
 
-- **装系统中文字体**：egui 内置字体不含 CJK，不装则所有中文都是空框。每个工具的 `main.rs` 各带一份 `CJK_FONT_CANDIDATES` + `install_cjk_font`（目前三份，内容相同：msyh / simhei / simsun / PingFang / STHeiti / Noto CJK / 文泉驿），在创建 `egui::Context` 后立即 `set_fonts`，Proportional 与 Monospace 都挂兜底。
+- **装系统中文字体**：egui 内置字体不含 CJK，不装则所有中文都是空框。唯一实现在 `edit_prefs::font`（`CJK_FONT_CANDIDATES` + `install_cjk_font`，候选：msyh / simhei / simsun / PingFang / STHeiti / Noto CJK / 文泉驿），创建 `egui::Context` 后立即调一次；命中哪一款就把它追加到 `Proportional` 与 `Monospace` 两个族的末尾当**兜底**（拉丁字符仍用 egui 自带字体），一个都没读到就只打警告、退化为空框。
 - **渲染前调 `egui_renderer.update_buffers`**：`Renderer::render` 只读它填好的顶点/索引切片，漏调就在首帧 `unwrap` 空切片 panic（细节见下文 `scene` 的 egui-wgpu 0.29 坑），返回的 command buffer 必须一并提交。
 
 ## 组成
 
 | 目录 | 包 | 作用 |
 | --- | --- | --- |
-| `prefs/` | `edit-prefs`（lib） | 共用：「上次打开的东西」记录 |
+| `prefs/` | `edit-prefs`（lib） | 共用：「上次打开的东西」记录、`--workdir` 解析、窗口中文字体（`font` 模块，带 `egui` 依赖） |
 | `material/` | `material-editor` | 编辑工作目录下的 `assets/materials/*.material.json`，球体实时预览 |
 | `scene/` | `edit-scene`（bin `scene`） | 编辑工作目录下的 `assets/scenes/*.scene.json`：左栏拖模型、中间预览、右栏改 JSON |
 | `animation/` | `animation-preview` | 加载 glTF/GLB，播放/拖动它的骨骼动画剪辑，看蒙皮网格 |
@@ -79,8 +79,8 @@ references: [render-gpu-cache]
 - **改 JSON**：右栏是可编辑全文（等宽 + 行号 + 「格式化」）。停止输入 400ms 后解析并重建；解析或加载失败时画面停在上一版有效场景，错误写进右栏底部与状态栏，不弹窗。同一份文本只尝试一次（失败后不会每帧重试）。
 - **保存**：`保存` 按钮 / `Ctrl+S`；此外每次**成功**应用后也会自动写回当前文件（内容未变不写）；还没路径的场景（新建）在第一次成功应用时弹一次「另存为」，用户取消后不再纠缠、继续只在内存里编辑。打开/保存成功才写记录。
 - **重建前必须调 `WgpuSceneRenderer::clear_resource_cache()`**（见 `render-gpu-cache`）：旧网格释放后新顶点数组可能复用同一地址，命中旧指针键会画出上一套几何。
-- **egui-wgpu 0.29 的坑**：`Renderer::render` 只读 `update_buffers` 填好的顶点/索引切片，漏调就 `unwrap` 空切片 panic。本工具已在渲染前调用；其它工具出现同样 panic 同理处理。
-- **中文字体**：egui 内置字体不含 CJK，启动时按候选列表加载系统字体（`msyh.ttc` / `simhei.ttf` / `PingFang.ttc` / Noto CJK），都没找到就只打日志、退化为默认字体。
+- **egui-wgpu 0.29 的坑**：`Renderer::render` 只读 `update_buffers` 填好的顶点/索引切片，漏调就 `unwrap` 空切片 panic。三个工具都需在渲染前调用（共用的两条硬性动作见上文）。
+- **中文字体**：启动时调 `edit_prefs::install_cjk_font`（实现与候选列表见上文）。
 
 `script` 字段（物件的 Python behavior）在这里只被原样保留、**不执行**——运行的脚本见 `game-runtime-behaviors`。
 

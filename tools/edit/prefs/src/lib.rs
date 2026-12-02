@@ -1,4 +1,4 @@
-//! 编辑小工具共用的「上次打开的东西」记录 + 工作目录解析。
+//! 编辑小工具共用的「上次打开的东西」记录 + 工作目录解析 + 窗口中文字体。
 //!
 //! 每个工具启动时都必须指定一个**工作目录**（`--workdir <dir>`）。记录落在
 //! `<工作目录>/.data/<app>.json`，跟着工作目录一起搬走，不再写系统配置目录。
@@ -15,6 +15,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+
+pub mod font;
+
+pub use font::{install_cjk_font, CJK_FONT_CANDIDATES};
 
 /// 工作目录下存放工具记录的子目录。
 pub const DATA_DIR: &str = ".data";
