@@ -47,7 +47,9 @@ impl EditorApp {
                 yaw: -0.7,
                 pitch: 0.35,
                 focal_point: Point3::new(0.0, 0.0, 0.0),
-                distance: 3.2,
+                // 预览球半径 1、垂直 fov 60°：距离 3.2 时球会占满约 57% 窗高，
+                // 四周没有留白也没有地面参照，看着像“顶满屏”。4.0 落到约 45%。
+                distance: 4.0,
                 min_distance: 1.2,
                 max_distance: 20.0,
             },
