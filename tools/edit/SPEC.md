@@ -11,6 +11,8 @@ references: [render-gpu-cache]
 
 `tools/edit/` 放**单用途的开发者窗口工具**：一个目录一个工具，各自是独立的 Cargo bin 包（`cargo build` 直接在该目录里跑，不接入 `build.ps1`，也不进 `.vscode/settings.json` 的 linkedProjects）。它们不参与游戏运行时，只把引擎的某个数据侧能力单独拿出来看/改。
 
+这些包（含 `geese` CLI）统一用**静态 CRT**：`tools/.cargo/config.toml` 给 `windows + msvc` 加上 `-C target-feature=+crt-static`，产物只依赖系统 DLL，不再需要 `vcruntime140.dll` 与 `api-ms-win-crt-*`，拷到没装 VC++ 运行库的机器也能跑（代价是二进制变大，例如 `material-editor.exe` 约 +0.2MB）。两个前提：一是在**各自目录里**构建（Cargo 从当前工作目录向上找 `.cargo/config.toml`，在仓库根用 `--manifest-path` 构建读不到它）；二是不要把它提到仓库根——那样 `server/` / `client/` 的 PyO3 `cdylib` 也会被静态化，而 Python 扩展模块必须用动态 CRT。
+
 大而全的编辑器（原 `crates/editor/`）已整体移除——新增编辑能力时**优先加一个这样的小工具**，而不是重建一个多面板编辑器。`scene` 是这条规则的边界形态：它确实有三个面板，但职责仍然单一（只把 `.scene.json` 变成看得见的场景），不是原来那种一个窗口管全部资产、模式、打包、物理调试的全能编辑器。
 
 这三个工具和引擎运行时由 `geese` 命令行拉起（见 `tools-cli`）：`geese scene` / `material` / `animation` 找工程根并用 `--workdir` 传进来。

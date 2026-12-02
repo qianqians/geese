@@ -1,0 +1,14 @@
+# `tools/` 下的 Rust 工具（`geese` CLI 与 `tools/edit/*` 的四个编辑器）统一用**静态 CRT**：
+# Windows 上就是 `+crt-static`，产物只依赖系统 DLL，不再需要 vcruntime140.dll 与一堆
+# api-ms-win-crt-*.dll——拷到没装 VC++ 运行库的机器上也能直接跑。
+#
+# 只对 `windows + msvc` 生效；其它平台没有这个概念，保持默认。
+#
+# Cargo 从**当前工作目录**向上找 `.cargo/config.toml`，所以这些工具必须在自己的目录里
+# `cargo build`（这也是 `tools/edit` 的既定约定），本文件才会被读到。
+#
+# 不要把这条规则提到仓库根的 `.cargo/config.toml`：一旦加在那里，`server/`、`client/`
+# 的 PyO3 `cdylib` 也会被静态化，而 Python 扩展模块**必须**用动态 CRT（跨 CRT 分配内存
+# 会直接崩）。
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]

@@ -11,6 +11,8 @@ references: [tools-edit]
 
 `tools/cli` 产出 `geese`：把「找工程」和「拉起别的可执行文件」两件事收在一处。它**不链接引擎**（依赖只有 `serde` / `serde_json` / `toml` / `log`），也不自动构建任何东西——编辑器与运行时的产物必须先各自 `cargo build`（编辑器见 `tools-edit`）。
 
+产物是**静态 CRT**（`tools/.cargo/config.toml` 的 `+crt-static`，只对 windows-msvc 生效）：只依赖系统 DLL，不再需要 `vcruntime140.dll` / `api-ms-win-crt-*`。前提是**在 `tools/cli` 目录里**构建——Cargo 从当前工作目录向上找 `.cargo/config.toml`，在仓库根用 `--manifest-path` 构建读不到这条规则。
+
 ## 子命令
 
 | 命令 | 行为 | 失败 |
