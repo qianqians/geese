@@ -17,6 +17,11 @@ references: [render-gpu-cache]
 
 统一的窗口栈：`winit 0.30` + `wgpu 22.1` + `egui / egui-winit / egui-wgpu 0.29`，3D 画面渲染到窗口背景，egui 叠在上面；相机的轨道交互只在指针不落在 UI 上时生效（`egui_ctx.wants_pointer_input()`）。
 
+这套栈有两条**每个工具都要做**的硬性动作，缺一个就出可见故障：
+
+- **装系统中文字体**：egui 内置字体不含 CJK，不装则所有中文都是空框。每个工具的 `main.rs` 各带一份 `CJK_FONT_CANDIDATES` + `install_cjk_font`（目前三份，内容相同：msyh / simhei / simsun / PingFang / STHeiti / Noto CJK / 文泉驿），在创建 `egui::Context` 后立即 `set_fonts`，Proportional 与 Monospace 都挂兜底。
+- **渲染前调 `egui_renderer.update_buffers`**：`Renderer::render` 只读它填好的顶点/索引切片，漏调就在首帧 `unwrap` 空切片 panic（细节见下文 `scene` 的 egui-wgpu 0.29 坑），返回的 command buffer 必须一并提交。
+
 ## 组成
 
 | 目录 | 包 | 作用 |
@@ -63,7 +68,6 @@ references: [render-gpu-cache]
 - **工作目录就是项目目录**：材质从 `<工作目录>/assets/materials/` 读写，构造时直接 `MaterialStore::open`（其内部 `ensure_default_material_files` 补齐内置材质）。
 - 项目由启动参数唯一决定、运行期间不可切换，所以没有「选择项目/更换项目」入口；打不开时左栏显示错误文本。
 - 启动时用记录里的材质文件名定位选中项，不存在则落到第 0 个；切换选中材质即写回记录。
-- **中文字体**：与 `scene` 同一份候选列表装系统 CJK 字体（`install_cjk_font`），egui 自带字体不含中文，不装就全是空框。渲染前同样必须先调 `egui_renderer.update_buffers`（见下文 `scene` 的 egui-wgpu 0.29 坑），否则首帧就 `unwrap` 空切片 panic。
 
 ### `scene`
 
