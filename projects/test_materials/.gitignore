@@ -1,0 +1,6 @@
+# Geese 工程的运行数据与构建产物
+.geese/
+.data/
+target/
+__pycache__/
+*.pyc

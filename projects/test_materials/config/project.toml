@@ -1,0 +1,16 @@
+# test_materials 项目配置
+# 由 `geese create proj` 生成
+
+[project]
+name = "test_materials"
+template = "empty"
+scene = "assets/scenes/default.scene.json"
+
+[camera]
+type = "Free"
+fov = 60
+z_near = 0.1
+z_far = 1000
+eye_height = 1.7
+follow_offset = [0, 5, 8]
+follow_smooth = 0.1
