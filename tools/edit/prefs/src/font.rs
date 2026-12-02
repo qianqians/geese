@@ -50,3 +50,44 @@ pub fn install_cjk_font(ctx: &egui::Context) -> Option<&'static str> {
     log::info!("界面中文字体：{path}");
     Some(path)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    /// 界面上真实出现过的一批汉字（材质编辑器 + 场景编辑器的标签）。
+    const SAMPLE: &str = "材质编辑器 参数 金属度 粗糙度 透明度模式 场景 保存";
+
+    /// 比例族（标签、标题）与等宽族（场景编辑器的 JSON 文本）是否都拿到了字形。
+    ///
+    /// egui 的字体在第一次 `Context::run` 时才建立，所以这里必须真的跑一帧。
+    fn glyphs_available(ctx: &egui::Context) -> (bool, bool) {
+        let probe = Cell::new((false, false));
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let proportional = ctx.fonts(|f| f.has_glyphs(&egui::FontId::proportional(14.0), SAMPLE));
+            let monospace = ctx.fonts(|f| f.has_glyphs(&egui::FontId::monospace(14.0), SAMPLE));
+            probe.set((proportional, monospace));
+        });
+        probe.get()
+    }
+
+    #[test]
+    fn installed_font_provides_cjk_glyphs() {
+        let ctx = egui::Context::default();
+
+        // 前提：egui 自带字体不含 CJK，不装就是空框。
+        assert_eq!(
+            glyphs_available(&ctx),
+            (false, false),
+            "egui 自带字体竟然带中文，本测试的前提失效了"
+        );
+
+        let Some(path) = install_cjk_font(&ctx) else {
+            eprintln!("没有可用的系统中文字体，跳过字形检查");
+            return;
+        };
+        assert!(CJK_FONT_CANDIDATES.contains(&path), "命中了候选列表外的字体: {path}");
+        assert_eq!(glyphs_available(&ctx), (true, true));
+    }
+}

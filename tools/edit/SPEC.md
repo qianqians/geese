@@ -19,7 +19,7 @@ references: [render-gpu-cache]
 
 这套栈有两条**每个工具都要做**的硬性动作，缺一个就出可见故障：
 
-- **装系统中文字体**：egui 内置字体不含 CJK，不装则所有中文都是空框。唯一实现在 `edit_prefs::font`（`CJK_FONT_CANDIDATES` + `install_cjk_font`，候选：msyh / simhei / simsun / PingFang / STHeiti / Noto CJK / 文泉驿），创建 `egui::Context` 后立即调一次；命中哪一款就把它追加到 `Proportional` 与 `Monospace` 两个族的末尾当**兜底**（拉丁字符仍用 egui 自带字体），一个都没读到就只打警告、退化为空框。
+- **装系统中文字体**：egui 内置字体不含 CJK，不装则所有中文都是空框。唯一实现在 `edit_prefs::font`（`CJK_FONT_CANDIDATES` + `install_cjk_font`，候选：msyh / simhei / simsun / PingFang / STHeiti / Noto CJK / 文泉驿），创建 `egui::Context` 后立即调一次；命中哪一款就把它追加到 `Proportional` 与 `Monospace` 两个族的末尾当**兜底**（拉丁字符仍用 egui 自带字体），一个都没读到就只打警告、退化为空框。`font.rs` 里有一条单测钉住这条约定：装之前 `has_glyphs(中文)` 为假、装之后 `Proportional` 与 `Monospace` 都变真（egui 的字体在第一次 `Context::run` 才建立，所以测试要真跑一帧）。
 - **渲染前调 `egui_renderer.update_buffers`**：`Renderer::render` 只读它填好的顶点/索引切片，漏调就在首帧 `unwrap` 空切片 panic（细节见下文 `scene` 的 egui-wgpu 0.29 坑），返回的 command buffer 必须一并提交。
 
 ## 组成
