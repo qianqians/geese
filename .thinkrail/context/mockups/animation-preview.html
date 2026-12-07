@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>骨骼动画预览 — 窗口布局</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 24px;
+    background: #14161a; color: #d8dee9;
+    font-family: "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+    font-size: 13px;
+  }
+  .wrap { max-width: 1080px; margin: 0 auto; }
+  h1 { font-size: 15px; font-weight: 600; margin: 0 0 4px; color: #eceff4; }
+  .sub { color: #7b8698; font-size: 12px; margin-bottom: 16px; }
+
+  /* ── 窗口 ── */
+  .win {
+    border: 1px solid #2c313a; border-radius: 10px; overflow: hidden;
+    background: #1b1e24;
+    box-shadow: 0 18px 50px rgba(0,0,0,.45);
+  }
+  .titlebar {
+    display: flex; align-items: center; gap: 8px;
+    padding: 7px 12px; background: #22262e; border-bottom: 1px solid #2c313a;
+    font-size: 12px; color: #9aa5b5;
+  }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: #3b4252; }
+  .titlebar .grow { flex: 1; }
+  .titlebar .btn { font-size: 11px; padding: 3px 9px; }
+
+  .body { display: grid; grid-template-columns: 216px 1fr; height: 460px; }
+
+  /* ── 左栏：剪辑 ── */
+  .side {
+    border-right: 1px solid #2c313a; background: #191c22;
+    display: flex; flex-direction: column;
+  }
+  .side .head {
+    padding: 9px 12px; font-size: 11px; letter-spacing: .06em;
+    text-transform: uppercase; color: #6f7b8d; border-bottom: 1px solid #24282f;
+  }
+  .clips { padding: 6px; display: flex; flex-direction: column; gap: 2px; }
+  .clip {
+    display: flex; justify-content: space-between; align-items: center;
+    padding: 7px 9px; border-radius: 6px; color: #b9c3d1;
+  }
+  .clip .dur { color: #66707f; font-variant-numeric: tabular-nums; font-size: 11px; }
+  .clip.on { background: #2d4257; color: #e8f0fa; box-shadow: inset 0 0 0 1px #3d5c7a; }
+  .clip.on .dur { color: #9fbcd8; }
+  .side .foot { margin-top: auto; padding: 10px 12px; border-top: 1px solid #24282f; color: #66707f; font-size: 11px; line-height: 1.6; }
+
+  /* ── 右侧：视口 + 控制条 ── */
+  .main { display: flex; flex-direction: column; min-width: 0; }
+  .viewport {
+    position: relative; flex: 1;
+    background:
+      radial-gradient(120% 90% at 50% 8%, #2a3240 0%, #1a1e25 55%, #14171c 100%);
+    overflow: hidden;
+  }
+  .grid-horizon {
+    position: absolute; left: 50%; top: 58%; width: 190%; height: 1px;
+    transform: translateX(-50%) rotate(-1.2deg);
+    background: linear-gradient(90deg, transparent, #33404f 20%, #3b4a5c 50%, #33404f 80%, transparent);
+    opacity: .55;
+  }
+  .char { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -46%); }
+  .char svg { display: block; }
+  .hint {
+    position: absolute; left: 12px; bottom: 10px; font-size: 11px; color: #556072;
+  }
+  .badge {
+    position: absolute; right: 12px; top: 10px;
+    background: rgba(34,38,46,.82); border: 1px solid #333a45; border-radius: 6px;
+    padding: 5px 9px; font-size: 11px; color: #96a1b1; font-variant-numeric: tabular-nums;
+  }
+
+  /* ── 底部控制条 ── */
+  .bar { border-top: 1px solid #2c313a; background: #1e222a; padding: 9px 12px; display: flex; flex-direction: column; gap: 8px; }
+  .row { display: flex; align-items: center; gap: 8px; }
+  .btn {
+    border: 1px solid #39414e; background: #262b34; color: #d3dbe6;
+    border-radius: 6px; padding: 5px 11px; font-size: 12px; cursor: default; white-space: nowrap;
+  }
+  .btn.primary { background: #2d4257; border-color: #41708f; color: #e8f2fb; }
+  .combo {
+    display: inline-flex; align-items: center; gap: 14px;
+    border: 1px solid #39414e; background: #262b34; border-radius: 6px;
+    padding: 5px 10px; font-size: 12px; color: #d3dbe6; min-width: 176px;
+  }
+  .combo .arrow { margin-left: auto; color: #6f7b8d; font-size: 10px; }
+  .time { margin-left: auto; font-variant-numeric: tabular-nums; color: #a9b4c4; font-size: 12px; }
+
+  .track {
+    position: relative; height: 22px; display: flex; align-items: center;
+  }
+  .track .rail { position: absolute; left: 0; right: 0; height: 4px; border-radius: 2px; background: #2b323d; }
+  .track .fill { position: absolute; left: 0; width: 41%; height: 4px; border-radius: 2px; background: #41708f; }
+  .track .knob {
+    position: absolute; left: 41%; width: 12px; height: 12px; margin-left: -6px;
+    border-radius: 50%; background: #cfe3f5; box-shadow: 0 0 0 3px rgba(65,112,143,.35);
+  }
+  .track .tick { position: absolute; top: 14px; font-size: 10px; color: #556072; font-variant-numeric: tabular-nums; }
+
+  /* ── 状态栏 ── */
+  .status {
+    display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
+    padding: 6px 12px; border-top: 1px solid #2c313a; background: #171a20;
+    font-size: 11.5px; color: #7f8b9c;
+  }
+  .status b { color: #b9c3d1; font-weight: 500; }
+  .warn { color: #e2b04a; }
+  .status .sep { color: #333a45; }
+
+  /* ── 空状态弹窗（无记录时） ── */
+  .empty-note {
+    margin-top: 18px; border: 1px dashed #333a45; border-radius: 10px; padding: 16px;
+    color: #7f8b9c; font-size: 12px; line-height: 1.7;
+  }
+  .empty-note b { color: #b9c3d1; font-weight: 500; }
+  .legend { margin-top: 18px; display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 10px 22px; font-size: 12px; color: #8b97a8; }
+  .legend k { color: #cfd8e4; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>骨骼动画预览 — 窗口布局</h1>
+  <div class="sub">tools/edit/animation · 与 tools/edit/material 同一套 winit + wgpu + egui 栈</div>
+
+  <div class="win">
+    <div class="titlebar">
+      <div class="dot"></div><div class="dot"></div><div class="dot"></div>
+      <span class="grow"></span>
+      <span>Geese 骨骼动画预览 — hero.glb</span>
+      <span class="grow"></span>
+      <span class="btn">打开模型…</span>
+    </div>
+
+    <div class="body">
+      <!-- 左：剪辑列表 -->
+      <div class="side">
+        <div class="head">剪辑 3</div>
+        <div class="clips">
+          <div class="clip on"><span>idle</span><span class="dur">2.00s</span></div>
+          <div class="clip"><span>run</span><span class="dur">0.83s</span></div>
+          <div class="clip"><span>attack</span><span class="dur">1.25s</span></div>
+        </div>
+        <div class="foot">
+          点击切换剪辑并从头播放<br />
+          左键拖动旋转 · 滚轮缩放
+        </div>
+      </div>
+
+      <!-- 右：视口 + 控制条 -->
+      <div class="main">
+        <div class="viewport">
+          <div class="grid-horizon"></div>
+          <div class="char">
+            <!-- 一个抽象的蒙皮角色剪影：表示渲染出来的模型 -->
+            <svg width="150" height="290" viewBox="0 0 150 290" fill="none">
+              <ellipse cx="75" cy="283" rx="42" ry="6" fill="#0d1015" opacity=".7"/>
+              <circle cx="75" cy="34" r="22" fill="#3c4a5c"/>
+              <path d="M75 56 V150" stroke="#3c4a5c" stroke-width="30" stroke-linecap="round"/>
+              <path d="M75 78 L42 92" stroke="#3c4a5c" stroke-width="14" stroke-linecap="round"/>
+              <path d="M75 78 L108 96" stroke="#3c4a5c" stroke-width="14" stroke-linecap="round"/>
+              <path d="M42 92 L34 140" stroke="#3c4a5c" stroke-width="11" stroke-linecap="round"/>
+              <path d="M108 96 L118 142" stroke="#3c4a5c" stroke-width="11" stroke-linecap="round"/>
+              <path d="M68 168 L58 252" stroke="#3c4a5c" stroke-width="18" stroke-linecap="round"/>
+              <path d="M84 168 L96 250" stroke="#3c4a5c" stroke-width="18" stroke-linecap="round"/>
+              <path d="M58 252 L52 276" stroke="#3c4a5c" stroke-width="13" stroke-linecap="round"/>
+              <path d="M96 250 L104 274" stroke="#3c4a5c" stroke-width="13" stroke-linecap="round"/>
+            </svg>
+          </div>
+          <div class="badge">30 fps · 24 关节</div>
+          <div class="hint">视口：模型本体，蒙皮随剪辑实时变形</div>
+        </div>
+
+        <div class="bar">
+          <div class="row">
+            <div class="combo">idle (2.00s)<span class="arrow">▼</span></div>
+            <span class="btn primary">⏸ 暂停</span>
+            <span class="btn">⟲ 重置</span>
+            <span class="time">0.82s / 2.00s</span>
+          </div>
+          <div class="track">
+            <div class="rail"></div>
+            <div class="fill"></div>
+            <div class="knob"></div>
+            <div class="tick" style="left:0">0s</div>
+            <div class="tick" style="left:49%">1s</div>
+            <div class="tick" style="right:0">2s</div>
+          </div>
+        </div>
+
+        <div class="status">
+          <span><b>hero.glb</b> · D:\assets\hero.glb</span>
+          <span class="sep">|</span>
+          <span>关节 <b>24</b> / 32</span>
+          <span class="sep">|</span>
+          <span>剪辑 <b>3</b></span>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="empty-note">
+    <b>无记录 / 记录失效时</b>：启动时先读 <code>%APPDATA%\geese\animation-preview.json</code>；
+    没有记录或记录的路径已不存在 → 直接弹原生文件对话框（filter: .gltf / .glb）。
+    取消选择 → 空状态窗口，中央提示「未选择模型」+「打开模型…」按钮。<br />
+    <span style="color:#e2b04a">关节数超过 32 时</span>状态栏该处变黄：<b>关节 47 / 32 ⚠</b>（render 的 MAX_JOINTS 上限，超出部分不参与蒙皮）。
+  </div>
+
+  <div class="legend">
+    <div><k>渲染</k>：scene::import_scene → Scene::update_animation → render_queue(None) → Forward+</div>
+    <div><k>播放</k>：每帧 dt 驱动 player；拖时间轴时暂停并原地采样（dt=0）</div>
+    <div><k>材质</k>：glTF 自带的 MaterialLibrary 直接用</div>
+    <div><k>相机</k>：Orbit，初始距离按 scene.bounds 自动取景</div>
+  </div>
+</div>
+</body>
+</html>

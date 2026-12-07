@@ -1,0 +1,264 @@
+{
+  "version": 6,
+  "todos": [],
+  "groups": [
+    {
+      "id": "g_7c9aae962b1c",
+      "title": "场景物件的 Python behavior",
+      "todos": [
+        {
+          "id": "t_b060a06c6139",
+          "title": "场景侧：ScriptDef 与 SceneObject 绑定字段",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-11-19T07:20:05.070Z",
+          "updatedAt": "2026-11-19T07:22:34.848Z",
+          "note": "ScriptDef(path/class/props) 进 manifest；SceneObject 加 entity_type + scripts；loader 对 objects/models 分别挂上（模型挂根对象，entity_type=model）",
+          "summary": "场景侧的数据与加载打通（不依赖 pyo3）：\n- 新增 `script::ScriptDef { path, class, props }`，`SceneObject` 增加 `entity_type: String` 与 `scripts: Vec<ScriptDef>`（6 处构造点补齐；prefab 实例化的对象先把 `entity_type` 填成 `object_type`，脚本绑定推迟）。\n- `SceneObjectDef` 与 `ModelRef` 各加 `#[serde(default, skip_serializing_if = \"Vec::is_empty\")] script: Vec<ScriptDef>`——旧场景文件不用改也能读。\n- loader：程序化物件的 `entity_type` = `object_type`、脚本照抄；模型条目把脚本挂到**根节点对应的对象**（`node.parent.is_none()` 的第一个）并把它的 `entity_type` 标成 `model`。\n- 顺带给 `ScriptDef` 加了带/不带 props 的解析回写单测。",
+          "verification": "- `cd crates/scene && cargo build` → 通过\n- `cargo test` → 60 + 4 通过（含新增 `script_def_parses_with_and_without_props`）",
+          "commitSubject": "feat(scene): 场景物件可声明 Python behavior 脚本",
+          "artifacts": [
+            {
+              "kind": "commit",
+              "sha": "b5d41ea5dd4f529f4ce9f41fc7ff678cc434f6b1",
+              "label": "场景侧：ScriptDef 与 SceneObject 绑定字段"
+            }
+          ]
+        },
+        {
+          "id": "t_dee63b2609d3",
+          "title": "game_runtime::behaviors 脚本宿主",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-11-19T07:20:05.070Z",
+          "updatedAt": "2026-11-19T07:32:31.531Z",
+          "note": "py_behavior 基类 + PyTransform；geese 内置模块与全局注入；BehaviorHost 负责 start/update/end、transform 同步、模块缓存、错误上抛",
+          "summary": "`crates/game_runtime/src/behaviors.rs`（feature `behaviors`）：\n- `behavior` 基类（`#[pyclass(subclass)]`）+ `transform` 值对象；`geese` 内置模块注册进 `sys.modules`，加载脚本时再把基类注入模块字典。\n- 脚本执行**不能**用 `PyModule::from_code`（它边建边跑，来不及注入基类 → `NameError`）：改成先建模块、`setattr(behavior)`、再 `py.run` 到该模块字典。\n- `BehaviorHost`：按「场景脚本集合签名」增量重建（Python 游戏运行时的场景是运行时才建的），`update` 里同步局部变换与 `dt` → 调 `update(dt)` → 只把**改过**的变换写回 `node.local_transform`（避免欧拉角/四元数每帧来回转换漂移）。\n- props 按关键字参数传给类；`entity_id` 由基类用 uuid 生成；错误统一转成带「脚本路径 + 类名 + 回调名」的 `Err`。\n- 路径相对工程根解析；同名脚本用「名字净化 + 路径哈希」的模块名避免互相覆盖。",
+          "verification": "- `cd crates/game_runtime && cargo build` → 通过\n- `cargo test` → 2 个 behaviors 单测通过（路径解析、模块名唯一）",
+          "commitSubject": "feat(runtime): Python behavior 脚本宿主",
+          "artifacts": [
+            {
+              "kind": "commit",
+              "sha": "bea18fca337b6ef03c2703205eec22a7ffb72511",
+              "label": "game_runtime::behaviors 脚本宿主"
+            }
+          ]
+        },
+        {
+          "id": "t_0fbcd83df10b",
+          "title": "接进两个运行时并默认开启 feature",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-11-19T07:20:05.070Z",
+          "updatedAt": "2026-11-19T07:32:31.751Z",
+          "note": "run_event_loop 与 python_runtime::run_game 各持一个 host，在 update_world_transforms 之前 tick；behaviors = [python-runtime]，default 开启",
+          "summary": "- `geese_game`（场景预览）：`GameState` 持 `BehaviorHost`，帧内 `sync + update` 后调 `scene.update_world_transforms()`（这条路径原来根本不重算世界矩阵，不加重算脚本改了也看不见），关窗/Esc 时 `end()`。\n- `python_runtime::run_game`：同样在 `update_world_transforms()` 之前 tick；`launch_python_game` 记下工程根供脚本路径解析。\n- `Cargo.toml`：`behaviors = [\\\"python-runtime\\\"]` 且 `default = [\\\"behaviors\\\"]`——`geese run` 开箱即带脚本。\n- 两个运行时都会踩到的事实：`extension-module` 模式不会自动初始化解释器，场景预览入口显式 `prepare_freethreaded_python()`；`geese_game` 因此链接 `python3XX.dll`。\n- 配套改了 `tools/cli`：启动调试窗口时把 `python` 的 `sys.base_prefix` 前置到子进程 `PATH`（否则双击/命令行启动都报 `python314.dll: cannot open shared object file`）。",
+          "verification": "- `cd crates/game_runtime && cargo build` → 通过（默认 feature 即 behaviors）\n- `cd tools/cli && cargo build && cargo test` → 通过",
+          "commitSubject": "feat(runtime): 场景预览与 Python 游戏两个入口都驱动 behavior 脚本"
+        },
+        {
+          "id": "t_2e9b31dff3f4",
+          "title": "写示例脚本并实跑验证",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-11-19T07:20:05.070Z",
+          "updatedAt": "2026-11-19T07:32:35.389Z",
+          "note": "临时工程里写一个旋转 cube 的脚本，用 geese run 看到转动；再驗 start/end 日志、异常退出、删除对象/关窗时 end()",
+          "summary": "用 `geese create proj` 生成临时工程，写一个 `spinner(behavior)`（`__init__(speed=90)`、`start/update/end` 里打印并改 `self.transform.rotation`），场景里给橙色立方体挂上、蓝色立方体不挂，然后 `geese run` 实跑：\n- 两张相隔 0.7s 的截图对比：橙色立方体在转、蓝色不动 → 变换写回生效；\n- 终端日志：`start` 打印出 `entity_type=cube`、`props={'speed': 90.0}`、`entity_id=<uuid>`；`update#1/#60/#120` 带 `dt`；关窗后 `end after 232 frames` → 生命周期与 props 传参都对；\n- 故意在 `start` 里 `raise RuntimeError` → 打日志 `脚本 .\\\\scripts/spinner.py 的类 spinner 在 start() 里出错：故意炸一下` 且进程退出 → 错误策略生效；\n- 场景编辑器加载同一份带 `script` 的场景：`场景重建成功（default.scene.json）：模型 0 个，程序化物体 2 个，三角面 24` → 新字段不影响编辑器。",
+          "verification": "- `geese run` + 两帧截图对比 → 立方体旋转\n- 脚本 stdout → start/update#1,#60,#120/end 全部如期打印\n- 破坏脚本 → 错误日志 + 进程退出\n- `scene.exe` 打开带 scripts 的场景 → 正常重建渲染",
+          "commitSubject": "test(behaviors): 示例脚本与生命周期实跑验证"
+        },
+        {
+          "id": "t_91c85d0ab582",
+          "title": "更新规格",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-11-19T07:20:05.070Z",
+          "updatedAt": "2026-11-19T07:32:37.909Z",
+          "note": "场景格式新增 script/entity_type 与 behavior 契约写进对应 spec；任务规格退休",
+          "summary": "新增 `crates/game_runtime/SPEC.md`（id `game-runtime-behaviors`，draft）：场景 JSON 的 `script` 写法、`entity_type` 取值、`behavior` 的成员表与两种取用方式（内置模块 / 自动注入）、生命周期与「签名变化即 end+start」的缘由、transform 写回与 `update_world_transforms` 的必要性、错误即崩溃的策略、feature 与 python DLL/PATH 前提、推迟项。\\n同时补了两处交叉：`tools/cli/SPEC.md` 记录启动调试窗口时前置 python `base_prefix` 到 PATH 的原因；`tools/edit/SPEC.md` 说明 `script` 字段在编辑器里只保留不执行。`spec_validate` 通过。",
+          "verification": "- `spec_validate` → no issues found",
+          "commitSubject": "docs: 记录 behavior 脚本契约与 python 运行前提"
+        }
+      ]
+    },
+    {
+      "id": "g_dd3b9545095f",
+      "title": "geese 命令行工具",
+      "todos": [
+        {
+          "id": "t_b36582305558",
+          "title": "新建 tools/cli 骨架与参数解析",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-11-19T05:51:16.252Z",
+          "updatedAt": "2026-11-19T05:53:10.536Z",
+          "note": "包 geese-cli / bin geese；子命令枚举 + 用法文本 + 退出码（参数错误 2）",
+          "summary": "新建 `tools/cli`（包 `geese-cli`，bin `geese`），与 `tools/edit/*` 一样独立构建、不链接引擎，依赖只有 `serde`/`serde_json`/`toml`/`log`/`env_logger`。\n- `cli.rs`：`Command` 枚举（`CreateProj`/`OpenEditor`/`Run`/`Reload`/`Help`）+ 用法文本；`create` 是两级子命令（`create proj`），其余子命令不接受参数。\n- 退出码约定：无参/help → 0；参数错误 → 2（附用法）；运行期错误 → 1。\n- 选择「参数解析纯逻辑、执行放 main」的分层，让解析与后面几条子命令的行为都能被单测覆盖。",
+          "verification": "- `cd tools/cli && cargo build` → 通过，无警告\n- `cargo test` → 20 通过（含解析相关的 5 个）",
+          "commitSubject": "feat(cli): 新建 geese 命令行骨架与子命令解析",
+          "artifacts": [
+            {
+              "kind": "commit",
+              "sha": "ead0c84dfc8ce81000420b3ad275d99679f2c631",
+              "label": "新建 tools/cli 骨架与参数解析"
+            }
+          ]
+        },
+        {
+          "id": "t_5e79a0c30977",
+          "title": "工程定位与 create proj",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-11-19T05:51:16.252Z",
+          "updatedAt": "2026-11-19T05:53:10.707Z",
+          "note": "向上找 config/project.toml；空目录校验；模板写入只补缺失、不覆盖；单测",
+          "summary": "`project.rs`：向上逐级找 `config/project.toml` 定位工程根（含起始目录自己），`create` 据此实现「已有工程直接返回」。\n- 空目录校验：有任何条目就报错退出（用户选的策略），不覆盖任何既有文件；写文件统一走「只补缺失」。\n- 模板：`project.toml`（name = 目录名、template = empty、scene 指向默认场景 + camera 段）、`default.scene.json`（用 `serde_json` 生成：一块地面 + 一盏方向光，打开就有东西看，不手写 JSON 字符串）、`assets/models/.gitkeep`、`.gitignore`（`.geese/`、`.data/`、`target/`、`__pycache__/`、`*.pyc`）。\n- `ProjectConfig` 只解析本工具关心的两段（`project.name/scene`、`game.type`），camera/player 等段忽略且不校验。",
+          "verification": "- `cargo test project::` → 5 个用例通过（向上查找、空目录建工程、非空/已有工程拒绝、模板可回读、Python 判定）",
+          "commitSubject": "feat(cli): 工程定位与 create proj 模板"
+        },
+        {
+          "id": "t_e703a7097d13",
+          "title": "二进制查找与缺失报错",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-11-19T05:51:16.252Z",
+          "updatedAt": "2026-11-19T05:53:13.283Z",
+          "note": "GEESE_BIN_DIR → CLI 同目录 → 仓库各 target/{debug,release}；找不到列出路径 + cargo build 提示；单测",
+          "summary": "`binaries.rs`：四个产物（`scene` / `material-editor` / `animation-preview` / `geese_game`）的查找顺序 = `$GEESE_BIN_DIR` → CLI 自身目录 → 仓库根下各自 `target/{debug,release}`。\n- 仓库根用「向上找含 `tools/edit` 的目录」判定，因为三个编辑器各自是独立 Cargo 包、产物分散在 `tools/edit/*/target/`，而 `geese_game` 可能在仓库 `target/` 或 `crates/game_runtime/target/`，两个位置都查。\n- 找不到时 `Missing` 列出所有找过的完整路径 + 该跑的 `cargo build`，明确「不自动构建」。\n- `candidate_dirs`/`resolve_in` 与 `resolve` 拆开，前者纯逻辑可单测（env 优先、exe 同目录次之、debug 先于 release）。",
+          "verification": "- `cargo test binaries::` → 4 个用例通过（优先级、仓库根标记、双位置、缺失文案）",
+          "commitSubject": "feat(cli): 按固定路径查找编辑器与运行时二进制"
+        },
+        {
+          "id": "t_31f1e5a730df",
+          "title": "run/reload 与 .geese/dev.json",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-11-19T05:51:16.252Z",
+          "updatedAt": "2026-11-19T05:53:16.629Z",
+          "note": "python 工程 cargo run，否则 geese_game；前台透传；reload 读 pid 杀掉重拉；单测覆盖分发与状态文件",
+          "summary": "`dev.rs` + `main.rs` 的 `run`/`reload`：\n- 分发：`[game].type = \"python\"` → 工程根 `cargo run`（要求工程自带 `Cargo.toml`，否则给出明确报错）；否则 → `geese_game <工程根> <配置里的场景>`。\n- `run` 前台阻塞、stdio 全透传；启动后把 `{pid, cwd, argv, kind, started_at}` 写进 `<工程>/.geese/dev.json`，并顺手把 `.geese/` 补进工程 `.gitignore`（只补缺失）。\n- 退出时**只删 pid 与自己子进程相同的记录**——`reload` 杀掉旧进程后写的新记录不会被旧 `run` 清掉。\n- `reload`：读记录 → 存活就终止并等它真退出 → 按记录的 argv 前台重拉（记录缺失/为空才回落到按配置重新规划）。\n- 进程存活/终止走系统命令（Windows `tasklist`/`taskkill`，类 Unix `kill -0/-TERM/-KILL`），不为此加平台 crate。",
+          "verification": "- `cargo test dev::` → 6 个用例通过（记录往返与按 pid 选择性删除、坏记录忽略、场景/Python 规划、argv 重放、pid 0 视为不在）",
+          "commitSubject": "feat(cli): run 按工程配置启动调试窗口，reload 依据 dev.json 重启"
+        },
+        {
+          "id": "t_d74934362b81",
+          "title": "构建并实跑验证",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-11-19T05:51:16.252Z",
+          "updatedAt": "2026-11-19T06:02:37.241Z",
+          "note": "cargo build/test；临时目录跑 create proj（再次执行应直接返回、非空目录应报错）、scene 缺二进制报错、run/reload 真拉窗口",
+          "summary": "`cargo build`/`cargo test`（21 通过）+ 逐条实跑验证，期间发现并修掉一个真实竞态：\n- **竞态**：`run` 的收尾「读记录 → 比较 pid → 删除」不是原子的。`reload` 杀掉旧进程后旧 `run` 立刻醒来清理，而 `reload` 几乎同时写入新记录——顺序稍差就把新记录删了，`reload` 的第二次窗口从此「找不到」。改成「先改名挪开拿独占，再核对内容」，挪走的若是新记录就放回；补了单测 `removal_keeps_a_newer_record`。\n- 顺带修掉 `run_foreground` 启动失败时无条件附加 `geese_game` 构建提示的问题（Python 工程失败时提示会指错方向）。\n- 为验证 `run` 真建了 `crates/game_runtime`（`geese_game.exe`，1m22s），确认 `run` 能在生成的工程里找到并拉起真实运行时窗口。",
+          "verification": "- `cargo build` → 通过，0 警告\n- `cargo test` → 21 通过\n- `create proj`（空目录）→ 4 个文件；再跑一次 → 「已存在工程 demo」码 0；非空目录 → 码 1；`demo/assets` 下跑 → 认到上级工程\n- 工程外 `geese scene` → 「不在 Geese 工程内」码 1\n- 参数错误（`run scene`、`bogus`）→ 用法 + 码 2\n- 把 `geese.exe` 拷到无仓库标记的临时目录 → 「找不到 scene.exe」列出路径 + `cargo build` 提示，码 1\n- `geese scene` → 真实启动 scene 编辑器，工作目录 = 工程根（截图确认）\n- `geese run`（假 `geese_game` 桩，`GEESE_BIN_DIR`）→ `.geese/dev.json` 记录 pid/argv、`.gitignore` 补 `.geese/`；`geese reload` → 旧 pid 被杀、新 pid 记录保留（竞态修复生效）；子进程退出后记录自动消失\n- `geese run`（真 `geese_game`）→ 打开「Geese Game」窗口渲染生成的默认场景；`geese reload` → 换 pid 重开",
+          "commitSubject": "fix(cli): reload 与 run 的状态记录删除竞态",
+          "artifacts": [
+            {
+              "kind": "commit",
+              "sha": "90f5bc8d6bdfb450034ed30136123e888025b8a2",
+              "label": "构建并实跑验证"
+            }
+          ]
+        },
+        {
+          "id": "t_0680b0dc784c",
+          "title": "更新规格",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-11-19T05:51:16.252Z",
+          "updatedAt": "2026-11-19T06:02:26.128Z",
+          "note": "tools/edit/SPEC.md 或新建 CLI 规格；记录子命令契约与状态文件格式",
+          "summary": "新建 `tools/cli/SPEC.md`（id `tools-cli`，draft）：子命令表与退出码、工程判定与 `create proj` 的最小骨架/空目录规则、`run` 的 Python-vs-场景分发及其理由、`.geese/dev.json` 字段与「先挪开再核对」的清理规则、二进制查找顺序与「不自动构建」、进程存活/终止用系统命令的原因，以及推迟项。\\n`tools/edit/SPEC.md` 补一句「这三个工具和运行时由 `geese` 拉起」，并在 frontmatter 用 `references` 双向挂钩（`tools-cli` → `tools-edit`）。`spec_validate` 通过。",
+          "verification": "- `spec_validate` → no issues found",
+          "commitSubject": "docs(cli): 记录 geese 子命令契约、dev.json 与二进制查找规则"
+        }
+      ]
+    },
+    {
+      "id": "g_927c755e2aef",
+      "title": "scene 场景编辑器工具",
+      "todos": [
+        {
+          "id": "t_e2dbb5870f3b",
+          "title": "给 WgpuSceneRenderer 加清空 GPU 资源缓存的 API",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-11-17T09:33:40.375Z",
+          "updatedAt": "2026-11-17T09:34:25.108Z",
+          "note": "ScenePipeline 新增 clear_resource_cache()，清 mesh_buffers/textures/entity_resources；重建前调用避免陈旧指针键错渲",
+          "summary": "为「整体重建场景」提供了一个安全的缓存失效入口：\n- `GpuResourceCache::clear()` 清空 `mesh_buffers` / `textures` / `entity_resources` 三张表（只清空，不改变每帧上传路径）。\n- `ScenePipeline` 新增必实现的 `clear_resource_cache()`，Forward+ 与 Deferred+ 各自转发到自己的 cache —— 两条管线都覆盖，不会出现「只修了 Forward+」的半套。\n- `WgpuSceneRenderer::clear_resource_cache()` 作为 facade 暴露给工具层。\\n之所以三张表一起清：不只 mesh 键（顶点指针+长度）会陈旧，材质纹理句柄在重建后也从 0 重新分配、实体 id 会复用，单独清 mesh 仍会错渲。",
+          "verification": "- `cd crates/render && cargo build` → Finished（3 条既有警告，无新增）",
+          "commitSubject": "feat(render): 新增 clear_resource_cache 供整体重建场景时丢弃旧 GPU 缓存",
+          "artifacts": [
+            {
+              "kind": "commit",
+              "sha": "d628707e068e98fe7667eba3b269517c7e37feea",
+              "label": "给 WgpuSceneRenderer 加清空 GPU 资源缓存的 API"
+            }
+          ]
+        },
+        {
+          "id": "t_c047e8a2ad79",
+          "title": "doc/models/pick 三层纯逻辑与单测",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-11-17T09:33:40.375Z",
+          "updatedAt": "2026-11-17T09:53:40.155Z",
+          "note": "doc: 文本↔SceneManifest、插入 model、错误定位；models: 扫 assets/models 分组 + id 去重；pick: 屏幕射线 → y=0 交点",
+          "summary": "工具的纯逻辑层与 16 个单测（`cargo test` 全绿）：\n- `doc.rs`：`SceneManifest` 文本 ↔ 值、`insert_model`（相对路径 + id 去重 + 两位小数 + `-0.0` 归一）、`relative_path`（`..` 拼装、跨盘符退化为绝对路径）、防抖状态机（`due`/`take_attempt`，同一份文本只尝试一次）。\n- `models.rs`：递归扫 `assets/models`，跳隐藏目录与符号链接、深度上限 8、按目录分组排序。\n- `pick.rs`：屏幕 → NDC → 射线 → `y=0` 交点，以及反向投影；用 `camera::Camera` 做投影/反投影往返测试，确认落点与光标一致。",
+          "verification": "- `cd tools/edit/scene && cargo test` → 16 通过",
+          "commitSubject": "feat(scene): 场景文档、模型扫描与拖放落点的纯逻辑层及其单测"
+        },
+        {
+          "id": "t_4e925ea878bf",
+          "title": "窗口骨架与三栏 UI",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-11-17T09:33:40.375Z",
+          "updatedAt": "2026-11-17T09:53:47.092Z",
+          "note": "winit/wgpu/egui 骨架 + 中文字体 + 轨道相机 + 左中右三栏 + 顶栏文件操作",
+          "summary": "`tools/edit/scene` 的 winit/wgpu/egui 骨架与三栏 UI：\n- `main.rs`：窗口、Forward+ 渲染器、egui 叠加、轨道相机输入（左键旋转 / 中键平移 / 滚轮缩放，UI 或拖放时不抢输入）。\n- 三栏：左模型分组列表（`dnd_drag_source`）、中预览（落点十字 + 「松手放置 …」提示 + 空场景提示）、右 JSON（行号栏 + 等宽 `TextEdit` + 格式化按钮 + 底部错误条）。\n- 两个实测踩到的坑一并修掉：egui-wgpu 0.29 必须自己调 `update_buffers`（否则首帧 `unwrap` 空切片 panic）；取景改用对象 aabb 并集 + 距离下限 2.5（`Scene::bounds` 在空/微小场景会给出 ±100 默认盒，相机被推到几百单位外）。\n- 中文字体从系统候选列表加载（egui 内置字体无 CJK）。",
+          "verification": "- `cargo build` → 通过（本 crate 无警告）\n- 实跑截图：三栏布局、中文界面、模型 + 程序化物体均可见",
+          "commitSubject": "feat(scene): 场景编辑器窗口骨架与三栏 UI"
+        },
+        {
+          "id": "t_21c344b80d82",
+          "title": "接通拖放添加、防抖重建与自动保存",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-11-17T09:33:40.375Z",
+          "updatedAt": "2026-11-17T09:53:50.196Z",
+          "note": "从左侧拖入 → 落点插入 JSON → 400ms 防抖 → clear cache + load_scene_from_manifest → 成功即写回文件",
+          "summary": "把左栏拖放、JSON 编辑与场景重建打通：\n- 松手时按 `y=0` 交点把 `{id, path, transform.translation}` 追加进 `models`，立刻应用并把相机焦点挪到落点。\n- 重建 = 先 `clear_resource_cache()` 再 `load_scene_from_manifest`；成功后按需自动写回文件，没有路径的场景只弹一次「另存为」。\n- 右栏文本改动 400ms 防抖应用；解析/加载失败保留上一版场景并把错误写到右栏底部与状态栏。\n- 修了一个静默失效的顺序 bug：原来先把文本写回 `doc.text` 再调 `set_text`，`set_text` 判定「内容没变」直接返回，防抖计时永远不启动，改 JSON 完全不生效。\n- 顺带补上 `Ctrl+S`。",
+          "verification": "- 合成鼠标拖拽（PowerShell SendInput）→ JSON 追加 `quad`/`quad_2`、路径 `../models/quad.gltf`、落点 `[1.72, 0.0, -0.92]`，文件落盘为新 id\n- 在 JSON 编辑器里键入字符造成语法错 → `第 3 行 · key must be a string`，画面停在上一版、不落盘\n- 在合法位置键入字符 → 400ms 后重建并自动保存（文件 `name` 变 `smokeQ`）\n- `cargo test` → 16 通过",
+          "commitSubject": "feat(scene): 拖放添加模型、防抖重建与自动保存"
+        },
+        {
+          "id": "t_d266ebad5996",
+          "title": "cargo build 并本地实跑",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-11-17T09:33:40.375Z",
+          "updatedAt": "2026-11-17T09:53:53.144Z",
+          "note": "工具目录 cargo build；用临时工作目录跑一遍（拖入模型 / 改坏 JSON / 保存）",
+          "summary": "工具目录独立构建 + 真实窗口实跑，覆盖打开场景、渲染、拖放、改 JSON、自动保存。发现并确认两个环境/实现层面的事实：\n- 工作目录放在 `%TEMP%` 下时写盘会被拒（`os error 5`，同一路径用 PowerShell/Rust 探测可写），换到普通目录即正常——属于该环境的目录权限/沙箱限制，不是写盘逻辑问题（`edit-prefs` 更新 `.gitignore` 同样被拒，可互相印证）。\n- 全程未改 `build.ps1` / `.vscode/settings.json`：新工具按 `tools/edit/SPEC.md` 的约定独立构建。",
+          "verification": "- `cd tools/edit/scene && cargo build` → 通过\n- `cargo test` → 16 通过\n- 实跑（`--workdir` 普通目录）→ 打开/渲染/拖放/编辑/自动保存全部走通，窗口无 panic",
+          "commitSubject": "chore(scene): 构建与本地实跑验证"
+        },
+        {
+          "id": "t_db980c027cfd",
+          "title": "更新 tools/edit/SPEC.md",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-11-17T09:33:40.375Z",
+          "updatedAt": "2026-11-17T09:53:56.967Z",
+          "note": "组成表加 scene 行 + 工具契约小节；记录 clear_resource_cache 这一引擎侧依赖",
+          "summary": "规格层落定（`spec_validate` 通过）：\n- `tools/edit/SPEC.md`：组成表新增 `scene/`、新增 `### scene` 契约小节（输入来源、预览加载路径与取景、拖放落点与 id/路径规则、防抖与错误处理、保存与另存为、字体、egui-wgpu 的坑、已知限制），并在「是什么」里写明 `scene` 是「小工具」原则的边界形态（三栏但职责单一），避免后来人拿它当重建全能编辑器的授权。\n- 新增 `crates/render/SPEC.md`（id `render-gpu-cache`，status draft）：把「GPU 缓存以 CPU 指针/句柄为键且只增不汰」这条反复踩到的隐性契约写成规格，并规定整体重建场景前必须 `clear_resource_cache()`、新管线实现时必须一起实现该方法。",
+          "verification": "- `spec_validate` → no issues found",
+          "commitSubject": "docs: 记录 scene 工具契约与渲染器 GPU 缓存边界"
+        }
+      ]
+    }
+  ],
+  "summary": "## Summary\n\n场景里的每个物件现在可以绑 Python 脚本：在 `objects[]`/`models[]` 条目上写 `script: [{ \"path\", \"class\", \"props\" }]`，脚本里的类继承引擎提供的 `behavior`，实现 `start()` / `update(dt)` / `end()` 即可驱动自己的物件。`self.transform` 读写所属对象的局部变换（translation / rotation 欧拉角度 / scale），`self.entity_id` 是 behavior 实例自己的 uuid，`self.entity_type` 取对象的 `object_type`（模型为 `model`），`props` 以关键字参数传给类构造函数。\n\n关键取舍：\n- **`behavior` 既在内置模块 `geese` 里，也自动注入脚本全局**——两种写法都能用，`class cube(behavior)` 不需要 import。\n- **脚本集合按签名增量重建**（`end` 全部 → 重新实例化 → `start` 全部）：Python 游戏运行时的场景是运行时才建的，不能假设一次加载定终身；顺带把「场景重载 = 全部 end/start」这条生命周期免费实现了。\n- **只写回改过的变换**：脚本没碰 `transform` 就不动节点，避免欧拉角↔四元数每帧互转造成的漂移。\n- **错误即崩溃**（用户明确选择）：读文件/编译/找不到类/未继承 behavior/回调抛异常 → 打日志后进程非零退出，不静默跳过。\n- **默认开 `behaviors`（拖入 pyo3）**，让 `geese run` 开箱能跑脚本；代价是 `geese_game` 链接 `python3XX.dll`，所以 `geese` CLI 启动调试窗口时会把 python 的 `sys.base_prefix` 前置到子进程 `PATH`。\n\n## Changes\n\n- `crates/scene`：新增 `ScriptDef { path, class, props }`；`SceneObject` 增加 `entity_type` 与 `scripts`（6 处构造点同步更新）；`SceneObjectDef` / `ModelRef` 加 `script`（旧场景文件不用改）；loader 把模型条目的脚本挂到根对象。\n- `crates/game_runtime`：新增 `behaviors` 模块（基类 + `geese` 模块 + `BehaviorHost`）；`GameState` 与 `python_runtime::run_game` 各接一个宿主；`Cargo.toml` 加 `behaviors` feature 并默认开启、新增 `uuid` 依赖。\n- `tools/cli`：`run`/`reload` 启动子进程时前置 python `base_prefix` 到 `PATH`。\n- 修掉三个实跑才暴露的问题：`PyModule::from_code` 边建边跑导致注入 `behavior` 太晚（`NameError`）；场景预览路径从不调 `update_world_transforms()`；`extension-module` 模式不自动初始化解释器（缺 `prepare_freethreaded_python`）。\n- 新 spec `crates/game_runtime/SPEC.md`（`game-runtime-behaviors`），并在 `tools/cli`、`tools/edit` 里补了交叉说明。\n- **未做/推迟**：prefab 实例绑脚本、脚本间通信与事件、编辑器预览跑脚本、脚本热重载（`geese reload` 重启窗口即可）。\n- **未验证**：Python 游戏工程（`python_runtime`）那条路径只做了代码接线与编译验证，没有拿真实 Python 游戏跑一遍脚本；多脚本顺序（正序 start / 逆序 end）只有代码保证。\n\n## Testing\n\n- `cd crates/scene && cargo test` → 60 + 4 通过；`cd crates/game_runtime && cargo test` → 2 通过；`cd tools/cli && cargo test` → 21 通过\n- `cargo build`：`crates/scene` / `crates/game_runtime`（默认 behaviors）/ `tools/edit/{scene,animation,material}` / `tools/cli` 全部通过\n- 实跑 `geese run`（临时工程 + `spinner(behavior)`）：两帧截图对比橙色立方体在转、蓝的不动；日志确认 `start` 拿到 `entity_type=cube`、`props={'speed': 90.0}`、`entity_id=<uuid>`，`update` 每帧有 `dt`，关窗后 `end after 232 frames`\n- 故意 `raise` 于 `start` → 错误日志带脚本路径/类名/回调名，进程退出\n- 场景编辑器打开同一份带 `script` 的场景 → 正常重建渲染（新字段不影响编辑器）"
+}

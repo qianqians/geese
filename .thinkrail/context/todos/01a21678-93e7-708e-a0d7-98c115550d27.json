@@ -1,0 +1,96 @@
+{
+  "version": 6,
+  "todos": [],
+  "groups": [
+    {
+      "id": "g_afdf4abc328f",
+      "title": "将 Pi AI Agent 嵌入 tools/cli",
+      "todos": [
+        {
+          "id": "t_1f3cd179374c",
+          "title": "在 tools/cli 中新增 geese ai 子命令与 geese-agent 二进制查找",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-11-26T07:44:04.133Z",
+          "updatedAt": "2026-11-26T07:46:33.144Z",
+          "note": "cli.rs (Command::Ai), binaries.rs (Binary::Agent), main.rs (run_ai) + cargo test",
+          "summary": "在 `tools/cli` 中接入 `geese ai` 子命令与打包版 Agent 二进制查找逻辑。\n- `src/cli.rs`：新增 `Command::Ai(Vec<String>)`，支持无参进入交互式 TUI 或将后续参数原样透传给 Agent。\n- `src/binaries.rs`：新增 `Binary::Agent`（`geese-agent`），按 `$GEESE_BIN_DIR` → `geese` 同级目录 → `tools/cli/agent/dist` 顺序查找，缺失时提示 `cd tools/cli/agent && bun install && bun run build`。\n- `src/main.rs`：要求位于 Geese 工程内（`project::require_root`），以工程根为工作目录启动 `geese-agent`，并注入 `GEESE_CLI_BIN` 环境变量且将 `geese` 目录前置到 `PATH`，供 Agent 内部工具直接调用 `geese reload`。",
+          "verification": "cd tools/cli && cargo test → 23 passed",
+          "commitSubject": "feat(cli): 新增 geese ai 子命令与 geese-agent 二进制查找",
+          "artifacts": [
+            {
+              "kind": "commit",
+              "sha": "144c30c1737f6a1701ae1695cd60db04e45e1020",
+              "label": "在 tools/cli 中新增 geese ai 子命令与 geese-agent 二进制查找"
+            }
+          ]
+        },
+        {
+          "id": "t_850142d17e96",
+          "title": "在 tools/cli/agent 中实现内置 Geese 规范与专属工具的打包版 Pi Agent",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-11-26T07:44:04.133Z",
+          "updatedAt": "2026-11-26T08:14:54.290Z",
+          "note": "tools/cli/agent/ (package.json, src/geese-prompt.ts, src/geese-extension.ts, src/main.ts) + bun test & bun build --compile",
+          "summary": "在 `tools/cli/agent` 中实现封装 Pi Coding Agent 的独立工程，内置 Geese 引擎专属上下文与工具集：\n- `src/geese-prompt.ts`：系统提示词扩展，涵盖 Geese 工程结构约定、`.scene.json` 场景格式、`.material.json` PBR 材质规范以及 Python `behavior` 脚本生命周期与错误策略。\n- `src/geese-extension.ts`：实现 Geese 引擎专属扩展，注入 `before_agent_start` 提示词钩子，并注册 3 个专属工具：\n  - `geese_project_info`：查看工程配置与资产清单、`.geese/dev.json` 调试窗口运行状态。\n  - `geese_validate_scene`：校验场景与材质 JSON 结构合法性及引用的模型/脚本文件路径是否存在。\n  - `geese_reload`：后台启动 `geese reload` 并轮询确认新 PID 写入后立即返回，不阻塞会话。\n- `src/bootstrap.ts`：运行时资产引导层，确保在 Bun 单文件独立分发时自动准备主题与运行时配置。\n- `test/geese-extension.test.ts`：覆盖配置解析、资产清单扫描、场景校验与 reload 检测的单元测试。\n- `package.json`：配置 `bun build --compile` 构建脚本，产出单文件可执行文件 `tools/cli/agent/dist/geese-agent.exe`。",
+          "verification": "- cd tools/cli/agent && bun test → 5 pass\n- cd tools/cli/agent && bun run build → dist/geese-agent.exe built (121MB)\n- cd projects/My && geese ai --help → displayed agent help",
+          "commitSubject": "feat(cli/agent): 实现内置 Geese 引擎扩展并支持 Bun 打包单文件 Agent",
+          "artifacts": [
+            {
+              "kind": "change",
+              "path": "tools/cli/agent/.gitignore"
+            },
+            {
+              "kind": "change",
+              "path": "tools/cli/agent/package-lock.json"
+            },
+            {
+              "kind": "change",
+              "path": "tools/cli/agent/package.json"
+            },
+            {
+              "kind": "change",
+              "path": "tools/cli/agent/src/bootstrap.ts"
+            },
+            {
+              "kind": "change",
+              "path": "tools/cli/agent/src/geese-extension.ts"
+            },
+            {
+              "kind": "change",
+              "path": "tools/cli/agent/src/geese-prompt.ts"
+            },
+            {
+              "kind": "change",
+              "path": "tools/cli/agent/src/main.ts"
+            },
+            {
+              "kind": "change",
+              "path": "tools/cli/agent/test/geese-extension.test.ts"
+            }
+          ]
+        },
+        {
+          "id": "t_8799be3f864e",
+          "title": "同步更新 tools/cli/SPEC.md 并完成 spec 校验",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-11-26T07:44:04.133Z",
+          "updatedAt": "2026-11-26T08:15:28.666Z",
+          "note": "amending-specs.md: 更新 tools/cli/SPEC.md，执行 spec_validate，删除 TASK-cli-pi-agent.md",
+          "summary": "更新 `tools/cli/SPEC.md`，记录 `geese ai` 子命令、二进制解析路径、环境变量传递约定以及 `tools/cli/agent` 内置扩展与工具契约，并完成 spec 校验与临时 task-spec 退场。",
+          "verification": "spec_validate → Spec-graph is valid: no issues found.",
+          "commitSubject": "docs(cli): 在 tools/cli/SPEC.md 中记录 geese ai 与内置 Agent 契约",
+          "artifacts": [
+            {
+              "kind": "change",
+              "path": "tools/cli/SPEC.md"
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "summary": "## Summary\n\n完成了将 Pi AI Coding Agent 以「Bun 单文件打包 + Geese 专属 Extension」方式嵌入 Geese 命令行工具（`tools/cli`）的全流程实现。\n\n开发者现在可以在任意 Geese 工程目录下运行：\n- `geese ai`：以当前工程根为工作目录直接启动内置的交互式 AI Agent TUI。\n- `geese ai <参数...>`：透传任意参数或提示词（例如 `geese ai -p \"给场景添加一个旋转方块\"`、`geese ai --continue`）。\n\n内置 Agent 开箱具备 Geese 引擎全套规范知识（场景清单 JSON Schema、PBR 材质 JSON、Python behavior 脚本生命周期与错误策略），并提供三个专属工具：\n- `geese_project_info`：查看工程配置与资产清单、`.geese/dev.json` 调试窗口运行状态。\n- `geese_validate_scene`：静态校验 `.scene.json` 与 `.material.json` 结构及引用的模型/脚本文件是否存在。\n- `geese_reload`：后台触发 `geese reload` 刷新调试预览窗口并确认新 PID 后立即返回。\n\n## Changes\n\n- **`tools/cli/src/cli.rs`**：`Command` 枚举新增 `Ai(Vec<String>)` 分支，支持无参进入 TUI 或向 Agent 透传任意参数，并更新 `geese help` 用法说明。\n- **`tools/cli/src/binaries.rs`**：新增 `Binary::Agent`，按优先级在 `$GEESE_BIN_DIR` → `geese` 同级目录 → `tools/cli/agent/dist/geese-agent` 中解析可执行文件，缺失时提示 `cd tools/cli/agent && bun install && bun run build`。\n- **`tools/cli/src/main.rs`**：实现 `run_ai`，要求在工程根内执行，以工程根为工作目录前台启动 `geese-agent`，并注入 `GEESE_CLI_BIN` 环境变量与 `PATH` 前置。\n- **`tools/cli/agent/`**：\n  - `package.json`：配置 `@mariozechner/pi-coding-agent`、`@sinclair/typebox` 及 `bun build --compile` 打包脚本。\n  - `src/geese-prompt.ts`：Geese 引擎规范系统提示词（坐标系、场景 JSON、材质 JSON、Python behavior 契约）。\n  - `src/geese-extension.ts`：Geese 引擎专属 Pi Extension，注册 `before_agent_start` 钩子及 `geese_project_info`、`geese_validate_scene`、`geese_reload` 3 个专属工具。\n  - `src/bootstrap.ts` & `src/main.ts`：单文件独立运行时资产自解压与入口启动。\n  - `test/geese-extension.test.ts`：覆盖配置解析、资产扫描、场景校验与 reload 检测的单元测试。\n- **`tools/cli/SPEC.md`**：同步更新 `geese ai` 子命令、二进制查找路径、环境变量契约与内置 Agent 扩展功能规范。\n\n## Testing\n\n- `cd tools/cli && cargo test` → 23 passed\n- `cd tools/cli/agent && bun test` → 5 passed (27 expect calls)\n- `cd tools/cli/agent && bun run build` → 成功产出单文件独立可执行文件 `dist/geese-agent.exe` (121MB)\n- `cd projects/My && ../../tools/cli/target/debug/geese.exe ai --help` → 成功拉起 `geese-agent` 并输出帮助文档\n- `cd test_project && ../tools/cli/target/debug/geese.exe ai` → 正确报错退出（码 1，提示不在 Geese 工程内）\n- `spec_validate` → Spec-graph is valid: no issues found."
+}

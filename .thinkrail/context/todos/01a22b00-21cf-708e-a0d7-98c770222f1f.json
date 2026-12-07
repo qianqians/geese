@@ -1,0 +1,232 @@
+{
+  "version": 6,
+  "todos": [],
+  "groups": [
+    {
+      "id": "g_f4494943204f",
+      "title": "网格改存分平面顶点数据",
+      "todos": [
+        {
+          "id": "t_4c85317f42ad",
+          "title": "重写 ModelMesh 为分平面存储并提供逐顶点视图",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-12-01T08:29:49.004Z",
+          "updatedAt": "2026-12-01T08:45:04.981Z",
+          "note": "render/src/mesh.rs：MeshVertices、Vertex 视图、iter/position、joints u32、VertexLayoutKind 字段",
+          "summary": "`MeshVertices`（六个平面）+ `Vertex` 降级为视图类型；`ModelMesh.vertex_layout` 记录源布局；`joints` 升为 `u32`。",
+          "verification": "- `cargo check -p` 无效（无 workspace），逐 crate check → render 0 error",
+          "commitSubject": "refactor(render): ModelMesh 改存分平面顶点数据",
+          "artifacts": [
+            {
+              "kind": "change",
+              "path": "crates/py_engine/src/lib.rs"
+            },
+            {
+              "kind": "change",
+              "path": "crates/render/src/deferred_plus.rs"
+            },
+            {
+              "kind": "change",
+              "path": "crates/render/src/passes/deferred_geometry_node.rs"
+            },
+            {
+              "kind": "change",
+              "path": "crates/render/src/passes/forward_node.rs"
+            },
+            {
+              "kind": "change",
+              "path": "crates/render/src/shadow_pass.rs"
+            },
+            {
+              "kind": "change",
+              "path": "crates/scene/src/lib.rs"
+            },
+            {
+              "kind": "change",
+              "path": "crates/scene/src/primitives.rs"
+            },
+            {
+              "kind": "change",
+              "path": "crates/scene/src/scene.rs"
+            },
+            {
+              "kind": "change",
+              "path": "tools/edit/animation/src/swap.rs"
+            }
+          ]
+        },
+        {
+          "id": "t_a68788e02780",
+          "title": "glTF 导入与图元生成器改成写平面并判定源布局",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-12-01T08:29:49.004Z",
+          "updatedAt": "2026-12-01T08:45:03.101Z",
+          "note": "scene/src/lib.rs（含 View::stride 判定）、primitives ×5、tools/edit/material sphere",
+          "summary": "`detect_vertex_layout`（共享 bufferView + stride > 元素字节数 → 交错）；joints 导入即 u32；图元生成器、py_engine、预览球体改写成平面。",
+          "verification": "- `cd crates/scene && cargo test` → 60 + 4 passed",
+          "commitSubject": "feat(scene): 导入按 glTF 源判定顶点布局并写分平面"
+        },
+        {
+          "id": "t_3b272cc0ee7a",
+          "title": "CPU 消费者改读平面",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-12-01T08:29:49.004Z",
+          "updatedAt": "2026-12-01T08:45:06.785Z",
+          "note": "scene AABB/octree、navmesh 烘培、swap 关节重映射、render 统计",
+          "summary": "AABB/octree（`scene/src/scene.rs`）、navmesh 烘焙、换网格关节重映射、渲染统计与生成器测试全部改走 `MeshVertices::iter()` / `len()`；`MeshVertices` 补 `first()`、`position()`、`is_consistent()`。",
+          "verification": "- `cargo check`：crates/{scene,navmesh,py_engine,game_runtime}、tools/edit/{animation,material,scene} → 全 0 error",
+          "commitSubject": "refactor: CPU 侧顶点消费者改读分平面数据"
+        },
+        {
+          "id": "t_326baff5cfb8",
+          "title": "加 VertexLayoutKind::layouts 与 MeshVertexBinding 及缓存键",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-12-01T08:29:49.004Z",
+          "updatedAt": "2026-12-01T08:45:06.789Z",
+          "note": "common.rs：两种布局的 buffers 描述、CachedMesh 改持 binding、键带布局；上传：分离直拷 / 交错组装",
+          "summary": "`VertexLayoutKind::layouts()` 是管线 `buffers` 与网格绑定的唯一来源；`MeshVertexBinding { buffers, layouts }` + `CachedMesh` 取代单缓冲结构；缓存键加布局维度；`upload_mesh_vertices` 对分离布局逐平面直拷、交错布局组装 `GpuVertex`。",
+          "verification": "- `cd crates/render && cargo test` → 116 passed",
+          "commitSubject": "feat(render): VertexLayoutKind 与 MeshVertexBinding，上传支持零重排"
+        },
+        {
+          "id": "t_3254f299442c",
+          "title": "三条通道接布局：Forward+/Deferred+/shadow 与绘制侧多 buffer",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-12-01T08:29:49.004Z",
+          "updatedAt": "2026-12-01T08:45:10.222Z",
+          "note": "pipeline 缓存键扩为 (变体, 布局)、四份 pipeline 构建函数、五处 set_vertex_buffer、render-graph 节点",
+          "summary": "Forward+ / Deferred+ / shadow pass 与两个 render-graph 节点的 pipeline 缓存键都扩成 `(ShaderVariant, VertexLayoutKind)`；绘制侧 `set_vertex_buffer(0, …)` 换成 `binding.bind(pass)` 逐槽绑定；着色器只链接一次（布局不是 WESL flag）。",
+          "verification": "- `cd crates/render && cargo check --features render-graph` → 0 error\n- `cargo test` → 116 passed",
+          "commitSubject": "feat(render): 三条通道按 (变体, 顶点布局) 分派 pipeline"
+        },
+        {
+          "id": "t_158c68c6c5ae",
+          "title": "补测试门禁并跑通全仓",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-12-01T08:29:49.005Z",
+          "updatedAt": "2026-12-01T08:44:58.319Z",
+          "note": "两种布局的 naga 反射对齐、平面拆分正确性、既有测试回归",
+          "summary": "- `MeshVertices` 六个平面（position/normal/uv/tangent/joints/weights）+ `Vertex` 降级为按需组装的视图类型；`joints` 提升为 `u32`（与 GPU `Uint32x4` 同宽，上传零转换）。\n- `VertexLayoutKind { Interleaved, Planar }` + `layouts()` 作为管线 `buffers` 与网格绑定的**唯一来源**；`MeshVertexBinding { buffers, layouts }` 与 `CachedMesh` 取代单缓冲的 `CachedMeshBuffers`；缓存键加入布局维度。\n- 上传：分离布局六平面各一次原始字节拷贝（零重排）；交错布局从平面组装 `GpuVertex` 再上传。\n- 三条通道（Forward+ / Deferred+ / shadow）与两个 render-graph 节点的 pipeline 缓存键都扩成 `(ShaderVariant, VertexLayoutKind)`，绘制侧改 `binding.bind(pass)` 逐槽绑定；着色器不受布局影响，只链接一次。\n- 导入按 glTF 源判定布局（属性共享同一 bufferView 且 `stride > 元素字节数` → 交错）；`scene` 的图元生成器、`py_engine`、材质预览球体改写成平面，AABB / navmesh / 换网格 / 统计改走 `iter()`。\n- 新增门禁：`both_layouts_expose_the_same_attributes`（两种布局必须暴露同一组 location/format、分离布局 stride 等于属性字节数）与 `planar_vertices_stay_consistent`；naga 反射测试改为对两种布局各校验一遍。",
+          "verification": "- `cd crates/render && cargo test` → 116 passed（+2 门禁）\n- `crates/scene` 60+4 passed、`crates/material` 24、`crates/vfx` 10、`crates/navmesh` 7、`crates/game_runtime` 2 → 全绿\n- `cargo check`：py_engine / client / tools/edit/{scene,material,animation} → 全 0 error\n- 漂移实测：把 `PLANAR_UV` 的 location 从 2 改成 7 → `both_layouts_expose_the_same_attributes` 报“两种布局的属性集合必须完全一致”\n- 真实窗口 + GPU 下两种布局的画面回归**未验证**（本机无法跑 event loop）",
+          "commitSubject": "refactor(render): 网格改存分平面顶点并支持交错/分离两种布局"
+        },
+        {
+          "id": "t_88a693c42cc6",
+          "title": "收敛规格",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-12-01T08:29:49.005Z",
+          "updatedAt": "2026-12-01T08:47:55.019Z",
+          "note": "render-shader-modules 补顶点布局轴；render-gpu-cache 键变体",
+          "summary": "`render-shader-modules` 新增「顶点布局（交错/分离）」一节：两种布局的 buffer 数/上传方式、三条不变量（`layouts()` 单一来源、布局对 shader 不可见但 pipeline 键带它、两种布局暴露同一组 location/format）、导入判定规则；验证一节补两条门禁。`render-gpu-cache` 的 `mesh_buffers` 行加入布局维度并说明每格持有 1..N 条 buffer。任务单持久内容已迁入 spec，按流程删除。",
+          "verification": "- `spec_validate` → valid, no issues",
+          "commitSubject": "docs(spec): 记录顶点布局（交错/分离）契约与门禁"
+        }
+      ]
+    },
+    {
+      "id": "g_6982b82f5227",
+      "title": "用 WESL 重构着色器系统",
+      "todos": [
+        {
+          "id": "t_5fbf399a0b20",
+          "title": "建立 wesl 依赖与 ShaderLibrary 注册表骨架",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-11-30T06:22:36.428Z",
+          "updatedAt": "2026-11-30T06:32:20.001Z",
+          "note": "钉 pins =0.4.2 ×4；加 notify；删 shader_framework/instancing feature；shader.rs：ShaderRoot/ShaderVariant/link 缓存/generation/ensure_shader_files/watcher",
+          "summary": "- `crates/render/Cargo.toml`：新增 `wesl`/`wgsl-parse`/`wgsl-types`/`wesl-macros` 四项 `=0.4.2` 钉扎（0.4.3+ 要 rustc 1.97.1，本机 1.96.0）与 `notify = 8.2.1`；删掉 `shader_framework` optional 依赖、`use-shader-framework` 与 `instancing` feature。\n- 新增 `crates/render/src/shader.rs`（约 780 行）：`ShaderRoot`（30 个根）、`ShaderVariant {instanced, skin, shadow}`、`ShaderLibrary`（VirtualResolver 逐次读源 + `(root,variant)` 链接缓存）、`constants` 虚拟包由 Rust 常量生成、全局注册表 `init/link/create_module/generation/reload`、`ensure_shader_files`（工程 assets/shaders 首次落盘）、`notify` watcher 线程（wasm32 下 cfg 掉）。\n- 5 条测试先立门禁：30 根全量链接、naga 解析+Validator、`MAX_LIGHTS` 单源（naga IR 查数组长度）、instanced 变体裁剪、实际用到的变体组合。",
+          "verification": "- `cd crates/render && cargo test --lib shader::` → 5 passed（曾经 4 次失败，逐项定位后转绿）",
+          "commitSubject": "feat(render): WESL 链接器与着色器变体注册表",
+          "artifacts": [
+            {
+              "kind": "commit",
+              "sha": "019d5129702d810d65873650867176a229052b23",
+              "label": "建立 wesl 依赖与 ShaderLibrary 注册表骨架"
+            }
+          ]
+        },
+        {
+          "id": "t_ace86bddd17b",
+          "title": "30 个 shader 迁 .wesl 并抽出共享模块",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-11-30T06:22:36.428Z",
+          "updatedAt": "2026-11-30T06:32:20.302Z",
+          "note": "camera / fullscreen / tonemap / constants 虚拟包；instanced 合并进 forward_plus；skin、shadow 的 @if",
+          "summary": "- 28 个 `.wgsl` → `.wesl`（`crates/render/shaders`），`crates/vfx` 的 `particle_billboard` 一并迁；`forward_plus_instanced.wesl` 合并进 `forward_plus.wesl`，不再是第二个根文件。\n- 新增库模块 `camera.wesl`（Camera 结构体，5 处副本收为一份，fog/water 用 `Camera as CameraData` 别名）与 `fullscreen.wesl`（两个全屏三角形构造函数，9 个全屏 pass 的 VS 从 12 行降为 3 行）。\n- `pbr_common.wesl` 去掉 `MAX_LIGHTS`/`TOTAL_CLUSTERS`/cluster 字面量，改为 `import constants::{…}`；`forward_plus.wesl` 的 `MAX_JOINTS` 同理——Rust↔WGSL 常量因此只剩一处来源。\n- 变体：`forward_plus.wesl` 用 `@if(instanced)`/`@else` 切换 group(2) 的 storage/uniform 绑定与 `vs_main` 主体（`@builtin(instance_index)` 两端都声明，非实例化绘制时恒为 0）；`skin` 把 `skin_matrix()` 的运行时分支改成编译期分支；`shadow_depth.wesl` 增加 `@if(shadow)` 变体做蒙皮。\n- 顺带修掉 5 处只在草稿里存在的非法 WGSL（`fog` 的 `texture_depth<f32>`、`ssao`/`ssr`/`motion_blur` 的 `vec2<i32>(i32(vec2))`、`hiz_build` 把 vec4 当标量、`particle_sim` 对非原子数组做 `atomicAdd`）——它们此前从未被编译，是\"全量链接\"门禁暴露出来的。\n- `crates/vfx` 增加同版本 wesl 依赖并在 `particle_shader_wgsl()` 里链接，附 `particle_shader_links` 测试；顺手修正该 crate 里早已失败的 `camera_uniform_size_is_144_bytes`（断言写 192，结构体实为 144）。",
+          "verification": "- `cd crates/render && cargo test --lib shader::` → 5 passed（30 根全链接 + naga 校验通过）\n- `cd crates/vfx && cargo test` → 10 passed（含新增 `particle_shader_links`）",
+          "commitSubject": "refactor(shaders): 28 个着色器迁到 WESL 模块并抽出 camera/fullscreen 共享模块"
+        },
+        {
+          "id": "t_bf4e88a81e4f",
+          "title": "把各渲染器接到 ShaderLibrary 与变体 pipeline 缓存",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-11-30T06:22:36.428Z",
+          "updatedAt": "2026-11-30T06:48:50.183Z",
+          "note": "forward_plus / deferred_plus / shadow_pass / post_pipeline / lines / sprite / ibl / vfx；按 generation 过期重建",
+          "summary": "- `ForwardPlusPipeline`：`forward_pipeline` + feature-gated `instanced_pipeline` 换成 `HashMap<ShaderVariant, wgpu::RenderPipeline>`（base/instanced 构造时建、skin 惰性建），group(2) 按变体在 object uniform / instance storage 之间切换；实例化分组不再受 Cargo feature 控制。\n- `ShadowPass`：`shadow` 变体按命令是否蒙皮分派（蒙皮网格第一次能投出真实姿势的阴影），并新增 `rebuild_if_stale` / `ensure_skin_variant`。\n- `DeferredPlusPipeline`：几何通道 base/skin 两条 pipeline；热重载走 `Self::new` 整体重建并保留 `GpuResourceCache`。\n- `PostProcessPipeline`：`process` 改 `&mut self`，7 条 pipeline 抽成 `build_post_pipelines` 并由 `rebuild_if_stale` 重建。\n- 变体映射收敛到 `ShaderVariant::for_mesh` / `for_shadow` / `for_gbuffer` 三个函数（下一个变体维度——顶点布局——就接在 `for_mesh`）。\n- 顺手修掉一个自己引入的 bug：group(2) 曾只在变体变化时设置，而非实例化的 object bind group 是 per-entity 的——改为逐命令设置。",
+          "verification": "- `cd crates/render && cargo check` / `--features render-graph` / `--features profiling` → 0 error\n- `cd crates/render && cargo test` → 109 passed",
+          "commitSubject": "refactor(render): 各渲染器改用 WESL 模块与运行期变体 pipeline 缓存"
+        },
+        {
+          "id": "t_6f4467da2c2f",
+          "title": "删除 shader_library.rs 与 shader_framework 目录",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-11-30T06:22:36.428Z",
+          "updatedAt": "2026-11-30T06:48:54.276Z",
+          "note": "含 5 个 Cargo.toml 的 features=[\"instancing\"]",
+          "summary": "- 删除 `crates/shader_framework`（10.9k 行，effect/variant/reflect/stream/pipeline_compiler 只有 examples/tests 在用）与 `crates/render/src/shader_library.rs`（pbr_common 的 Rust 镜像 + `generate_*_wgsl` 字符串拼接 + 字符串等价性测试）。\n- 删除 `crates/render/shaders/*.wgsl`（28 个）与 `crates/vfx/shaders/particle_billboard.wgsl`，`.wesl` 成为唯一源。\n- `render/Cargo.toml` 去掉 optional 依赖与 `use-shader-framework` / `instancing` feature；同步去掉 `client/lib/client`、`crates/game_runtime`、`crates/scene`、`tools/edit/{animation,scene}` 五个 Cargo.toml 里的 `features = [\"instancing\"]`。\n- `render::lib` 的 `pub mod shader_library` 换成 `pub mod shader`。",
+          "verification": "- `cd crates/render && cargo test` → 109 passed（删除 shader_library 自带的测试后总数从 113 → 109，新增 5 条 shader 门禁）\n- `cargo check`：crates/scene、crates/py_engine、client/lib/client、tools/edit/{scene,material,animation} → 全 0 error",
+          "commitSubject": "chore(render): 删除 shader_framework、shader_library 与全部 .wgsl 旧源"
+        },
+        {
+          "id": "t_0b53a8564629",
+          "title": "接入热重载 watcher 与项目 shader 目录",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-11-30T06:22:36.428Z",
+          "updatedAt": "2026-11-30T06:48:58.399Z",
+          "note": "game_runtime 主循环 + tools/edit 三个编辑器 init(workdir) + ensure_shader_files",
+          "summary": "- `game_runtime`（场景预览 + Python 运行时）与 `tools/edit/{scene,material,animation}` 在创建 renderer 前调用 `render::shader::init(Some(工程根))`：解析顺序 `GEESE_SHADER_DIR` > `<工程>/assets/shaders/` > 内嵌兜底，缺失时由 `ensure_shader_files` 从内嵌源落盘（与材质资产同一语义）。\n- 热重载：`notify` 线程 watch 该目录，事件去抖 120ms 后调用 `reload()`（清链接缓存 + 推进 generation）；各渲染器在 `prepare`/`process` 里比对 `shader::generation()` 自行重建 pipeline，失败只打 wesl 诊断、保留上一份可用 pipeline。\n- Python 运行时没有 `project_dir` 参数，改用 `behaviors::project_root()`（未设置时退回当前目录）。",
+          "verification": "- `cargo check`：crates/game_runtime、tools/edit/{scene,material,animation} → 全 0 error\n- 运行时热重载未做端到端验证（需要真实窗口与 GPU）",
+          "commitSubject": "feat(runtime): 工程 assets/shaders 为真源并接入着色器热重载"
+        },
+        {
+          "id": "t_15f8cd753e86",
+          "title": "补测试门禁并跑通各 crate 测试",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-11-30T06:22:36.428Z",
+          "updatedAt": "2026-11-30T06:52:18.955Z",
+          "note": "全量链接+naga 校验 / 常量单源(naga IR) / 变体裁剪(IR)；render+material+scene 测试、各工具 cargo check",
+          "summary": "- 7 条 `shader::tests`：30 个根全量链接 / naga 解析+Validator / 实际变体组合（base、instanced、skin、蒙皮阴影）/ `MAX_LIGHTS` 常量单源（naga IR 查 `LightStorage.lights` 数组长度）/ instanced 变体裁剪（IR 里查 `InstanceData` storage）/ 磁盘源往返（落盘→链接→改坏后失败）/ `MeshFlags → ShaderVariant` 映射。\n- 定位并修掉 5 处**只在草稿里存在**的非法 WGSL（`fog` 的 `texture_depth<f32>`、`ssao`/`ssr`/`motion_blur` 的 `vec2<i32>(i32(vec2))`、`hiz_build` 把 vec4 当标量、`particle_sim` 对非原子数组做 `atomicAdd`）——这些文件此前从未被编译过。\n- 全仓回归：`cargo test` 在 render/material/scene/vfx 全绿；`cargo check` 覆盖 game_runtime / py_engine / client / 三个编辑器工具；`cargo check --all-targets`（render）与 `--features render-graph|profiling` 无错。",
+          "verification": "- `cd crates/render && cargo test` → 111 passed（含 7 条 shader 门禁）\n- `cd crates/material && cargo test` → 24 passed；`crates/scene` → 60 passed；`crates/vfx` → 10 passed\n- `cargo check`：crates/game_runtime、crates/py_engine、client/lib/client、tools/edit/{scene,material,animation} → 全 0 error\n- `cd crates/render && cargo check --all-targets` 与 `--features render-graph` / `--features profiling` → 0 error\n- 真实窗口 + GPU 的画面回归**未验证**（本机无法跑交互式 event loop）",
+          "commitSubject": "test(render): 着色器全量链接、常量单源与变体裁剪门禁"
+        },
+        {
+          "id": "t_11e6cd14c568",
+          "title": "收敛规格与文档",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-11-30T06:22:36.428Z",
+          "updatedAt": "2026-11-30T06:52:22.627Z",
+          "note": "新增 render-shader-modules spec；改 MATERIAL_SYSTEM_DESIGN §4.4 双轨制描述",
+          "summary": "- 新增 `crates/render/SPEC-shader.md`（`render-shader-modules`）：源解析顺序与「工程 assets 为真源、内嵌是种子/兜底」的契约、三个变体 flag 与 `instanced`/`skin` 互斥、**变体 vs uniform 的分界线**（结构差异走编译期变体，内容差异走位掩码）、`constants` 常量单源、generation 热重载、五条测试门禁、四条已知限制（lines/sprite/ibl 不参与热重载重建、wasm 未验证、wesl 只能钉 0.4.2、wgsl-parse 缺 r8unorm）。\n- `crates/render/SPEC.md`（`render-gpu-cache`）指向新 spec，不再声称「其余部分没有 spec」。\n- `MATERIAL_SYSTEM_DESIGN.md`：§4.4「双轨制」改写为「单一 WESL 源 + 变体」，文件索引里的 `shader_library.rs` 换成 `shader.rs`，§0.3 基线补上重构后的测试数，§8 头部加一条说明指出哪些条目已被本次重构解决。\n- 任务单（`.thinkrail/context/TASK-wesl-shader-modules.md`）的持久内容已迁入 spec，按流程删除。",
+          "verification": "- `spec_validate` → valid, no issues\n- `spec_get render-shader-modules` → 节点与 `references -> render-gpu-cache` 边存在",
+          "commitSubject": "docs(spec): 新增 render 着色器组织 spec 并更新材质设计文档"
+        }
+      ]
+    }
+  ],
+  "summary": "## Summary\n\n渲染管线现在能自适应两种顶点存储布局——**交错（interleaved）**与**分离（planar）**——同一场景里可共存，加载器按 glTF 源数据自动判定，三条通道（Forward+ / Deferred+ / shadow）全覆盖。为拿到「分离布局上传零重排」的真实收益，`ModelMesh` 从 `Vec<Vertex>`（AoS）改为**按属性分平面存储**（`MeshVertices`），`joints` 提升到 `u32` 与 GPU `Uint32x4` 同宽，上传时不做任何逐元素转换。\n\n关键设计判断：**布局对 shader 不可见**——`@location(N)` 与「哪个 buffer 提供它」无关，所以两种布局共用同一份着色器模块、只链接一次；但 `VertexState.buffers` 烘进 pipeline，因此 pipeline 缓存键扩成 `(ShaderVariant, VertexLayoutKind)`。\n\n## Changes\n\n- **数据模型**：`MeshVertices`（position/normal/uv/tangent/joints/weights 各一条平面）+ `ModelMesh.vertex_layout`；`Vertex` 降级为按需组装的视图类型。CPU 消费者（AABB / octree、navmesh 烘焙、换网格关节重映射、渲染统计）改走 `iter()` / `position()` / `first()`。\n- **布局抽象**：`VertexLayoutKind { Interleaved, Planar }` 的 `layouts()` 是管线 `buffers` 与网格绑定的**唯一来源**；`MeshVertexBinding { buffers, layouts }` + `CachedMesh` 取代单缓冲结构；缓存键加布局维度。\n- **上传**：分离布局六平面各一次原始字节 `memcpy`（零重排）；交错布局从平面组装 `GpuVertex` 后上传（一次性合并）。\n- **绘制**：`set_vertex_buffer(0, …)` → `binding.bind(pass)` 逐槽绑定；四个 pipeline 构建函数与两个 render-graph 节点接受布局参数。\n- **导入**：`detect_vertex_layout` 按「属性共享同一 bufferView 且 `View::stride() > 单个属性字节数`」判定；`scene` 图元生成器、`py_engine` 的四个网格构造点、材质预览球体改写成平面。\n- **新门禁**：`both_layouts_expose_the_same_attributes`（两布局必须暴露同一组 location/format，分离布局每 buffer 单属性、offset 0、stride 等于属性字节数）、`planar_vertices_stay_consistent`；naga 反射测试改为对两种布局各校验一遍。\n- **规格**：`render-shader-modules` 增加「顶点布局」一节（含三条不变量与导入判定规则）；`render-gpu-cache` 的 `mesh_buffers` 键加入布局、说明每格持有 1..N 条 buffer。\n- **明确不做**（已记录在 spec）：属性可选（有无法线/UV1）那一维、顶点压缩（`Snorm16x4`/`Uint16x4`）、`lines`/`sprite`/`water`/`terrain` 的自有顶点格式。\n\n## Testing\n\n- `cd crates/render && cargo test` → 116 passed（含两条新门禁）\n- `crates/scene` 60+4、`crates/material` 24、`crates/vfx` 10、`crates/navmesh` 7、`crates/game_runtime` 2 → 全绿\n- `cargo check`：crates/{py_engine,game_runtime}、client/lib/client、tools/edit/{scene,material,animation} → 全 0 error；render 的 `--features render-graph` 亦 0 error\n- 漂移实测：把 `PLANAR_UV` 的 location 从 2 改成 7 → `both_layouts_expose_the_same_attributes` 报「两种布局的属性集合必须完全一致」\n- 真实窗口 + GPU 下两种布局的画面回归**未验证**（本机无法跑 event loop）；分离布局的实际带宽/帧时间收益也因此未测量"
+}

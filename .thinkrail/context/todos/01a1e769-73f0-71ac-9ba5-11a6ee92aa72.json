@@ -1,0 +1,214 @@
+{
+  "version": 6,
+  "todos": [],
+  "groups": [
+    {
+      "id": "g_217be04e853e",
+      "title": "动画预览工具替换子网格",
+      "todos": [
+        {
+          "id": "t_62b858aa19c1",
+          "title": "crates/scene 导入时记录 glTF 节点名与网格名",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-11-17T07:44:44.374Z",
+          "updatedAt": "2026-11-17T07:48:43.471Z",
+          "note": "SceneNode.name + SceneObject.mesh_name，纯新增字段，更新 5 处字面量",
+          "summary": "给导入的 glTF 补上可读名字，供子网格列表显示。纯新增字段，不参与任何查找。\n\n- `avatar::SceneNode` 新增 `name: Option<String>`；`SceneNode::new` 签名不变（`name: None`），glTF 导入时由 `load_node_structure` 写入 `node.name()`。全仓没有 `SceneNode` 结构体字面量（都走 `new`），所以零破坏。\n- `scene::SceneObject` 新增 `mesh_name: Option<String>`，`load_gltf_mesh` 写入 `mesh.name()`；同步更新了 5 处结构体字面量（glTF 导入、`loader.rs`、`prefab_loader.rs`、`Scene::add_*`、`scene.rs` 测试用 `dummy_obj`），非 glTF 来源一律 `None`。\n- 名字只用于展示（`swap::submesh_view` 的兜底是 `节点 #id` / `网格 #index`），刻意不参与查找，避免把可选元数据当成契约。",
+          "verification": "- `cd crates/scene && cargo build --offline` → 通过\n- `cd crates/scene && cargo test --offline` → 59 passed + 4 passed（1 ignored）",
+          "commitSubject": "scene 导入时记录 glTF 节点名与网格名"
+        },
+        {
+          "id": "t_8793d2fdc4dd",
+          "title": "新增 swap.rs：apply/restore + 蒙皮规则 + 单测",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-11-17T07:44:44.374Z",
+          "updatedAt": "2026-11-17T07:48:47.114Z",
+          "note": "手工构造 Scene 覆盖：关节数相同、不同、源无 skin 刚性、目标无 skin 拒绝、材质偏移、恢复逐步一致",
+          "summary": "新增 `tools/edit/animation/src/swap.rs`：只吃 `&mut Scene` 的纯替换逻辑，可以完全不依赖 GPU 与 glTF 资源做单测。\n\n- `apply(scene, target, source, source_object, material_offset)`：克隆源网格 → 材质句柄按整库偏移平移（越界则退回默认材质并记日志）→ 按规则处理蒙皮 → `mem::replace` 换入 → 按新顶点重算 `local_aabb/aabb/center` → 打 `DirtyFlags::MESH` → 当帧 `update_world_transforms()` 刷新关节矩阵。\n- `restore(scene, target, original)`：换回原网格，同样刷新包围盒与世界矩阵。\n- 蒙皮规则（用户选定）：目标 joints + 源逆绑定矩阵重绑；关节数不一致 → `JointMismatch`；目标无 skin 而源有 skin → `TargetRigid`；源无 skin → 刚性换上。**拒绝路径不留副作用**（单测断言 skin 数量与句柄未变）。\n- `SubMeshView` / `submesh_view`：列表的展示信息（节点名/网格名/材质/三角数/关节数），名字缺失退化为下标。\n- `apply`/`restore` 都把**被换下来的网格返回给调用方**，而不是就地丢弃——这是规避 render「指针+长度」缓存键命中旧 buffer 的关键，模块文档写明了原因。\n- 8 个单测：关节一致重绑、关节不一致拒绝、刚性源允许、带蒙皮源换进刚性目标拒绝、材质偏移、恢复还原、下标越界、展示信息兜底。",
+          "verification": "- `cd tools/edit/animation && cargo test --offline` → 8 passed（swap 模块）, 0 failed",
+          "commitSubject": "新增子网格替换逻辑 swap.rs 与单测"
+        },
+        {
+          "id": "t_bb5d14295769",
+          "title": "接进 model.rs：源模型载入、已替换记录、retired 旧网格",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-11-17T07:44:44.374Z",
+          "updatedAt": "2026-11-17T07:50:32.288Z",
+          "note": "append_library 一次 + 句柄偏移；retired_meshes 不释放避开 GPU 缓存指针复用",
+          "summary": "把替换状态接进 `LoadedModel`，替换算法仍留在 `swap.rs`。\n\n- 新增 `SourceModel`（源文件只当网格/材质/蒙皮容器）：`load_source` 里 `scene::import_scene` 建容器，并用 `MaterialLibrary::append_library(源材质库.clone())` **整库搬一次**拿到偏移——纹理句柄由它重映射，源网格的材质句柄只需 `+ offset`；同一路径重复载入直接复用，避免材质库反复膨胀。\n- `SwapRecord { target, original, source_name, source_mesh }` + `is_swapped` / `swap_origin`（UI 上显示「源 xxx.glb · 节点/网格」）/ `has_swaps`。\n- `apply_swap`：同一目标重复替换时先 `restore` 再换，保证每个目标最多一条记录；失败（关节数不一致等）直接把 `SwapError` 文案抛给 UI 显示。\n- `restore` / `restore_all`：换回原网格。\n- `retired_meshes: Vec<ModelMesh>`：所有离开渲染集的网格（恢复时被换下来的替换网格）都移动到这里**永不释放**——`render` 的 mesh 缓冲缓存键是「顶点指针 + 长度」且只插不淘汰，一旦顶点数组被释放后地址被复用，就会命中旧 buffer 渲染出上一套几何。代价只有一点内存。",
+          "verification": "- `cd tools/edit/animation && cargo build --offline` → 通过，本 crate 零 warning",
+          "commitSubject": "动画预览支持替换子网格"
+        },
+        {
+          "id": "t_d72cc014ba1b",
+          "title": "app.rs 子网格 UI：列表、二级选源窗口、逐个/全部恢复",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-11-17T07:44:44.374Z",
+          "updatedAt": "2026-11-17T07:50:32.289Z",
+          "note": "默认选中第 0 个，换完当帧 update_world_transforms",
+          "summary": "左栏拆成「剪辑」+「子网格」两段，替换入口与恢复入口都在这里。\n\n- 子网格列表显示 `节点名 / 网格名` + `材质 · N 三角 · M 关节`，已替换的标 `[已替换]` 并在下面一行显示「源 xxx.glb · 节点/网格」；加载模型后默认选中第 0 个（用户确认）。\n- 「换源文件…」弹原生对话框，初始目录取当前模型所在目录（源文件通常和模型放一起）；载入成功立刻打开「源网格 — <文件名>」二级窗口，点一项即对当前目标执行替换并关闭。\n- 「恢复选中」按当前目标的替换状态启用/禁用，「全部恢复」按本次会话是否有替换启用。\n- 替换失败（关节数不一致、目标无蒙皮、下标越界）以红字显示在子网格段落下，切换目标或成功操作时清空；状态栏补 `子网格 N`。\n- 面板数据先在闭包外取成局部变量（`rows`/`can_restore`/`source_name`），避免 egui 闭包里同时借用 `self` 的多个字段；所有点击结果都经 `Action` 队列回到 `ui()` 末尾执行，逃开借用冲突。",
+          "verification": "- `cd tools/edit/animation && cargo build --offline` → 通过，本 crate 零 warning\n- `cd tools/edit/animation && cargo test --offline` → 8 passed（swap 模块）",
+          "commitSubject": "动画预览新增子网格替换面板与源网格选择窗口"
+        },
+        {
+          "id": "t_06fd25af57ad",
+          "title": "构建与单测验证",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-11-17T07:44:44.374Z",
+          "updatedAt": "2026-11-17T07:50:45.306Z",
+          "note": "cargo build animation/material；cargo test animation/prefs",
+          "summary": "四个受影响的包全部通过：动画预览（构建 + 8 个替换单测）、材质编辑器构建、`edit-prefs` 9 个单测、`crates/scene` 59+4 个测试（确认加名字字段没有破坏导入/场景逻辑）。本仓库没有 glTF 资源，所以「换上部件后蒙皮是否真的正确」仍需本地带真实模型目视确认。\n\n顺带修掉一处自身 warning：`load_source` 里的 `source_scene` 去掉多余的 `mut`。",
+          "verification": "- `cd tools/edit/animation && cargo build --offline` → Finished，零 warning\n- `cd tools/edit/animation && cargo test --offline` → 8 passed\n- `cd tools/edit/material && cargo build --offline` → Finished\n- `cd tools/edit/prefs && cargo test --offline` → 9 passed\n- `cd crates/scene && cargo test --offline` → 59 passed + 4 passed（1 ignored）"
+        },
+        {
+          "id": "t_9701a1b78b0d",
+          "title": "更新 tools/edit SPEC 的子网格替换契约",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-11-17T07:44:44.374Z",
+          "updatedAt": "2026-11-17T07:50:56.062Z",
+          "note": "蒙皮规则表、旧网格保留的理由、crates/scene 名字字段只用于显示",
+          "summary": "`tools/edit/SPEC.md` 增一节 **「animation-preview 的子网格替换」**，放在 `material-editor` 之后、已知限制之前。\n\n- 记了三层分工（`swap.rs` 纯算法 → `model.rs` 状态 → `app.rs` UI）与入口流程，避免后人把算法和 UI 状态重新纠缠在一起。\n- 蒙皮规则表照抄实际实现，并点明「两边关节顺序不同会绑错骨头」是**无法用下标校验的前提**，不算可容忍的巧合。\n- 单独一段解释材质 `append_library` 一次搬运 + 句柄偏移。\n- **「被换下来的网格必须继续存活」单独成段**并标注「最容易被后人优化掉的一处」，把「指针+长度」缓存键的机制与后果写清楚——这是本项目里唯一一个「看起来像内存泄漏、实际是正确性要求」的设计。\n- 记下 `SceneNode.name` / `SceneObject.mesh_name` 只用于显示、不参与查找。\n- 「非目标」补一条：替换不持久化、不写回资产、不按骨骼名重绑。",
+          "verification": "- `spec_validate` → Spec-graph is valid: no issues found\n- 临时 task-spec `.thinkrail/context/TASK-submesh-swap.md` 已按流程删除",
+          "commitSubject": "补充 tools/edit SPEC 的子网格替换契约"
+        }
+      ]
+    },
+    {
+      "id": "g_e2e597016c9a",
+      "title": "编辑小工具改用 --workdir 工作目录存记录",
+      "todos": [
+        {
+          "id": "t_97e5a4b8cc91",
+          "title": "edit-prefs 改为工作目录 .data 存储 + 相对路径编码 + --workdir 解析",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-11-17T07:28:39.209Z",
+          "updatedAt": "2026-11-17T07:29:24.048Z",
+          "note": "load_in(workdir, app)、workdir_from_args()、ensure_gitignore，删 dirs 依赖",
+          "summary": "`edit-prefs` 从「系统配置目录」改成「工作目录」模型，并承担两个工具共用的 `--workdir` 解析。\n\n- `Prefs::load(app)` → `Prefs::load_in(workdir, app)`，记录固定写 `<workdir>/.data/<app>.json`（目录不存在自动创建）；**删掉 `dirs` 依赖**，不再读写 `%APPDATA%`。\n- 路径编码：工作目录内 → 相对路径（分隔符统一 `/`，整个工作目录可搬家）；工作目录外 → 绝对路径；指向工作目录本身 → `.`。对外暴露的 `LastOpened.path` 始终是已解析的 `PathBuf`，调用方不必关心存储形式。`.` 在解析时特判还原成工作目录本身——否则 `workdir.join(\".\")` 与原路径做 `==` 比较会因为多一个 `.` 分量而不相等，这个坑被单测钉住了。\n- 新增 `workdir_from_args()`：解析 `--workdir <dir>` / `--workdir=<dir>` / `-h`，支持 `--workdir` 目录不存在时自动创建，错误信息带工具名与用法；`main` 里打印后以码 2 退出。两个工具共用，避免两份重复解析。\n- 新增 `ensure_gitignore(workdir)`：在 `load_in` 里顺手保证 `<workdir>/.gitignore` 含 `.data/`——文件不存在则创建，已存在则**只在缺失时追加**，从不覆盖工作目录原有的忽略规则（工作目录可能就是一个现有 git 仓库）。",
+          "verification": "- `cd tools/edit/prefs && cargo test --offline` → 9 passed, 0 failed（覆盖 .data 落点、相对往返、外侧绝对、`.` 还原、坏 JSON、路径已删、key 独立、.gitignore 不覆盖、参数解析）",
+          "commitSubject": "edit-prefs 记录改存工作目录 .data 并支持 --workdir"
+        },
+        {
+          "id": "t_718cf8ea437d",
+          "title": "animation-preview 接 --workdir，去掉模型位置参数",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-11-17T07:28:39.209Z",
+          "updatedAt": "2026-11-17T07:30:50.996Z",
+          "note": "对话框初始目录 = 工作目录，状态栏显示工作目录",
+          "summary": "`animation-preview` 接上工作目录，并去掉模型位置参数（用户确认「不接受模型参数」）。\n\n- `main.rs`：`edit_prefs::workdir_from_args()` → 失败打印用法并以码 2 退出；`PreviewState::new(window, workdir)`。\n- `app.rs`：`PreviewApp::new(workdir)` 内部 `Prefs::load_in(&workdir, \"animation-preview\")`；`startup()` 不再有命令行分支，只剩「记录（文件仍在）→ 弹窗 → 空状态」；`rfd` 对话框 `set_directory(工作目录)`，选模型时默认落在工作目录里。\n- 状态栏末尾常驻显示 `工作目录 <路径>`，避免「我现在在哪个目录的数据里」这种困惑（记录落在工作目录后，这一点不再能从窗口标题看出来）。",
+          "verification": "- `cd tools/edit/animation && cargo build --offline` → 通过，本 crate 零 warning",
+          "commitSubject": "animation-preview 改用 --workdir 工作目录"
+        },
+        {
+          "id": "t_66de4a5d5c9d",
+          "title": "material-editor 接 --workdir，去掉项目选择入口与 rfd",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-11-17T07:28:39.209Z",
+          "updatedAt": "2026-11-17T07:32:12.825Z",
+          "note": "工作目录即项目，直接 MaterialStore::open(workdir)",
+          "summary": "材质编辑器把工作目录当作项目目录，启动参数唯一决定项目。\n\n- `main.rs`：`edit_prefs::workdir_from_args()` → `EditorState::new(window, workdir)`；参数错误打印用法并以码 2 退出。\n- `app.rs`：`EditorApp::new(workdir)` 构造时直接 `MaterialStore::open(workdir)`（首次仍会在该项目里补齐内置默认材质），并恢复上次选中的材质文件名；`project_dir: Option<PathBuf>` 字段与 `startup`/`open_project_dialog`/`open_project(dir)` 全部删除，`open_project()` 改成私有的「打开工作目录」。\n- UI 去掉「选择项目…」「更换项目…」两个入口：项目已由启动参数确定且运行期间不可切换；工作目录打不开时左栏显示「项目未能打开，见下方错误」+ 错误文本，参数面板给出对应提示。\n- **依赖变化**：`rfd` 在此工具里已无用途（不再有目录对话框），从 `Cargo.toml` 删除。",
+          "verification": "- `cd tools/edit/material && cargo build --offline` → 通过，本 crate 零 warning\n- `material-editor foo`（未知参数）→ 打印用法并 `exit=2`\n- `animation-preview`（无参数）→ 打印 `必须指定工作目录` 并 `exit=2`",
+          "commitSubject": "material-editor 改用 --workdir 并去掉项目选择入口"
+        },
+        {
+          "id": "t_f9ce1406008a",
+          "title": "两个工具构建 + prefs 单测验证",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-11-17T07:28:39.209Z",
+          "updatedAt": "2026-11-17T07:32:36.246Z",
+          "note": "cargo test (prefs) / cargo build (两处)",
+          "summary": "三个包全部验证通过，并额外跑了两个可脚本化的启动路径（不需要 GPU）：\n\n- 无参数启动 → `必须指定工作目录` + 用法，`exit=2`；\n- 未知位置参数 → `未知参数 foo` + 用法，`exit=2`。\n\n`.data` 落点、相对/绝对路径编码、`.` 还原、`.gitignore` 不覆盖等行为都由 `edit-prefs` 的 9 个单测覆盖（用临时工作目录注入）。真实窗口画面与「关掉重开恢复上次模型/材质」仍需在本地带模型跑一次。",
+          "verification": "- `cd tools/edit/prefs && cargo test --offline` → 9 passed\n- `cd tools/edit/material && cargo test --offline` → 6 passed\n- `cd tools/edit/animation && cargo build --offline` → Finished\n- `animation-preview.exe`（无参数）→ exit=2 + 用法\n- `material-editor.exe foo` → exit=2 + 用法\n- `spec_validate` → valid"
+        },
+        {
+          "id": "t_4c125ea30e05",
+          "title": "更新 tools/edit SPEC 的记录与启动约定",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-11-17T07:28:39.209Z",
+          "updatedAt": "2026-11-17T07:32:36.248Z",
+          "note": "共用约定段重写：.data、--workdir、相对路径、不迁移旧 AppData",
+          "summary": "`tools/edit/SPEC.md` 跟着新约定重写了两段，并补了一节：\n\n- 新增 **工作目录（`--workdir`）** 一节：必填、目录不存在自动创建、运行内不可切换、运行数据只落工作目录内、以及 `.gitignore` 追加 `.data/` 的「不覆盖」规则。\n- 「共用约定」改为工作目录模型：记录落点 `<workdir>/.data/<app>.json`、路径编码三条规则（内相对 / 外绝对 / 自身存 `.`）与 `.` 解析坑、启动优先级不再是「命令行参数 → …」（工作目录已占用唯一启动参数），并写明旧 AppData 记录不迁移不读取及其理由。\n- 两个工具的契约段更新为新用法；`material-editor` 段补记「工作目录即项目目录，因此没有选择项目入口」。\n- 「非目标」补上：运行中切换工作目录、迁移旧 AppData 记录、工作目录内文件浏览器。",
+          "verification": "- `spec_validate` → Spec-graph is valid: no issues found",
+          "commitSubject": "更新 tools/edit SPEC 为工作目录模型"
+        }
+      ]
+    },
+    {
+      "id": "g_b29ac178d68e",
+      "title": "骨骼动画预览工具 + 两个工具的上次路径记录",
+      "todos": [
+        {
+          "id": "t_f97109dc685f",
+          "title": "新增 tools/edit/prefs 共用记录 crate（含单测）",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-11-17T03:07:10.771Z",
+          "updatedAt": "2026-11-17T03:07:44.819Z",
+          "note": "edit-prefs: %APPDATA%/geese/<app>.json，{name,path}，with_file 注入便于测试",
+          "summary": "新增 `tools/edit/prefs`（lib crate `edit-prefs`），给 `tools/edit` 下的工具共用「上次打开的东西」记录。\n\n- 记录文件为 `<系统配置目录>/geese/<app>.json`，内容 `{ entries: { key: { name, path } } }`；Windows 上就是 `%APPDATA%\\geese`。\n- `Prefs::load(app)` 读默认位置，`Prefs::with_file(path)` 供测试注入；缺文件、坏 JSON、读失败都退化为空记录并只打 `log::warn`，不让工具启动失败。\n- `last(key)` 返回原始记录，`last_existing(key)` 额外校验路径仍在——启动时「能不能直接用它」走后者。\n- `set(key, name, path)` 写内存并立即落盘；落盘失败只记日志，不阻塞主流程。\n- 5 个单测覆盖：写→读往返、缺文件、坏 JSON、路径已删除、不同 key 互不干扰。",
+          "verification": "- `cd tools/edit/prefs && cargo test --offline` → 5 passed, 0 failed",
+          "commitSubject": "新增 edit-prefs 记录上次打开的资源"
+        },
+        {
+          "id": "t_dc626f0f662e",
+          "title": "新增 tools/edit/animation 预览工具（main/app/model）",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-11-17T03:07:10.771Z",
+          "updatedAt": "2026-11-17T03:10:41.561Z",
+          "note": "scene::import_scene + update_animation + render_queue(None) + Forward+，Orbit 相机自动取景",
+          "summary": "新增 `tools/edit/animation`（bin `animation-preview`），一个把 glTF 蒙皮动画放在窗口里看的独立小工具，和 `tools/edit/material` 同一套 winit + wgpu + egui 结构。\n\n- `model.rs`：`LoadedModel::load()` 走引擎真实路径 `scene::import_scene(path, 8, 6)`，一次拿到网格/蒙皮/材质/层级/剪辑；加载后立刻采样第 0 帧。`tick(dt, playing)` / `seek(t)` / `select_clip(i)` 都落到 `Scene::update_animation`——暂停和拖时间轴用 `dt = 0` 原地采样（`sample_clip` 每次都会先把节点重置到 `base_transform`，所以合法）。\n- `app.rs`：启动流程 = 命令行参数 → `%APPDATA%\\geese\\animation-preview.json` 里仍存在的上次模型 → 原生文件对话框（rfd，过滤 gltf/glb）；加载成功才写记录，失败只红字报错、不覆盖记录。UI 为左栏剪辑列表 + 底部 ComboBox/播放暂停/重置/时间轴拖动（拖动时暂停，松手恢复原播放状态）+ 底部状态栏；相机按 `scene.bounds` 自动取景。\n- `main.rs`：Forward+ 每帧 `scene.render_queue(&scene_renderer, None)`（`None` 不做视锥/octree 剔除，动画物体全部参与）；没有模型时提交空队列，保证清屏与深度行为一致。\n- 关节数显示 `关节 N / 32`，超过 `render::MAX_JOINTS`（32）时变黄加 ⚠ —— 这个上限是 render 的硬限制，超出部分会被静默丢弃导致网格扭曲，提示是为了让人分清「模型有问题」还是「工具坏了」。",
+          "verification": "- `cd tools/edit/animation && cargo build --offline` → 编译通过（1m23s，含 scene 拖入的 physics/navmesh 依赖）\n- 运行期未见：无 glTF 资源，按你的选择「不加资源，本地验」",
+          "commitSubject": "新增骨骼动画预览工具 animation-preview"
+        },
+        {
+          "id": "t_4f3a8a5ee9bb",
+          "title": "改造 tools/edit/material 为可选项目 + 记住上次项目/材质",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-11-17T03:07:10.771Z",
+          "updatedAt": "2026-11-17T03:12:39.764Z",
+          "note": "EditorApp::new(Option<PathBuf>)，store: Option<MaterialStore>，空状态 UI",
+          "summary": "`tools/edit/material` 的项目目录变成可选，并记住上次打开的项目 + 选中的材质。\n\n- `EditorApp::new()` 不再要求项目路径：`store: Option<MaterialStore>`、`project_dir: Option<PathBuf>`；`startup(cli_project)` 依次尝试 命令行参数 → `%APPDATA%\\geese\\material-editor.json` 里仍存在的项目 → `rfd` 原生目录选择框。\n- 只有用户明确指定目录才调用 `MaterialStore::open`（即 `ensure_default_material_files`）；取消选择时停在「未选择项目 / 选择项目…」空状态，**不再**往当前工作目录凭空写默认材质文件——这是对原有行为的有意改动。\n- 记录内容为 `{ 项目目录, 上次选中的材质文件名 }`：切项目时只有记录的目录与目标目录一致才沿用上次的选中项，否则落到第 0 个；切换选中材质即写回记录。`Prefs::set` 顺手加了「内容未变不落盘」，避免每次点选都写文件。\n- `main.rs`：`[project_dir]` 参数变为可选，去掉原来的 `\".\"` 兜底；启动顺序与动画预览工具保持一致。",
+          "verification": "- `cd tools/edit/material && cargo build --offline` → 编译通过，本 crate 无 warning\n- `cd tools/edit/material && cargo test --offline` → 6 passed\n- `cd tools/edit/prefs && cargo test --offline` → 5 passed",
+          "commitSubject": "材质编辑器支持可选项目并记住上次项目与材质"
+        },
+        {
+          "id": "t_435f44d62322",
+          "title": "两处 cargo build 验证",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-11-17T03:07:10.771Z",
+          "updatedAt": "2026-11-17T03:12:48.576Z",
+          "note": "cd tools/edit/animation && cargo build；cd tools/edit/material && cargo build",
+          "summary": "两个工具的离线构建 + 单测全部通过；剩余 warning 全部来自既有 crate（`crates/camera/src/mode.rs` 未使用变量、`crates/render/src/decal.rs` 未使用 import、`shadow_pass.rs` 未读字段），本次新增/改动的三个包自身零 warning。\n\n运行时画面未验证：仓库内没有 glTF 资源，按你的选择「不加资源，本地验」——需要你在本地跑 `tools/edit/animation/target/debug/animation-preview.exe <你的模型.glb>` 确认蒙皮动画。",
+          "verification": "- `cd tools/edit/animation && cargo build --offline` → Finished，本 crate 无 warning\n- `cd tools/edit/material && cargo build --offline` → Finished，本 crate 无 warning\n- `cd tools/edit/prefs && cargo test --offline` → 5 passed\n- `cd tools/edit/material && cargo test --offline` → 6 passed"
+        },
+        {
+          "id": "t_a00e56b42e8d",
+          "title": "补写 spec：新增 animation-preview 与 edit-prefs 的 module-design",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-11-17T03:07:10.771Z",
+          "updatedAt": "2026-11-17T03:13:13.785Z",
+          "note": "仓库无 spec graph，Step 9 的 amending 落成新建 module-design",
+          "summary": "仓库此前没有任何 spec（`spec_search`/`spec_grep` 全空），所以 amending 没有既有 spec 可改，落成新建 `tools/edit/SPEC.md`（`module-design`，id `tools-edit`，`status: draft`）。\n\n- **与计划略有出入**：原计划拆成 `animation-preview` 与 `edit-prefs` 两份 submodule-design，实际写成 `tools/edit` 一份模块 spec——三个工具共用一个边界（单用途开发者窗口工具 + 统一窗口栈 + 统一「参数→记录→对话框」启动顺序），拆开后大部分内容是重复的。\n- 内容只记代码看不出来的**为什么**：为什么加载走 `scene::import_scene`（否则预览与引擎行为会跑偏）、为什么接受 scene 的 physics/navmesh 编译成本、为什么 `dt = 0` 就能定位任意时间（`sample_clip` 先重置 `base_transform`）、为什么材质编辑器不再用当前目录兜底、为什么状态栏要提示 32 关节上限；以及明确的非目标（骨骼线框、地面网格、速度/循环/marker、拖拽加载）。\n- 临时 task-spec `.thinkrail/context/TASK-skeleton-animation-preview.md` 已按 amending 流程删除，`spec_validate` 通过。",
+          "verification": "- `spec_validate` → Spec-graph is valid: no issues found\n- `spec_search` / `spec_grep` 确认改动前无既有 spec 可改",
+          "commitSubject": "补充 tools/edit 模块 SPEC"
+        }
+      ]
+    }
+  ],
+  "summary": "## Summary\n\n本轮在 `tools/edit/` 的小工具链上连续做了三件事，最后一件是本次的主线：\n\n1. **新增骨骼动画预览工具** `animation-preview`（winit + wgpu + egui），加载 glTF 播蒙皮动画。\n2. **两个工具改用工作目录模型**：`--workdir` 必填，记录从 `%APPDATA%` 挪到 `<工作目录>/.data/`。\n3. **给动画预览加子网格替换**：把模型的某个部件换成另一个网格（同文件或跨 glTF），动画照旧播放，用来手工试一次部件换装。\n\n替换功能最难的一处不是引用关系而是**内存生命周期**：`render` 的 mesh 缓冲缓存键是「顶点指针 + 长度」且只插不淘汰，被换下来的 `ModelMesh` 一旦释放、地址被新数组复用，就会命中旧 buffer 渲染出上一套几何。所以换下来的网格一律进 `LoadedModel::retired_meshes` **永不释放**——看起来像泄漏，实际是正确性要求，已在 spec 里单独成段标注。\n\n跨文件蒙皮只能按关节**下标**对应，因为场景节点原本没有名字（这次才补上名字，但名字仅用于显示）。因此「两边关节顺序不同会绑错骨头」是无法用下标校验的前提，设计里明确接受并写进 spec，而不是假装安全。\n\n**未验证**：真实画面。仓库内没有任何 `.gltf`/`.glb`（按你的选择「不加资源，本地验」），所以「换上部件后蒙皮是否真的跟得对」仍需你本地带真实模型目视一次。\n\n## Changes\n\n- **新增包/模块**：`tools/edit/prefs`（`edit-prefs`）、`tools/edit/animation`（`animation-preview`，含 `main`/`app`/`model`/`swap`）。\n- **共享 crate 改动（唯一一处）**：`crates/avatar::SceneNode` 增 `name`、`crates/scene::SceneObject` 增 `mesh_name`，glTF 导入时填充；纯新增字段，`SceneNode::new` 签名不变，5 处结构体字面量同步；非 glTF 来源一律 `None`。名字**只用于显示**，不参与查找。\n- **依赖**：新增 `rfd 0.15`（动画工具的文件对话框）、`dirs`（曾用于 AppData，已在改用工作目录时删除）；动画工具新增 `math` path 依赖（算替换后包围盒）。材质编辑器删掉了 `rfd`（项目由 `--workdir` 决定）。\n- **行为收缩（均已确认）**：材质编辑器失去「选择/更换项目」入口；动画预览不再接受命令行指定模型；两工具都不再读写 `%APPDATA%`，旧记录不迁移；子网格替换不持久化、不写回资产。\n- **文档**：新建 `tools/edit/SPEC.md`（`module-design`，`status: draft`），含工作目录约定、路径编码规则、记录契约、子网格替换的蒙皮规则表与「旧网格保留」的理由。\n- **已知限制（未修）**：`render::MAX_JOINTS = 32`（超限关节静默丢弃，预览状态栏黄字提示）、`shadow_depth.wgsl` 不处理 skin（蒙皮网格阴影是绑定姿势）、跨文件替换不支持按骨骼名重绑。\n- **明确不做**：骨骼线框/地面网格、速度倍率/循环开关/marker 事件、拖拽加载、运行中切换工作目录、替换状态持久化。\n\n## Testing\n\n- `cd crates/scene && cargo test --offline` → 59 passed + 4 passed（1 ignored）\n- `cd tools/edit/animation && cargo test --offline` → 8 passed（替换逻辑：关节一致重绑、关节不一致拒绝且无副作用、刚性源、带蒙皮源换进刚性目标拒绝、材质偏移、恢复还原、下标越界、展示信息兜底）\n- `cd tools/edit/prefs && cargo test --offline` → 9 passed\n- `cd tools/edit/material && cargo test --offline` → 6 passed\n- `cd tools/edit/animation && cargo build --offline` → Finished，本 crate 零 warning\n- `cd tools/edit/material && cargo build --offline` → Finished，本 crate 零 warning\n- `animation-preview` 无参数 / `material-editor foo` → 打印用法并 exit=2\n- `spec_validate` → valid\n- 真实窗口：蒙皮动画、替换后蒙皮是否正确、关掉重开恢复上次模型/材质 → **not verified**（需本地带 glTF 实跑）"
+}

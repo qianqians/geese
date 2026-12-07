@@ -1,0 +1,282 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>骨骼动画预览 — 替换子网格</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 24px;
+    background: #14161a; color: #d8dee9;
+    font-family: "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+    font-size: 13px;
+  }
+  .wrap { max-width: 1080px; margin: 0 auto; }
+  h1 { font-size: 15px; font-weight: 600; margin: 0 0 4px; color: #eceff4; }
+  .sub { color: #7b8698; font-size: 12px; margin-bottom: 16px; }
+
+  .win {
+    border: 1px solid #2c313a; border-radius: 10px; overflow: hidden;
+    background: #1b1e24; box-shadow: 0 18px 50px rgba(0,0,0,.45);
+    position: relative;
+  }
+  .titlebar {
+    display: flex; align-items: center; gap: 8px;
+    padding: 7px 12px; background: #22262e; border-bottom: 1px solid #2c313a;
+    font-size: 12px; color: #9aa5b5;
+  }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: #3b4252; }
+  .titlebar .grow { flex: 1; }
+
+  .body { display: grid; grid-template-columns: 268px 1fr; height: 470px; }
+
+  /* ── 左栏 ── */
+  .side { border-right: 1px solid #2c313a; background: #191c22; display: flex; flex-direction: column; overflow: hidden; }
+  .sec { padding: 8px 10px 4px; font-size: 11px; letter-spacing: .06em; text-transform: uppercase; color: #6f7b8d; display: flex; align-items: center; gap: 6px; }
+  .sec .count { color: #4d5867; letter-spacing: 0; text-transform: none; }
+  .clips { padding: 2px 6px 8px; display: flex; flex-direction: column; gap: 2px; }
+  .clip { display: flex; justify-content: space-between; padding: 6px 9px; border-radius: 6px; color: #b9c3d1; }
+  .clip .dur { color: #66707f; font-size: 11px; font-variant-numeric: tabular-nums; }
+  .clip.on { background: #2d4257; color: #e8f0fa; box-shadow: inset 0 0 0 1px #3d5c7a; }
+
+  .split { height: 1px; background: #24282f; }
+
+  .meshes { padding: 2px 6px 6px; display: flex; flex-direction: column; gap: 2px; overflow-y: auto; }
+  .mesh {
+    padding: 6px 9px; border-radius: 6px; color: #b9c3d1; line-height: 1.45;
+    border: 1px solid transparent;
+  }
+  .mesh .nm { display: flex; align-items: center; gap: 6px; }
+  .mesh .nm .node { color: #7f8b9c; }
+  .mesh .nm .slash { color: #4d5867; }
+  .mesh .meta { font-size: 11px; color: #66707f; font-variant-numeric: tabular-nums; }
+  .mesh.on { background: #2d4257; box-shadow: inset 0 0 0 1px #3d5c7a; }
+  .mesh.on .nm .node, .mesh.on .meta { color: #9fbcd8; }
+  .tag {
+    font-size: 10px; padding: 1px 6px; border-radius: 999px; letter-spacing: .02em;
+    background: #3a2f1c; color: #e2b04a; border: 1px solid #5a4623;
+  }
+  .side .tools { margin-top: auto; padding: 8px 10px 10px; display: flex; flex-direction: column; gap: 6px; border-top: 1px solid #24282f; }
+  .err { color: #e06c75; font-size: 11px; line-height: 1.5; }
+
+  /* ── 按钮 / 下拉 ── */
+  .btn {
+    border: 1px solid #39414e; background: #262b34; color: #d3dbe6;
+    border-radius: 6px; padding: 5px 10px; font-size: 12px; white-space: nowrap; text-align: center;
+  }
+  .btn.primary { background: #2d4257; border-color: #41708f; color: #e8f2fb; }
+  .btn.dim { color: #6f7b8d; border-color: #2f3641; }
+  .btn.row { display: flex; justify-content: space-between; }
+  .combo {
+    display: inline-flex; align-items: center; gap: 14px;
+    border: 1px solid #39414e; background: #262b34; border-radius: 6px;
+    padding: 5px 10px; font-size: 12px; color: #d3dbe6; min-width: 176px;
+  }
+  .combo .arrow { margin-left: auto; color: #6f7b8d; font-size: 10px; }
+
+  /* ── 右侧 ── */
+  .main { display: flex; flex-direction: column; min-width: 0; }
+  .viewport {
+    position: relative; flex: 1;
+    background: radial-gradient(120% 90% at 50% 8%, #2a3240 0%, #1a1e25 55%, #14171c 100%);
+    overflow: hidden;
+  }
+  .char { position: absolute; left: 47%; top: 50%; transform: translate(-50%, -46%); }
+  .badge {
+    position: absolute; right: 12px; top: 10px;
+    background: rgba(34,38,46,.82); border: 1px solid #333a45; border-radius: 6px;
+    padding: 5px 9px; font-size: 11px; color: #96a1b1; font-variant-numeric: tabular-nums;
+  }
+  .hint { position: absolute; left: 12px; bottom: 10px; font-size: 11px; color: #556072; }
+
+  .bar { border-top: 1px solid #2c313a; background: #1e222a; padding: 9px 12px; display: flex; flex-direction: column; gap: 8px; }
+  .row { display: flex; align-items: center; gap: 8px; }
+  .time { margin-left: auto; font-variant-numeric: tabular-nums; color: #a9b4c4; font-size: 12px; }
+  .track { position: relative; height: 22px; display: flex; align-items: center; }
+  .track .rail { position: absolute; left: 0; right: 0; height: 4px; border-radius: 2px; background: #2b323d; }
+  .track .fill { position: absolute; left: 0; width: 44%; height: 4px; border-radius: 2px; background: #41708f; }
+  .track .knob { position: absolute; left: 44%; width: 12px; height: 12px; margin-left: -6px; border-radius: 50%; background: #cfe3f5; box-shadow: 0 0 0 3px rgba(65,112,143,.35); }
+
+  .status {
+    display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+    padding: 6px 12px; border-top: 1px solid #2c313a; background: #171a20;
+    font-size: 11.5px; color: #7f8b9c;
+  }
+  .status b { color: #b9c3d1; font-weight: 500; }
+  .status .sep { color: #333a45; }
+
+  /* ── 二级窗口：选源网格 ── */
+  .dialog {
+    position: absolute; right: 46px; top: 74px; width: 330px;
+    background: #20242c; border: 1px solid #3a424f; border-radius: 8px;
+    box-shadow: 0 20px 50px rgba(0,0,0,.6);
+    overflow: hidden;
+  }
+  .dialog .head {
+    display: flex; align-items: center; gap: 8px;
+    padding: 8px 10px; background: #262b34; border-bottom: 1px solid #333a45;
+    font-size: 12px; color: #d3dbe6;
+  }
+  .dialog .head .x { margin-left: auto; color: #6f7b8d; }
+  .dialog .path { padding: 6px 10px; font-size: 11px; color: #6f7b8d; border-bottom: 1px solid #2a2f38; word-break: break-all; }
+  .dialog .list { padding: 6px; display: flex; flex-direction: column; gap: 2px; max-height: 210px; overflow-y: auto; }
+  .dialog .foot { padding: 7px 10px; border-top: 1px solid #2a2f38; font-size: 11px; color: #6f7b8d; }
+
+  .legend { margin-top: 18px; display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 10px 22px; font-size: 12px; color: #8b97a8; }
+  .legend k { color: #cfd8e4; }
+  .note { margin-top: 18px; border: 1px dashed #333a45; border-radius: 10px; padding: 14px 16px; color: #8b97a8; font-size: 12px; line-height: 1.75; }
+  .note b { color: #b9c3d1; font-weight: 500; }
+  .note table { border-collapse: collapse; margin-top: 8px; font-size: 11.5px; }
+  .note th, .note td { border: 1px solid #2f3641; padding: 4px 9px; text-align: left; }
+  .note th { color: #9aa5b5; font-weight: 500; background: #1e222a; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>骨骼动画预览 · 替换子网格</h1>
+  <div class="sub">左栏新增「子网格」段：选目标 → 换源文件 → 在二级窗口点一个源网格即替换；右侧动画照旧播放</div>
+
+  <div class="win">
+    <div class="titlebar">
+      <div class="dot"></div><div class="dot"></div><div class="dot"></div>
+      <span class="grow"></span>
+      <span>Geese 骨骼动画预览 — hero.glb</span>
+      <span class="grow"></span>
+    </div>
+
+    <div class="body">
+      <!-- 左栏 -->
+      <div class="side">
+        <div class="sec">剪辑 <span class="count">3</span></div>
+        <div class="clips">
+          <div class="clip on"><span>idle</span><span class="dur">2.00s</span></div>
+          <div class="clip"><span>run</span><span class="dur">0.83s</span></div>
+          <div class="clip"><span>attack</span><span class="dur">1.25s</span></div>
+        </div>
+
+        <div class="split"></div>
+        <div class="sec">子网格 <span class="count">5</span></div>
+        <div class="meshes">
+          <div class="mesh">
+            <div class="nm"><span>Body</span><span class="slash">/</span><span class="node">Body_mesh</span></div>
+            <div class="meta">skin_body · 12,345 三角</div>
+          </div>
+          <div class="mesh on">
+            <div class="nm"><span>Helmet</span><span class="slash">/</span><span class="node">Helmet_mesh</span>
+              <span class="tag">已替换</span></div>
+            <div class="meta">skin_metal · 3,912 三角 · 源 hero_armor.glb</div>
+          </div>
+          <div class="mesh">
+            <div class="nm"><span>Hand.R</span><span class="slash">/</span><span class="node">Bracer</span></div>
+            <div class="meta">skin_metal · 842 三角</div>
+          </div>
+          <div class="mesh">
+            <div class="nm"><span>Weapon</span><span class="slash">/</span><span class="node">Sword</span></div>
+            <div class="meta">none · 1,208 三角 · 无蒙皮</div>
+          </div>
+          <div class="mesh">
+            <div class="nm"><span>Weapon</span><span class="slash">/</span><span class="node">Shield</span></div>
+            <div class="meta">skin_metal · 1,640 三角</div>
+          </div>
+        </div>
+
+        <div class="tools">
+          <div class="btn row"><span>换源文件…</span><span style="color:#6f7b8d">hero.glb</span></div>
+          <div class="row" style="display:flex; gap:6px;">
+            <div class="btn" style="flex:1">恢复选中</div>
+            <div class="btn" style="flex:1">全部恢复</div>
+          </div>
+          <div class="err">源网格 24 关节 ≠ 目标 31 关节，未替换</div>
+        </div>
+      </div>
+
+      <!-- 右侧 -->
+      <div class="main">
+        <div class="viewport">
+          <div class="char">
+            <svg width="150" height="290" viewBox="0 0 150 290" fill="none">
+              <ellipse cx="75" cy="283" rx="42" ry="6" fill="#0d1015" opacity=".7"/>
+              <!-- 换上来的头盔用亮色表示 -->
+              <circle cx="75" cy="34" r="24" fill="#5b7f9e"/>
+              <path d="M51 30 Q75 12 99 30 L99 40 Q75 26 51 40 Z" fill="#8fb6d6"/>
+              <path d="M75 58 V150" stroke="#3c4a5c" stroke-width="30" stroke-linecap="round"/>
+              <path d="M75 78 L42 92" stroke="#3c4a5c" stroke-width="14" stroke-linecap="round"/>
+              <path d="M75 78 L108 96" stroke="#3c4a5c" stroke-width="14" stroke-linecap="round"/>
+              <path d="M42 92 L34 140" stroke="#3c4a5c" stroke-width="11" stroke-linecap="round"/>
+              <path d="M108 96 L118 142" stroke="#3c4a5c" stroke-width="11" stroke-linecap="round"/>
+              <path d="M68 168 L58 252" stroke="#3c4a5c" stroke-width="18" stroke-linecap="round"/>
+              <path d="M84 168 L96 250" stroke="#3c4a5c" stroke-width="18" stroke-linecap="round"/>
+              <path d="M58 252 L52 276" stroke="#3c4a5c" stroke-width="13" stroke-linecap="round"/>
+              <path d="M96 250 L104 274" stroke="#3c4a5c" stroke-width="13" stroke-linecap="round"/>
+            </svg>
+          </div>
+          <div class="badge">30 fps · 24 关节</div>
+          <div class="hint">视口：替换后的网格跟着同一套骨骼动画变形</div>
+        </div>
+
+        <div class="bar">
+          <div class="row">
+            <div class="combo">idle (2.00s)<span class="arrow">▼</span></div>
+            <div class="btn primary">⏸ 暂停</div>
+            <div class="btn">⟲ 重置</div>
+            <span class="time">0.88s / 2.00s</span>
+          </div>
+          <div class="track">
+            <div class="rail"></div><div class="fill"></div><div class="knob"></div>
+          </div>
+        </div>
+
+        <div class="status">
+          <span><b>hero.glb</b> · D:\assets\hero.glb</span>
+          <span class="sep">|</span>
+          <span>关节 <b>24</b> / 32</span>
+          <span class="sep">|</span>
+          <span>剪辑 <b>3</b></span>
+          <span class="sep">|</span>
+          <span>子网格 <b>5</b></span>
+          <span class="sep">|</span>
+          <span>工作目录 D:\work\demo</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- 二级窗口 -->
+    <div class="dialog">
+      <div class="head">源网格 — hero_armor.glb <span class="x">✕</span></div>
+      <div class="path">D:\assets\hero_armor.glb · 点一项即替换当前选中的 Helmet</div>
+      <div class="list">
+        <div class="mesh"><div class="nm"><span>Armor</span><span class="slash">/</span><span class="node">ChestPlate</span></div>
+          <div class="meta">armor_steel · 6,120 三角 · 24 关节</div></div>
+        <div class="mesh on"><div class="nm"><span>Helm</span><span class="slash">/</span><span class="node">GreatHelm</span></div>
+          <div class="meta">armor_steel · 3,912 三角 · 24 关节</div></div>
+        <div class="mesh"><div class="nm"><span>Pauldron</span><span class="slash">/</span><span class="node">Pauldron_L</span></div>
+          <div class="meta">armor_steel · 1,204 三角 · 24 关节</div></div>
+        <div class="mesh"><div class="nm"><span>Cloak</span><span class="slash">/</span><span class="node">Cloak</span></div>
+          <div class="meta">cloth · 2,880 三角 · 24 关节</div></div>
+      </div>
+      <div class="foot">关节数必须与目标一致；无蒙皮的源会作为刚性挂件换上</div>
+    </div>
+  </div>
+
+  <div class="note">
+    <b>替换规则</b>（节点没有名字，跨文件只能按关节下标对应）
+    <table>
+      <tr><th>目标</th><th>源</th><th>行为</th></tr>
+      <tr><td>有 skin</td><td>有 skin，关节数相同</td><td>重绑：joints 用目标的、逆绑定矩阵用源的</td></tr>
+      <tr><td>有 skin</td><td>有 skin，关节数不同</td><td>拒绝 + 红字报错（上图左栏底部那行）</td></tr>
+      <tr><td>有 skin</td><td>无 skin</td><td>作为刚性挂件换上（跟随节点变换）</td></tr>
+      <tr><td>无 skin</td><td>无 skin</td><td>纯几何替换</td></tr>
+      <tr><td>无 skin</td><td>有 skin</td><td>拒绝（没有可对应的骨架）</td></tr>
+    </table>
+  </div>
+
+  <div class="legend">
+    <div><k>命名</k>：给 crates/scene 的 glTF 导入补上 node / mesh 名字（新增字段，不参与查找）</div>
+    <div><k>材质</k>：源文件加载时整库 <code>append_library</code> 一次，句柄按偏移平移</div>
+    <div><k>旧网格</k>：换下来的网格移进 retired 列表不释放，规避「指针+长度」为键的 GPU 缓存命中旧 buffer</div>
+    <div><k>立即生效</k>：换完当帧就 <code>update_world_transforms</code>，关节矩阵不必等下一帧</div>
+  </div>
+</div>
+</body>
+</html>

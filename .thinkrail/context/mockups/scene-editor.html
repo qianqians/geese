@@ -1,0 +1,162 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>scene-editor 布局草案</title>
+<style>
+  :root{
+    --bg:#1b1b1f; --panel:#232329; --panel2:#1f1f24; --line:#33333c;
+    --text:#dcdce4; --dim:#8b8b98; --accent:#4f8cff; --ok:#4ec9a0; --warn:#ffb454; --err:#ff6b6b;
+  }
+  *{box-sizing:border-box}
+  html,body{height:100%;margin:0;background:#121214;color:var(--text);
+    font:13px/1.5 "Segoe UI","Microsoft YaHei",system-ui,sans-serif}
+  .win{height:100%;display:flex;flex-direction:column;border:1px solid #0a0a0c}
+  .titlebar{display:flex;align-items:center;gap:10px;padding:6px 10px;background:var(--panel2);
+    border-bottom:1px solid var(--line);font-size:12px;color:var(--dim)}
+  .titlebar .dot{width:8px;height:8px;border-radius:50%;background:var(--accent)}
+  .titlebar .name{color:var(--text);font-weight:600}
+  .titlebar .grow{flex:1}
+  .btn{padding:3px 10px;border:1px solid var(--line);border-radius:4px;background:#2b2b33;color:var(--text);font-size:12px}
+  .btn.primary{border-color:#3a6ac4;background:#2f4c86;color:#eaf1ff}
+  .body{flex:1;display:flex;min-height:0}
+  .col{display:flex;flex-direction:column;min-height:0}
+  .left{width:230px;background:var(--panel);border-right:1px solid var(--line)}
+  .right{width:390px;background:var(--panel);border-left:1px solid var(--line)}
+  .center{flex:1;background:#0e1014;position:relative;min-width:0}
+  .hdr{display:flex;align-items:center;gap:6px;padding:6px 10px;border-bottom:1px solid var(--line);
+    font-size:12px;color:var(--dim);text-transform:none;letter-spacing:.02em}
+  .hdr .grow{flex:1}
+  .hdr .mini{font-size:11px;color:var(--dim);border:1px solid var(--line);border-radius:4px;padding:1px 6px}
+  .list{overflow:auto;padding:4px 6px}
+  .group{color:var(--dim);font-size:11px;padding:6px 4px 2px;display:flex;gap:5px;align-items:center}
+  .item{display:flex;align-items:center;gap:7px;padding:4px 6px;border-radius:4px;cursor:grab}
+  .item:hover{background:#2c2c34}
+  .item.dragging{background:#2f4c86;color:#fff;outline:1px dashed #7aa7ff}
+  .cube{width:12px;height:12px;border:1px solid #7aa7ff;background:#24334d;border-radius:2px;flex:none}
+  .tag{margin-left:auto;font-size:10px;color:var(--dim);background:#2b2b33;border-radius:3px;padding:0 4px}
+  .hint{padding:8px 10px;color:var(--dim);font-size:11px;border-top:1px solid var(--line)}
+  /* viewport */
+  .viewport{position:absolute;inset:0;overflow:hidden;
+    background:
+      radial-gradient(120% 90% at 50% 8%,#243040 0%,#12161c 55%,#0b0d11 100%)}
+  .grid{position:absolute;left:-20%;right:-20%;bottom:-10%;height:78%;
+    background:
+      repeating-linear-gradient(to right,rgba(120,160,220,.16) 0 1px,transparent 1px 44px),
+      repeating-linear-gradient(to bottom,rgba(120,160,220,.10) 0 1px,transparent 1px 34px);
+    transform:perspective(520px) rotateX(64deg);transform-origin:50% 100%}
+  .obj{position:absolute;border:1px solid #8fb6ff;background:linear-gradient(160deg,#4a6ea8,#22314a);
+    box-shadow:0 12px 26px rgba(0,0,0,.5)}
+  .o1{width:110px;height:96px;left:34%;top:52%;transform:skewY(-6deg)}
+  .o2{width:64px;height:64px;left:56%;top:44%;transform:skewY(-6deg)}
+  .o3{width:46px;height:46px;left:22%;top:40%;transform:skewY(-6deg);border-style:dashed;opacity:.75}
+  .o3 .lab{position:absolute;left:-4px;top:-20px;font-size:11px;color:var(--warn);white-space:nowrap}
+  .land{position:absolute;left:56%;top:44%;width:64px;height:64px;outline:2px solid var(--accent);
+    outline-offset:6px;transform:skewY(-6deg)}
+  .ghost{position:absolute;left:47%;top:58%;width:80px;height:70px;border:1px dashed #7aa7ff;
+    background:rgba(79,140,255,.16);transform:skewY(-6deg);display:flex;align-items:center;justify-content:center;
+    color:#cfe0ff;font-size:11px}
+  .overlay{position:absolute;left:10px;bottom:10px;right:10px;display:flex;gap:8px;align-items:flex-end;
+    pointer-events:none}
+  .status{font-size:11px;color:var(--dim);background:rgba(20,22,28,.82);border:1px solid var(--line);
+    border-radius:4px;padding:3px 8px}
+  .status b{color:var(--ok);font-weight:600}
+  .drop{position:absolute;inset:14px;border:2px dashed rgba(122,167,255,.55);border-radius:8px;
+    background:rgba(79,140,255,.05)}
+  .droplab{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);font-size:12px;
+    color:#cfe0ff;background:rgba(30,44,70,.9);border:1px solid #3a6ac4;border-radius:5px;padding:4px 12px}
+  /* json */
+  .code{flex:1;overflow:auto;padding:8px 0;font:12px/1.6 "Cascadia Mono",Consolas,monospace;
+    background:#191a1f}
+  .row{display:flex;gap:10px;padding:0 10px}
+  .ln{width:22px;text-align:right;color:#4b4b58;flex:none;user-select:none}
+  .k{color:#7cc4ff}.s{color:#c3e88d}.n{color:#f7a35c}.p{color:#8b8b98}
+  .row.hot{background:rgba(255,107,107,.10);border-left:2px solid var(--err);padding-left:8px}
+  .errbar{border-top:1px solid var(--line);background:#2a1a1c;color:#ffb1b1;font-size:11px;padding:6px 10px}
+  .errbar b{color:#ff6b6b}
+  .footbar{display:flex;align-items:center;gap:10px;padding:6px 10px;border-top:1px solid var(--line);
+    background:var(--panel2);font-size:11px;color:var(--dim)}
+  .footbar .grow{flex:1}
+  .pill{border:1px solid var(--line);border-radius:10px;padding:1px 8px}
+  .pill.warn{border-color:#6b5122;color:var(--warn)}
+  .pill.ok{border-color:#2c5b48;color:var(--ok)}
+</style>
+</head>
+<body>
+<div class="win">
+  <div class="titlebar">
+    <div class="dot"></div>
+    <div class="name">scene-editor</div>
+    <div>— 工作目录 D:\game\myproject</div>
+    <div class="grow"></div>
+    <div class="btn">新建</div>
+    <div class="btn">打开…</div>
+    <div class="btn primary">保存</div>
+  </div>
+
+  <div class="body">
+    <!-- 左：可选模型 -->
+    <div class="col left">
+      <div class="hdr">模型 <span class="grow"></span><span class="mini">刷新</span></div>
+      <div class="list">
+        <div class="group">▾ assets/models</div>
+        <div class="item"><span class="cube"></span>box.glb<span class="tag">默认</span></div>
+        <div class="item dragging"><span class="cube"></span>chair.glb<span class="tag">拖动中</span></div>
+        <div class="item"><span class="cube"></span>floor_tile.glb</div>
+        <div class="group">▾ assets/models/props</div>
+        <div class="item"><span class="cube"></span>barrel.glb</div>
+        <div class="item"><span class="cube"></span>lamp.glb</div>
+        <div class="group">▾ assets/models/characters</div>
+        <div class="item"><span class="cube"></span>hero.glb<span class="tag">蒙皮</span></div>
+      </div>
+      <div class="hint">把模型拖到中间画面即可加入场景<br>（在鼠标落点处插入一条 model）</div>
+    </div>
+
+    <!-- 中：场景预览 -->
+    <div class="col center">
+      <div class="viewport">
+        <div class="grid"></div>
+        <div class="obj o3"><span class="lab">chair.glb ← 落点预览</span></div>
+        <div class="obj o1"></div>
+        <div class="obj o2"><div class="land"></div></div>
+        <div class="ghost">松手放置 chair</div>
+        <div class="drop"></div>
+        <div class="droplab">拖到这里放置 · y = 0 平面交点</div>
+        <div class="overlay">
+          <div class="status">模型 <b>3</b> · 程序化物体 1 · 三角面 12.4k · 相机 轨道</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 右：场景 JSON -->
+    <div class="col right">
+      <div class="hdr">场景 JSON <span class="grow"></span><span class="mini">格式化</span></div>
+      <div class="code">
+        <div class="row"><span class="ln">1</span><span><span class="p">{</span></span></div>
+        <div class="row"><span class="ln">2</span><span>  <span class="k">"version"</span><span class="p">:</span> <span class="s">"1.0"</span><span class="p">,</span></span></div>
+        <div class="row"><span class="ln">3</span><span>  <span class="k">"name"</span><span class="p">:</span> <span class="s">"跳一跳"</span><span class="p">,</span></span></div>
+        <div class="row"><span class="ln">4</span><span>  <span class="k">"models"</span><span class="p">: [</span></span></div>
+        <div class="row"><span class="ln">5</span><span>    <span class="p">{</span> <span class="k">"id"</span><span class="p">:</span> <span class="s">"box"</span><span class="p">,</span> <span class="k">"path"</span><span class="p">:</span> <span class="s">"../models/box.glb"</span><span class="p">,</span></span></div>
+        <div class="row"><span class="ln">6</span><span>      <span class="k">"transform"</span><span class="p">:</span> <span class="p">{</span> <span class="k">"translation"</span><span class="p">:</span> <span class="p">[</span><span class="n">0</span><span class="p">,</span> <span class="n">-2</span><span class="p">,</span> <span class="n">0</span><span class="p">]</span> <span class="p">}</span> <span class="p">},</span></span></div>
+        <div class="row"><span class="ln">7</span><span>    <span class="p">{</span> <span class="k">"id"</span><span class="p">:</span> <span class="s">"chair"</span><span class="p">,</span> <span class="k">"path"</span><span class="p">:</span> <span class="s">"../models/chair.glb"</span><span class="p">,</span></span></div>
+        <div class="row"><span class="ln">8</span><span>      <span class="k">"transform"</span><span class="p">:</span> <span class="p">{</span> <span class="k">"translation"</span><span class="p">:</span> <span class="p">[</span><span class="n">2.4</span><span class="p">,</span> <span class="n">0</span><span class="p">,</span> <span class="n">-1.2</span><span class="p">]</span> <span class="p">}</span> <span class="p">}</span></span></div>
+        <div class="row"><span class="ln">9</span><span>  <span class="p">],</span></span></div>
+        <div class="row"><span class="ln">10</span><span>  <span class="k">"objects"</span><span class="p">: [</span></span></div>
+        <div class="row"><span class="ln">11</span><span>    <span class="p">{</span> <span class="k">"object_type"</span><span class="p">:</span> <span class="s">"plane"</span><span class="p">,</span> <span class="k">"position"</span><span class="p">:</span> <span class="p">[</span><span class="n">0</span><span class="p">,</span> <span class="n">-2</span><span class="p">,</span> <span class="n">0</span><span class="p">]</span><span class="p">,</span></span></div>
+        <div class="row"><span class="ln">12</span><span>      <span class="k">"scale"</span><span class="p">:</span> <span class="p">[</span><span class="n">5</span><span class="p">,</span> <span class="n">1</span><span class="p">,</span> <span class="n">5</span><span class="p">]</span> <span class="p">}</span></span></div>
+        <div class="row"><span class="ln">13</span><span>  <span class="p">],</span></span></div>
+        <div class="row hot"><span class="ln">14</span><span>  <span class="k">"models"</span><span class="p">:</span> <span class="p">[</span> <span class="p">]</span>   <span class="p">&lt;-- 重复键</span></span></div>
+        <div class="row"><span class="ln">15</span><span><span class="p">}</span></span></div>
+      </div>
+      <div class="errbar"><b>第 14 行 3 列</b> · duplicate field `models` · 画面停在上一版有效场景</div>
+      <div class="footbar">
+        <span class="pill warn">未保存</span>
+        <span>自动应用：已启用</span>
+        <span class="grow"></span>
+        <span class="pill">Ctrl+S 保存</span>
+      </div>
+    </div>
+  </div>
+</div>
+</body>
+</html>
