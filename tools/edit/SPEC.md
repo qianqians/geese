@@ -114,7 +114,7 @@ references: [render-gpu-cache]
 ## 已知限制
 
 - `render::MAX_JOINTS = 32`：单个蒙皮超过 32 个关节时，多出的关节被静默丢弃、网格扭曲。`animation-preview` 因此在状态栏常驻 `关节 N / 32` 并对超限标黄——让人能区分「模型/引擎上限」与「工具坏了」。修上限属于渲染器层的另一个任务。
-- `shadow_depth.wgsl` 不处理 skin，蒙皮网格投出的阴影是绑定姿势。预览工具的灯光不特意规避。
+- **蒙皮阴影已支持**：WESL 变体系统把阴影作为单独变体（`ShaderVariant::for_shadow`：蒙皮网格置 `skin` + `shadow`，其余走 base），`shadow_pass.rs` 按 `(variant, vertex_layout)` 选择 pipeline，蒙皮网格投出的阴影跟随真实动画姿势。旧实现「`shadow_depth.wgsl` 不处理 skin、阴影停在绑定姿势」的限制已解除。
 - 预览工具按目录独立构建，没有共享的构建脚本或 CI 目标；没有 glTF 测试资源，蒙皮效果靠本地实跑验证。
 
 ## 非目标
