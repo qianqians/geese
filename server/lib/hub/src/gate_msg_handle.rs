@@ -1,4 +1,4 @@
-use std::sync::Arc;
+﻿use std::sync::Arc;
 
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
@@ -8,7 +8,6 @@ use tracing::{trace, warn, error};
 use proto::hub::{
     ClientRequestLogin,
     ClientRequestReconnect,
-    TransferMsgEnd,
     TransferEntityControl,
     ClientRequestService,
     KickOffClient,
@@ -19,15 +18,17 @@ use proto::hub::{
     ClientCallNtf,
 };
 
+
 pub struct GateCallbackMsgHandle {}
 
 impl GateCallbackMsgHandle {
-    /// 零状态的回调分发表；理由同 `HubCallbackMsgHandle::new`（避免不可重入的 std 锁）。
     pub fn new() -> Arc<GateCallbackMsgHandle> {
-        Arc::new(GateCallbackMsgHandle {})
+        // ⚠ 故意**不套锁**：这是个空结构体，锁什么也没保护，却总被"持着锁去调 Python 回调"。
+        //   把 Mutex 去掉，这个坏形状在类型上就不可能再写出来（H-E）。
+        Arc::new(GateCallbackMsgHandle{})
     }
 
-    pub fn do_client_request_login(&mut self, py: Python<'_>, py_handle: Py<PyAny>, ev: ClientRequestLogin) {
+    pub fn do_client_request_login(&self, py: Python<'_>, py_handle: Py<PyAny>, ev: ClientRequestLogin) {
         trace!("do_client_request_login begin py_handle:{}!", py_handle);
 
         let gate_name = match ev.gate_name {
@@ -65,7 +66,7 @@ impl GateCallbackMsgHandle {
         }
     }
 
-    pub fn do_client_request_reconnect(&mut self, py: Python<'_>, py_handle: Py<PyAny>, ev: ClientRequestReconnect) {
+    pub fn do_client_request_reconnect(&self, py: Python<'_>, py_handle: Py<PyAny>, ev: ClientRequestReconnect) {
         trace!("do_client_request_reconnect begin!");
 
         let gate_name = match ev.gate_name {
@@ -103,29 +104,7 @@ impl GateCallbackMsgHandle {
         }
     }
 
-    pub fn do_transfer_msg_end(&mut self, py: Python<'_>, py_handle: Py<PyAny>, ev: TransferMsgEnd) {
-        trace!("do_transfer_msg_end begin!");
-
-        let conn_id = match ev.conn_id {
-            Some(v) => v,
-            None => {
-                warn!("Missing required field 'conn_id' in TransferMsgEnd, skipping");
-                return;
-            }
-        };
-        let is_kick_off = ev.is_kick_off.unwrap_or_default();
-
-        let argvs = (
-            conn_id,
-            is_kick_off,
-        );
-
-        if let Err(e) = py_handle.call_method1(py, "do_transfer_msg_end", argvs) {
-            error!("do_transfer_msg_end failed: {}", e);
-        }
-    }
-
-    pub fn do_transfer_entity_control(&mut self, py: Python<'_>, py_handle: Py<PyAny>, ev: TransferEntityControl) {
+    pub fn do_transfer_entity_control(&self, py: Python<'_>, py_handle: Py<PyAny>, ev: TransferEntityControl) {
         trace!("do_transfer_entity_control begin!");
 
         let entity_id = match ev.entity_id {
@@ -165,7 +144,7 @@ impl GateCallbackMsgHandle {
         }
     }
 
-    pub fn do_client_kick_off(&mut self, py: Python<'_>, py_handle: Py<PyAny>, gate_name: String, ev: KickOffClient) {
+    pub fn do_client_kick_off(&self, py: Python<'_>, py_handle: Py<PyAny>, gate_name: String, ev: KickOffClient) {
         trace!("do_client_kick_off begin!");
 
         let conn_id = match ev.conn_id {
@@ -181,12 +160,12 @@ impl GateCallbackMsgHandle {
             conn_id,
         );
 
-        if let Err(e) = py_handle.call_method1(py, "on_client_kick_off", argvs) {
+        if let Err(e) = py_handle.call_method1(py, "on_kick_off_client", argvs) {
             error!("do_client_kick_off failed: {}", e);
         }
     }
 
-    pub fn do_client_disconnnect(&mut self, py: Python<'_>, py_handle: Py<PyAny>, gate_name: String, ev: ClientDisconnnect) {
+    pub fn do_client_disconnnect(&self, py: Python<'_>, py_handle: Py<PyAny>, gate_name: String, ev: ClientDisconnnect) {
         trace!("do_client_disconnnect begin!");
 
         let conn_id = match ev.conn_id {
@@ -207,7 +186,7 @@ impl GateCallbackMsgHandle {
         }
     }
 
-    pub fn do_client_request_service(&mut self, py: Python<'_>, py_handle: Py<PyAny>, gate_name: String, ev: ClientRequestService) {
+    pub fn do_client_request_service(&self, py: Python<'_>, py_handle: Py<PyAny>, gate_name: String, ev: ClientRequestService) {
         trace!("do_client_request_service begin!");
 
         let service_name = match ev.service_name {
@@ -238,7 +217,7 @@ impl GateCallbackMsgHandle {
         }
     }
 
-    pub fn do_client_call_rpc(&mut self, py: Python<'_>, py_handle: Py<PyAny>, gate_name: String, ev: ClientCallRpc) {
+    pub fn do_client_call_rpc(&self, py: Python<'_>, py_handle: Py<PyAny>, gate_name: String, ev: ClientCallRpc) {
         trace!("do_client_call_rpc begin!");
 
         let conn_id = match ev.conn_id {
@@ -286,7 +265,7 @@ impl GateCallbackMsgHandle {
         }
     }
 
-    pub fn do_client_call_rsp(&mut self, py: Python<'_>, py_handle: Py<PyAny>, gate_name: String, ev: ClientCallRsp) {
+    pub fn do_client_call_rsp(&self, py: Python<'_>, py_handle: Py<PyAny>, gate_name: String, ev: ClientCallRsp) {
         trace!("do_client_call_rsp begin!");
 
         let msg = match ev.rsp {
@@ -318,7 +297,7 @@ impl GateCallbackMsgHandle {
         }
     }
 
-    pub fn do_client_call_err(&mut self, py: Python<'_>, py_handle: Py<PyAny>, gate_name: String, ev: ClientCallErr) {
+    pub fn do_client_call_err(&self, py: Python<'_>, py_handle: Py<PyAny>, gate_name: String, ev: ClientCallErr) {
         trace!("do_client_call_err begin!");
 
         let msg = match ev.err {
@@ -350,7 +329,7 @@ impl GateCallbackMsgHandle {
         }
     }
 
-    pub fn do_client_call_ntf(&mut self, py: Python<'_>, py_handle: Py<PyAny>, gate_name: String, ev: ClientCallNtf) {
+    pub fn do_client_call_ntf(&self, py: Python<'_>, py_handle: Py<PyAny>, gate_name: String, ev: ClientCallNtf) {
         trace!("do_client_call_ntf begin!");
 
         let entity_id = match ev.entity_id {

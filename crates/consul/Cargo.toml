@@ -8,5 +8,6 @@ edition = "2024"
 [dependencies]
 tracing = "0.1.37"
 consulrs = "0.1.0"
+reqwest = { version = "0.11", default-features = false, features = ["rustls-tls", "json"] }
 serde = "1.0.163"
 config = { path = "../config", version = "0.1.0" }

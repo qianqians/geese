@@ -1,17 +1,17 @@
 use std::env;
 use std::sync::Arc;
 
-use tokio::sync::Mutex;
-use serde::{Deserialize, Serialize};
 use consulrs::api::check::common::AgentServiceCheckBuilder;
 use consulrs::api::service::requests::RegisterServiceRequest;
-use tracing::{trace, info, error};
+use serde::{Deserialize, Serialize};
+use tokio::sync::Mutex;
+use tracing::{error, info, trace};
 
-use health::HealthHandle;
+use config::{load_cfg_from_data, load_data_from_file};
 use consul::ConsulImpl;
-use config::{load_data_from_file, load_cfg_from_data};
+use health::HealthHandle;
 
-use gate::{WSSCfg, GateServer};
+use gate::{GateServer, WSSCfg};
 
 #[derive(Deserialize, Serialize, Debug)]
 struct GateCfg {
@@ -27,7 +27,7 @@ struct GateCfg {
     client_wss_cfg: Option<WSSCfg>,
     log_level: String,
     log_file: String,
-    log_dir: String
+    log_dir: String,
 }
 
 #[tokio::main]
@@ -38,7 +38,10 @@ async fn main() {
     let cfg_file = match args.get(1) {
         Some(path) => path,
         None => {
-            eprintln!("Usage: {} <config_file>", args.first().map(|s| s.as_str()).unwrap_or("gate"));
+            eprintln!(
+                "Usage: {} <config_file>",
+                args.first().map(|s| s.as_str()).unwrap_or("gate")
+            );
             std::process::exit(1);
         }
     };
@@ -46,19 +49,25 @@ async fn main() {
         Err(e) => {
             println!("gate load_data_from_file faild {}, {}!", cfg_file, e);
             return;
-        },
-        Ok(_cfg_data) => _cfg_data
+        }
+        Ok(_cfg_data) => _cfg_data,
     };
     let cfg = match load_cfg_from_data::<GateCfg>(&cfg_data) {
         Err(e) => {
             println!("gate load_cfg_from_data faild {}, {}!", cfg_data, e);
             return;
-        },
-        Ok(_cfg) => _cfg
+        }
+        Ok(_cfg) => _cfg,
     };
     let _name = format!("gate_{}", cfg.name);
 
-    let (_, _guard) = log::init(cfg.log_level, cfg.log_dir, cfg.log_file, cfg.jaeger_url, Some(_name.clone()));
+    let (_, _guard) = log::init(
+        cfg.log_level,
+        cfg.log_dir,
+        cfg.log_file,
+        cfg.jaeger_url,
+        Some(_name.clone()),
+    );
 
     info!("gate log init!");
 
@@ -95,46 +104,53 @@ async fn main() {
         Err(e) => {
             error!("Gate ConsulImpl new faild {}!", e);
             return;
-        },
-        Ok(c) => c
+        }
+        Ok(c) => c,
     };
-    consul_impl.register("gate".to_string(), Some(
-        RegisterServiceRequest::builder()
-            .name("gate")
-            .id(_name.clone())
-            .address(_advertise_ip)
-            .port(cfg.service_port)
-            .check(AgentServiceCheckBuilder::default()
-                .name("health_check")
-                .interval("10s")
-                .timeout("15s")
-                .deregister_critical_service_after("30s")
-                .http(_health_host)
-                .status("passing")
-                .build()
-                .unwrap()
+    consul_impl
+        .register(
+            _name.clone(),
+            Some(
+                RegisterServiceRequest::builder()
+                    .name(_name.clone())
+                    .id(_name.clone())
+                    .address(_advertise_ip)
+                    .port(cfg.service_port)
+                    .check(
+                        AgentServiceCheckBuilder::default()
+                            .name("health_check")
+                            .interval("10s")
+                            .timeout("15s")
+                            .deregister_critical_service_after("30s")
+                            .http(_health_host)
+                            .status("passing")
+                            .build()
+                            .unwrap(),
+                    ),
             ),
-        ),
-    ).await;
+        )
+        .await;
 
     trace!("server new consul_impl!");
     let _consul_impl_arc = Arc::new(Mutex::new(consul_impl));
     let _consul_impl_for_shutdown = _consul_impl_arc.clone();
     let mut server = match GateServer::new(
-        _name.clone(), 
-        host, 
+        _name.clone(),
+        host,
         cfg.redis_url,
-        client_tcp_host, 
-        client_ws_host, 
-        cfg.client_wss_cfg, 
-        _consul_impl_arc, 
-        health_handle).await
+        client_tcp_host,
+        client_ws_host,
+        cfg.client_wss_cfg,
+        _consul_impl_arc,
+        health_handle,
+    )
+    .await
     {
         Err(e) => {
             error!("Gate GateServer new faild {}!", e);
             return;
-        },
-        Ok(_s) => _s
+        }
+        Ok(_s) => _s,
     };
     trace!("server new server!");
 

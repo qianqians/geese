@@ -1,5 +1,5 @@
+use std::collections::HashMap;
 use std::sync::Arc;
-use crate::lock_watch::WatchMutex;
 
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
@@ -78,9 +78,10 @@ mod gate_msg_handle;
 mod hub_service_manager;
 mod conn_manager;
 mod hub_server;
+mod pending;
+#[cfg(test)]
+mod lock_cycle_test;
 pub mod aoi_py;
-mod peer_writer;
-mod lock_watch;
 
 use crate::hub_server::HubServer;
 use crate::dbproxy_msg_handle::DBCallbackMsgHandle;
@@ -110,6 +111,8 @@ pub struct HubContext {
     advertise_ip: String,
     save_time_interval: u32,
     migrate_time_interval: u32,
+    /// 本 hub 注册过 consul 的 service id 列表（deregister 时按这个逐个摘）。
+    reg_service_ids: Vec<String>,
     _guard: WorkerGuard, 
     _join_health: JoinHandle<()>,
     _listen_rt: tokio::runtime::Runtime,
@@ -117,11 +120,7 @@ pub struct HubContext {
     offset_time: Arc<Mutex<OffsetTime>>,
     health_handle: Arc<Mutex<HealthHandle>>,
     consul_impl: Arc<Mutex<ConsulImpl>>,
-    server: Arc<WatchMutex<HubServer>>,
-    /// 消息泵句柄：直接持有，避免 `HubConnMsgPump::new` 再去 `try_lock(server)`
-    /// 忙等 500ms（server 锁被别的路径长时间占据时，那会直接让 Python 侧构造失败）。
-    conn_msg_handle: Arc<StdMutex<ConnCallbackMsgHandle>>,
-    db_msg_handle: Arc<StdMutex<DBCallbackMsgHandle>>,
+    server: Arc<Mutex<HubServer>>
 }
 
 /// Helper macro: clones the server Arc, blocks on the tokio runtime,
@@ -186,27 +185,31 @@ impl HubContext {
         let _consul_impl_arc = Arc::new(Mutex::new(consul_impl));
         let _consul_impl_clone = _consul_impl_arc.clone();
     
-        let _hub_host = format!("0.0.0.0:{}", cfg.service_port);
-        let server = match HubServer::new(_name.clone(), cfg.redis_url, _hub_host, _consul_impl_arc) {
+        // bind 用 0.0.0.0（所有网卡），公布到 Redis host cache 用 advertise_ip：
+        // 以前把 0.0.0.0 写进 host cache，entry_direct_hub_server 直连会连到本机/失败。
+        let _hub_bind_host = format!("0.0.0.0:{}", cfg.service_port);
+        let _hub_host = format!("{}:{}", cfg.advertise_ip, cfg.service_port);
+        let server = match HubServer::new_with_bind(_name.clone(), cfg.redis_url, _hub_host, _hub_bind_host, _consul_impl_arc) {
             Err(e) => {
                 error!("Hub HubServer new faild {}!", e);
                 return Err(PyValueError::new_err("Hub HubServer new faild!"));
             },
-            Ok(_s) => Arc::new(WatchMutex::new("HubServer", _s))
+            Ok(_s) => Arc::new(Mutex::new(_s))
         };
 
         let rt = tokio::runtime::Runtime::new().unwrap();
         let _s = server.clone();
         let rt_handle = rt.handle().clone();
-        let (conn_msg_handle, db_msg_handle) = rt.block_on(async move {
+        let listen_ok = rt.block_on(async move {
             let mut _s_handle = _s.as_ref().lock().await;
-            _s_handle.listen_hub_service().await;
+            let ok = _s_handle.listen_hub_service().await;
             _s_handle.set_conn_rt_handle(rt_handle);
-            (
-                _s_handle.get_conn_msg_handle(),
-                _s_handle.get_db_msg_handle(),
-            )
+            ok
         });
+        if !listen_ok {
+            error!("Hub listen_hub_service failed for {}!", _name);
+            return Err(PyValueError::new_err("hub listen_hub_service failed!"));
+        }
         //server.as_ref().blocking_lock().set_conn_rt_handle(rt.handle().clone());
         trace!("listen_hub_service rt.block_on end!");
         
@@ -237,6 +240,7 @@ impl HubContext {
             advertise_ip: _advertise_ip,
             save_time_interval: cfg.save_time_interval,
             migrate_time_interval: cfg.migrate_time_interval,
+            reg_service_ids: Vec::new(),
             offset_time: offset_time,
             health_handle: _health_handle,
             _guard: _guard,
@@ -244,9 +248,7 @@ impl HubContext {
             _listen_rt: rt,
             _health_rt: rt_join_health,
             consul_impl: _consul_impl_clone,
-            server: server.clone(),
-            conn_msg_handle: conn_msg_handle,
-            db_msg_handle: db_msg_handle
+            server: server.clone()
         })
     }
 
@@ -289,12 +291,20 @@ impl HubContext {
         HubServer::log(level, content)
     }
 
-    pub fn register_service(slf: PyRefMut<'_, Self>, service: String) {
-        trace!("register_service begin!");
-
+    pub fn register_service(mut slf: PyRefMut<'_, Self>, service: String) {
         let _health_port = slf.health_port;
         let _consul_impl_clone = slf.consul_impl.clone();
         let _name = slf.hub_name.clone();
+        // ⚠ 一个 hub 进程可能注册多个 service（场景服就注册了
+        //   yunmeng_marsh_1 / liangjie_mountain_1 两个）。consul 是按 **Service.ID**
+        //   去重的，之前 id 直接写 hub_name，后注册的会把前一个整个替换掉 ——
+        //   表现就是 catalog/service/<先注册的服务名> 查回来是空数组，
+        //   entry_hub_service 一直报 "no available instance"。
+        //   所以 id 必须带上 service 名（"hub_scene0_yunmeng_marsh_1"）。
+        let _id = format!("{}_{}", _name, service);
+        if !slf.reg_service_ids.iter().any(|v| v == &_id) {
+            slf.reg_service_ids.push(_id.clone());
+        }
         let _service_port = slf.service_port;
         let _advertise_ip = slf.advertise_ip.clone();
 
@@ -305,9 +315,15 @@ impl HubContext {
             _consul_impl.register(service.clone(), Some(
                 RegisterServiceRequest::builder()
                     .name(service.clone())
-                    .id(format!("{_name}_{service}"))
+                    .id(_id)
                     .address(_advertise_ip)
                     .port(_service_port)
+                    // 把真正的 hub 名带在 meta 里：consul 的 Service.ID 上面已经
+                    // 加了 service 后缀（保证一个进程能注册多个服务不互相顶掉），
+                    // 但 hub 之间通信用的名字必须是 "hub_scene0" 这种进程级名字
+                    // （entry_hub_service / conn_mgr 的 proxy key / 本地自调用判断都依赖它）。
+                    // crates/consul::services() 会优先读这个 meta。
+                    .meta(HashMap::from([("hub_name".to_string(), _name.clone())]))
                     .check(AgentServiceCheckBuilder::default()
                         .name("health_check")
                         .interval("10s")
@@ -328,14 +344,14 @@ impl HubContext {
     }
 
     pub fn deregister_service(slf: PyRefMut<'_, Self>) {
-        trace!("deregister_service begin!");
-
         let _consul_impl_clone = slf.consul_impl.clone();
-        let _id = slf.hub_name.clone();
+        let _ids = slf.reg_service_ids.clone();
 
         slf._listen_rt.handle().block_on(async move {
             let mut _consul_impl = _consul_impl_clone.as_ref().lock().await;
-            _consul_impl.deregister(_id).await;
+            for _id in _ids {
+                _consul_impl.deregister(_id).await;
+            }
         });
     }
 
@@ -358,9 +374,14 @@ impl HubContext {
         let _server = slf.server.clone();
         let py = slf.py();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let mut _server_handle = _server.as_ref().lock().await;
-            let _hub_id = _server_handle.entry_hub_service(service_name).await;
-            Ok(_hub_id.clone())
+            // 只锁一下拿快照，**放开锁再建连**：一次最长 5s 的连接不能把同进程的
+            // `send_*`（主循环/场景 tick）一起堵住。
+            let _ctx = {
+                let _server_handle = _server.as_ref().lock().await;
+                _server_handle.peer_ctx()
+            };
+            let _hub_id = crate::hub_server::connect_hub_service(&_ctx, service_name).await;
+            Ok(_hub_id)
         })
     }
 
@@ -370,8 +391,11 @@ impl HubContext {
         let _server = slf.server.clone();
         let py = slf.py();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let mut _server_handle = _server.as_ref().lock().await;
-            _server_handle.entry_direct_hub_server(hub_name).await;
+            let _ctx = {
+                let _server_handle = _server.as_ref().lock().await;
+                _server_handle.peer_ctx()
+            };
+            let _ = crate::hub_server::connect_direct_hub(&_ctx, hub_name).await;
             Ok(())
         })
     }
@@ -384,10 +408,14 @@ impl HubContext {
     pub fn entry_gate_service(slf: PyRefMut<'_, Self>, gate_name: String) -> PyResult<Bound<'_, PyAny>> {
         trace!("entry_gate_service begin!");
 
-        let _server = slf.server.clone();let py = slf.py();
+        let _server = slf.server.clone();
+        let py = slf.py();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let mut _server_handle = _server.as_ref().lock().await;
-            _server_handle.entry_gate_service(gate_name).await;
+            let _ctx = {
+                let _server_handle = _server.as_ref().lock().await;
+                _server_handle.peer_ctx()
+            };
+            let _ = crate::hub_server::connect_gate(&_ctx, gate_name).await;
             Ok(())
         })
     }
@@ -590,15 +618,19 @@ impl HubContext {
         })
     }
 
+    #[pyo3(signature = (hub_name, entity_id, new_hub_name = None))]
     pub fn hub_call_hub_migrate_entity_complete(
         slf: PyRefMut<'_, Self>, 
         hub_name: String, 
-        entity_id: String) -> bool 
+        entity_id: String,
+        new_hub_name: Option<String>) -> bool 
     {
         trace!("hub_call_hub_migrate_entity_complete begin!");
 
         let _server = slf.server.clone();
-        let _self_name = slf.hub_name.clone();
+        // 迁移完成后实体已归属的 hub（目标 hub）：gate/有镜像 subentity 的 hub 要用它
+        // 更新归属，不能再用调用方自己（源 hub）——否则会把实体绑回旧 hub。
+        let _self_name = new_hub_name.filter(|s| !s.is_empty()).unwrap_or_else(|| slf.hub_name.clone());
         slf._listen_rt.handle().block_on(async move {
             let mut _server_handle = _server.as_ref().lock().await;
             _server_handle.send_hub_msg(
@@ -718,9 +750,12 @@ impl HubContext {
         with_server!(slf, |s| s.send_gate_msg(gate_name, GateHubService::WaitMigrateEntity(HubCallWaitMigrateEntity::new(entity_id))).await)
     }
 
-    pub fn hub_call_gate_migrate_entity_complete(slf: PyRefMut<'_, Self>, gate_name: String, entity_id: String) -> bool {
+    #[pyo3(signature = (gate_name, entity_id, new_hub_name = None))]
+    pub fn hub_call_gate_migrate_entity_complete(slf: PyRefMut<'_, Self>, gate_name: String, entity_id: String, new_hub_name: Option<String>) -> bool {
         trace!("hub_call_gate_migrate_entity_complete begin!");
-        let _self_name = slf.hub_name.clone();
+        // gate 要收到的是实体迁移后的目标 hub 名（用于更新 Entity.hub_name 并回放缓存消息），
+        // 不是调用方（源 hub）自己的名字。
+        let _self_name = new_hub_name.filter(|s| !s.is_empty()).unwrap_or_else(|| slf.hub_name.clone());
         with_server!(slf, |s| s.send_gate_msg(gate_name, GateHubService::MigrateEntityComplete(HubCallMigrateEntityComplete::new(_self_name, entity_id))).await)
     }
 
@@ -816,7 +851,7 @@ impl HubContext {
         query_info: Vec<u8>) -> bool 
     {
         trace!("get_object_one begin!");
-        with_server!(slf, |s| s.send_db_msg(dbproxy_name.clone(), DbEvent::GetObjectInfo(GetObjectInfoEvent::new(db, collection, callback_id, query_info, 0, 100, "".to_string(), false))).await)
+        with_server!(slf, |s| s.send_db_msg(dbproxy_name.clone(), DbEvent::GetObjectInfo(GetObjectInfoEvent::new(db, collection, callback_id, query_info, 0, 1, "".to_string(), false))).await)
     }
 
     pub fn get_object_count(
@@ -841,10 +876,25 @@ pub struct HubConnMsgPump {
 impl HubConnMsgPump {
     #[new]
     pub fn new(ctx: PyRefMut<HubContext>) -> PyResult<Self> {
-        // 直接复用 HubContext 里已持有的句柄：不再 try_lock(server) 忙等
-        // （那在 server 被长时间占用时会 500ms 后失败，见 D8）。
-        Ok(HubConnMsgPump {
-            conn_msg_handle: ctx.conn_msg_handle.clone(),
+        let _server_handle = {
+            let mut attempts = 0;
+            loop {
+                match ctx.server.as_ref().try_lock() {
+                    Ok(guard) => break guard,
+                    Err(_) if attempts < 50 => {
+                        attempts += 1;
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(_) => {
+                        error!("Failed to acquire server lock after 500ms");
+                        return Err(PyValueError::new_err("Failed to acquire server lock after 500ms"));
+                    },
+                }
+            }
+        };
+
+        Ok(HubConnMsgPump{
+            conn_msg_handle: _server_handle.get_conn_msg_handle()
         })
     }
 
@@ -863,8 +913,25 @@ pub struct HubDBMsgPump {
 impl HubDBMsgPump {
     #[new]
     pub fn new(ctx: PyRefMut<HubContext>) -> PyResult<Self> {
-        Ok(HubDBMsgPump {
-            db_msg_handle: ctx.db_msg_handle.clone(),
+        let _server_handle = {
+            let mut attempts = 0;
+            loop {
+                match ctx.server.as_ref().try_lock() {
+                    Ok(guard) => break guard,
+                    Err(_) if attempts < 50 => {
+                        attempts += 1;
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(_) => {
+                        error!("Failed to acquire server lock after 500ms");
+                        return Err(PyValueError::new_err("Failed to acquire server lock after 500ms"));
+                    },
+                }
+            }
+        };
+
+        Ok(HubDBMsgPump{
+            db_msg_handle: _server_handle.get_db_msg_handle()
         })
     }
 

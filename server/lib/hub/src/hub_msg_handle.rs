@@ -1,4 +1,4 @@
-use std::sync::Arc;
+﻿use std::sync::Arc;
 
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
@@ -22,20 +22,17 @@ use proto::hub::{
     QueryServiceEntity
 };
 
+
 pub struct HubCallbackMsgHandle {
 }
 
 impl HubCallbackMsgHandle {
-    /// 零状态的回调分发表。
-    ///
-    /// 原来这里套了一层 `Arc<StdMutex<…>>`，但它没有任何字段 ——
-    /// 加锁纯属开销，而且 `std::sync::Mutex` 不可重入：一旦 Python handler
-    /// 里重入 `poll_conn_msg`，同一把锁会在同一线程上二次加锁而死锁。
     pub fn new() -> Arc<HubCallbackMsgHandle> {
+        // ⚠ 故意**不套锁**：空结构体，锁什么也没保护，却总被"持着锁去调 Python 回调"（H-E）
         Arc::new(HubCallbackMsgHandle {})
     }
 
-    pub fn do_reg_hub(&mut self, py: Python<'_>, py_handle: Py<PyAny>, ev: RegServer) {
+    pub fn do_reg_hub(&self, py: Python<'_>, py_handle: Py<PyAny>, ev: RegServer) {
         trace!("do_rge_hub begin!");
 
         let name = match ev.name {
@@ -55,7 +52,7 @@ impl HubCallbackMsgHandle {
         }
     }
 
-    pub fn do_query_service_entity(&mut self, py: Python<'_>, py_handle: Py<PyAny>, hub_name: String, ev: QueryServiceEntity) {
+    pub fn do_query_service_entity(&self, py: Python<'_>, py_handle: Py<PyAny>, hub_name: String, ev: QueryServiceEntity) {
         trace!("do_query_service_entity begin!");
 
         let service_name = match ev.service_name {
@@ -76,7 +73,7 @@ impl HubCallbackMsgHandle {
         }
     }
 
-    pub fn do_create_service_entity(&mut self, py: Python<'_>, py_handle: Py<PyAny>, hub_name: String, ev: CreateServiceEntity) {
+    pub fn do_create_service_entity(&self, py: Python<'_>, py_handle: Py<PyAny>, hub_name: String, ev: CreateServiceEntity) {
         trace!("do_create_service_entity begin!");
 
         let is_migrate = ev.is_migrate.unwrap_or_default();
@@ -117,7 +114,7 @@ impl HubCallbackMsgHandle {
         }
     }
 
-    pub fn do_forward_client_request_service(&mut self, py: Python<'_>, py_handle: Py<PyAny>, hub_name: String, ev: HubForwardClientRequestService) {
+    pub fn do_forward_client_request_service(&self, py: Python<'_>, py_handle: Py<PyAny>, hub_name: String, ev: HubForwardClientRequestService) {
         trace!("do_forward_client_request_service begin!");
 
         let service_name = match ev.service_name {
@@ -156,7 +153,7 @@ impl HubCallbackMsgHandle {
         }
     }
 
-    pub fn do_forward_client_request_service_ext(&mut self, py: Python<'_>, py_handle: Py<PyAny>, hub_name: String, ev: HubForwardClientRequestServiceExt) {
+    pub fn do_forward_client_request_service_ext(&self, py: Python<'_>, py_handle: Py<PyAny>, hub_name: String, ev: HubForwardClientRequestServiceExt) {
         trace!("do_forward_client_request_service begin!");
 
         let service_name = match ev.service_name {
@@ -198,7 +195,7 @@ impl HubCallbackMsgHandle {
         }
     }
 
-    pub fn do_call_hub_rpc(&mut self, py: Python<'_>, py_handle: Py<PyAny>, hub_name: String, ev: HubCallHubRpc) {
+    pub fn do_call_hub_rpc(&self, py: Python<'_>, py_handle: Py<PyAny>, hub_name: String, ev: HubCallHubRpc) {
         trace!("do_call_hub_rpc begin!");
 
         let entity_id = match ev.entity_id {
@@ -238,7 +235,7 @@ impl HubCallbackMsgHandle {
         }
     }
 
-    pub fn do_call_hub_rsp(&mut self, py: Python<'_>, py_handle: Py<PyAny>, hub_name: String, ev: HubCallHubRsp) {
+    pub fn do_call_hub_rsp(&self, py: Python<'_>, py_handle: Py<PyAny>, hub_name: String, ev: HubCallHubRsp) {
         trace!("do_call_hub_rsp begin!");
 
         let msg = match ev.rsp {
@@ -270,7 +267,7 @@ impl HubCallbackMsgHandle {
         }
     }
     
-    pub fn do_call_hub_err(&mut self, py: Python<'_>, py_handle: Py<PyAny>, hub_name: String, ev: HubCallHubErr) {
+    pub fn do_call_hub_err(&self, py: Python<'_>, py_handle: Py<PyAny>, hub_name: String, ev: HubCallHubErr) {
         trace!("do_call_hub_err begin!");
 
         let msg = match ev.err {
@@ -302,7 +299,7 @@ impl HubCallbackMsgHandle {
         }
     }
     
-    pub fn do_call_hub_ntf(&mut self, py: Python<'_>, py_handle: Py<PyAny>, hub_name: String, ev: HubCallHubNtf) {
+    pub fn do_call_hub_ntf(&self, py: Python<'_>, py_handle: Py<PyAny>, hub_name: String, ev: HubCallHubNtf) {
         trace!("do_call_hub_ntf begin!");
 
         let entity_id = match ev.entity_id {
@@ -340,7 +337,7 @@ impl HubCallbackMsgHandle {
         }
     }
 
-    pub fn do_wait_migrate_entity(&mut self, py: Python<'_>, py_handle: Py<PyAny>, hub_name: String, ev: HubCallHubWaitMigrateEntity) {
+    pub fn do_wait_migrate_entity(&self, py: Python<'_>, py_handle: Py<PyAny>, hub_name: String, ev: HubCallHubWaitMigrateEntity) {
         trace!("do_wait_migrate_entity begin!");
 
         let entity_id = match ev.entity_id {
@@ -361,7 +358,7 @@ impl HubCallbackMsgHandle {
         }
     }
 
-    pub fn do_migrate_entity(&mut self, py: Python<'_>, py_handle: Py<PyAny>, hub_name: String, ev: HubCallHubMigrateEntity) {
+    pub fn do_migrate_entity(&self, py: Python<'_>, py_handle: Py<PyAny>, hub_name: String, ev: HubCallHubMigrateEntity) {
         trace!("do_migrate_entity begin!");
 
         let entity_type = match ev.entity_type {
@@ -412,7 +409,7 @@ impl HubCallbackMsgHandle {
         }
     }
 
-    pub fn do_create_migrate_entity(&mut self, py: Python<'_>, py_handle: Py<PyAny>, hub_name: String, ev: HubCallHubCreateMigrateEntity) {
+    pub fn do_create_migrate_entity(&self, py: Python<'_>, py_handle: Py<PyAny>, hub_name: String, ev: HubCallHubCreateMigrateEntity) {
         trace!("do_create_migrate_entity begin!");
 
         let ev_hub_name = match ev.hub_name {
@@ -430,9 +427,12 @@ impl HubCallbackMsgHandle {
             }
         };
 
+        let svr_name = if ev_hub_name.is_empty() { hub_name } else { ev_hub_name };
+        // 与 Python `on_create_migrate_entity(self, svr_name, entity_id)` 的签名一致：
+        // svr_name = 发送方（已完成迁移落地的目标 hub），供源 hub 收尾时把 gate/其它 hub
+        // 的实体归属切到新 hub。
         let argvs = (
-            hub_name,
-            ev_hub_name,
+            svr_name,
             entity_id
         );
 
@@ -441,7 +441,7 @@ impl HubCallbackMsgHandle {
         }
     }
 
-    pub fn do_migrate_entity_complete(&mut self, py: Python<'_>, py_handle: Py<PyAny>, hub_name: String, ev: HubCallHubMigrateEntityComplete) {
+    pub fn do_migrate_entity_complete(&self, py: Python<'_>, py_handle: Py<PyAny>, hub_name: String, ev: HubCallHubMigrateEntityComplete) {
         trace!("do_migrate_entity_complete begin!");
 
         let ev_hub_name = match ev.hub_name {

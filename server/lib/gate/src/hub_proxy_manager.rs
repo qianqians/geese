@@ -1,7 +1,7 @@
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use tokio::sync::Mutex;
-use tracing::{error, trace};
+use tracing::{error, trace, warn};
 
 use thrift::protocol::{TCompactOutputProtocol, TSerializable};
 use async_trait::async_trait;
@@ -18,7 +18,10 @@ use crate::hub_msg_handle::GateHubMsgHandle;
 pub struct HubProxy {
     pub name: Option<String>,
     wr: Arc<Mutex<Box<dyn NetWriter + Send + 'static>>>,
-    conn_mgr: Arc<Mutex<ConnManager>>,
+    /// 全局连接表。**弱引用**：`ConnManager.hubs` 已经强持有本对象，这里再存 `Arc`
+    /// 就是 `ConnManager ↔ HubProxy` 的强引用环（"摘表 ≠ 释放"，且半开 socket 不回收）。
+    /// `lock_order_test.rs` 的 c2 用例守这个不变量。
+    conn_mgr: Weak<Mutex<ConnManager>>,
     /// 序列化用的可复用缓冲（自动扩容，见 net::vec_transport）
     tx_buf: Arc<std::sync::Mutex<Vec<u8>>>
 }
@@ -28,7 +31,7 @@ impl HubProxy {
         HubProxy {
             name: None,
             wr: _wr,
-            conn_mgr: _conn_mgr,
+            conn_mgr: Arc::downgrade(&_conn_mgr),
             tx_buf: net::vec_transport::new_buf()
         }
     }
@@ -41,7 +44,14 @@ impl HubProxy {
         {
             let mut _p = p.as_ref().lock().await;
             _p.name = Some(name);
-            _conn_mgr_arc = _p.conn_mgr.clone();
+            match _p.conn_mgr.upgrade() {
+                Some(cm) => _conn_mgr_arc = cm,
+                None => {
+                    // ConnManager 已经没了（进程正在退出）：只记名字，不再注册
+                    error!("set_hub_info: ConnManager is gone, skip add_hub_proxy {}", _name_clone);
+                    return;
+                }
+            }
         }
 
         let mut _conn_mgr = _conn_mgr_arc.as_ref().lock().await;
@@ -52,8 +62,20 @@ impl HubProxy {
         self.name.as_ref().unwrap().clone()
     }
 
-    pub fn get_conn_mgr(&mut self) -> Arc<Mutex<ConnManager>> {
-        self.conn_mgr.clone()
+    /// 取全局连接表的句柄。`None` = `ConnManager` 已经没了（进程在退出），调用方当作
+    /// 事件作废直接返回，**不要 panic**。
+    pub fn get_conn_mgr(&mut self) -> Option<Arc<Mutex<ConnManager>>> {
+        self.conn_mgr.upgrade()
+    }
+
+    /// 关掉这条 hub 连接的写半边（幂等：重复 close 无害）。
+    ///
+    /// 有超时上限 —— 调用方（`ConnManager::close_hub_proxy`）是持着 `conn_mgr` 调的。
+    pub async fn close(&mut self) {
+        let mut _wr = self.wr.as_ref().lock().await;
+        if tokio::time::timeout(crate::conn_manager::CLOSE_TIMEOUT, _wr.close()).await.is_err() {
+            warn!("HubProxy close timeout");
+        }
     }
 
     pub async fn send_hub_msg(&mut self, msg: HubService) -> bool {
@@ -112,18 +134,19 @@ impl HubProxyCloseCallback {
 #[async_trait]
 impl NetReaderCloseCallback for HubProxyCloseCallback {
     async fn on_close(&mut self) {
-        let conn_mgr: Arc<Mutex<ConnManager>>;
+        let conn_mgr: Option<Arc<Mutex<ConnManager>>>;
         let name: Option<String>;
         {
             let mut _hub = self.hubproxy.as_ref().lock().await;
-            conn_mgr = _hub.conn_mgr.clone();
+            conn_mgr = _hub.conn_mgr.upgrade();
             name = _hub.name.clone();
             let mut _wr = _hub.wr.as_ref().lock().await;
             _wr.close().await;
         }
-        if let Some(n) = name {
+        // 顺序仍是：hub 锁先放 → 再锁 conn_mgr（与 gate 其余地方同一个锁序）
+        if let (Some(n), Some(conn_mgr)) = (name, conn_mgr) {
             let mut _conn_mgr = conn_mgr.as_ref().lock().await;
-            _conn_mgr.delete_hub_proxy(&n);
+            _conn_mgr.close_hub_proxy(&n).await;
         }
     }
 }

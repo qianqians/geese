@@ -1,9 +1,9 @@
 use std::sync::{Arc, Weak};
 
 use tokio::sync::Mutex;
-use tracing::{trace, info, error};
+use tracing::{trace, info, warn, error};
 
-use thrift::protocol::{TCompactInputProtocol, TSerializable};
+use thrift::protocol::{TCompactInputProtocol, TCompactOutputProtocol, TSerializable};
 use thrift::transport::TBufferChannel;
 
 use redis_service::redis_service::create_lock_key;
@@ -43,6 +43,7 @@ use proto::client::{
 };
 
 use proto::hub::{
+    ClientDisconnnect,
     HubService,
     TransferMsgEnd,
     TransferEntityControl
@@ -51,7 +52,7 @@ use proto::hub::{
 use queue::Queue;
 
 use crate::client_proxy_manager::ClientProxy;
-use crate::entity_manager::Entity;
+use crate::entity_manager::{Entity, should_clear_main};
 use crate::conn_manager::ConnManager;
 use crate::hub_proxy_manager::HubProxy;
 
@@ -73,10 +74,36 @@ fn deserialize(data: Vec<u8>) -> Result<GateHubService, Box<dyn std::error::Erro
     Ok(ev_data)
 }
 
-async fn get_mut_entity(_conn_mgr_arc: Arc<Mutex<ConnManager>>, entity_id: String) -> Option<Entity> {
+/// 取实体主连接快照（锁只在快照期间持有，返回的是克隆字符串）。
+///
+/// 不要在这里返回 `Entity` 的克隆：调用方随后修改 `main_conn_id` 只会改到副本，
+/// 真表里的实体纹丝不动（P2-1）。需要改状态时用 `clear_entity_main_conn`。
+async fn get_entity_main_conn(_conn_mgr_arc: Arc<Mutex<ConnManager>>, entity_id: &String) -> Option<String> {
+    let _conn_mgr = _conn_mgr_arc.as_ref().lock().await;
+    _conn_mgr.get_entity(entity_id).and_then(|e| e.get_main_conn_id())
+}
+
+async fn entity_exists(_conn_mgr_arc: Arc<Mutex<ConnManager>>, entity_id: &String) -> bool {
+    let _conn_mgr = _conn_mgr_arc.as_ref().lock().await;
+    _conn_mgr.get_entity(entity_id).is_some()
+}
+
+/// 仅当实体当前主连接仍是 `conn_id` 时解绑（CAS，避免抹掉刚绑上的新连接）。
+async fn clear_entity_main_conn(
+    _conn_mgr_arc: Arc<Mutex<ConnManager>>,
+    entity_id: &String,
+    conn_id: &String,
+) -> bool {
     let mut _conn_mgr = _conn_mgr_arc.as_ref().lock().await;
-    let mut _entity = _conn_mgr.get_entity_mut(&entity_id);
-    return _entity.cloned()
+    let Some(_entity) = _conn_mgr.get_entity_mut(entity_id) else {
+        return false;
+    };
+    if _entity.get_main_conn_id().as_deref() == Some(conn_id.as_str()) {
+        _entity.set_main_conn_id(None);
+        true
+    } else {
+        false
+    }
 }
 
 impl GateHubMsgHandle {
@@ -156,7 +183,11 @@ impl GateHubMsgHandle {
             let _conn_mgr_arc: Arc<Mutex<ConnManager>>;
             {
                 let mut _hub = _proxy_handle.as_ref().lock().await;
-                _conn_mgr_arc = _hub.get_conn_mgr();
+                let Some(_cm_tmp) = _hub.get_conn_mgr() else {
+                    error!("conn_mgr 已释放（gate 正在退出），丢弃事件");
+                    return;
+                };
+                _conn_mgr_arc = _cm_tmp;
             }
 
             let gate_name: String;
@@ -188,7 +219,11 @@ impl GateHubMsgHandle {
             let _conn_mgr_arc: Arc<Mutex<ConnManager>>;
             {
                 let mut _hub = _proxy_handle.as_ref().lock().await;
-                _conn_mgr_arc = _hub.get_conn_mgr();
+                let Some(_cm_tmp) = _hub.get_conn_mgr() else {
+                    error!("conn_mgr 已释放（gate 正在退出），丢弃事件");
+                    return;
+                };
+                _conn_mgr_arc = _cm_tmp;
             }
 
             let mut _conn_mgr = _conn_mgr_arc.as_ref().lock().await;
@@ -216,7 +251,11 @@ impl GateHubMsgHandle {
             let _source_hub_name: String;
             {
                 let mut _p = _proxy_handle.as_ref().lock().await;
-                _conn_mgr_arc = _p.get_conn_mgr();
+                let Some(_cm_tmp) = _p.get_conn_mgr() else {
+                    error!("conn_mgr 已释放（gate 正在退出），丢弃事件");
+                    return;
+                };
+                _conn_mgr_arc = _cm_tmp;
                 _source_hub_name = _p.get_hub_name();
             }
 
@@ -255,7 +294,7 @@ impl GateHubMsgHandle {
                     _entity.set_main_conn_id(Some(main_conn_id.clone()));
                     if let Some(_client_arc) = _conn_mgr.get_client_proxy(&main_conn_id.clone()) {
                         let mut _client = _client_arc.as_ref().lock().await;
-                        _client.hub_proxies.insert(_source_hub_name.clone(), _proxy_clone.clone());
+                        _client.hub_proxies.insert(_source_hub_name.clone(), Arc::downgrade(&_proxy_clone));
                     }
                 }
             }
@@ -263,8 +302,14 @@ impl GateHubMsgHandle {
                 if let Some(main_conn_id) = ev.main_conn_id.clone() {
                     if !main_conn_id.is_empty() {
                         let mut _conn_mgr = _conn_mgr_arc.as_ref().lock().await;
-                        info!("do_create_remote_entity main_conn_id delete_client_proxy!");
-                        _conn_mgr.delete_client_proxy(&main_conn_id);
+                        // ⚠ 这是**真丢包**，而且场景侧完全看不到（hub 的 send_gate_msg 只代表"入队"）：
+                        //   gate 的 conn 表里没有这条 conn（登录侧转发了一个已过期的 conn_id，
+                        //   或客户端已换连接）。以前这里只有一行不带 entity 的 INFO，
+                        //   2026-12-14 "进不去游戏" 就是靠把三段日志拼起来才定位到的。
+                        //   现在带全 entity / conn / hub，并且升 WARN —— 出现即代表有下行被丢。
+                        warn!("do_create_remote_entity main_conn_id close_client! conn:{} entity:{} hub:{}",
+                              main_conn_id, entity_id, _source_hub_name);
+                        _conn_mgr.close_client(&main_conn_id).await;
                     }
                 }
             }
@@ -294,12 +339,13 @@ impl GateHubMsgHandle {
                         _entity.add_conn_id(id.to_string());
                         if let Some(_client_arc) = _conn_mgr.get_client_proxy(id) {
                             let mut _client = _client_arc.as_ref().lock().await;
-                            _client.hub_proxies.insert(_source_hub_name.clone(), _proxy_clone.clone());
+                            _client.hub_proxies.insert(_source_hub_name.clone(), Arc::downgrade(&_proxy_clone));
                         }
                     }
                     else {
-                        info!("do_create_remote_entity conn_dis delete_client_proxy!");
-                        _conn_mgr.delete_client_proxy(id);
+                        warn!("do_create_remote_entity conn_dis close_client! conn:{} entity:{} hub:{}",
+                              id, entity_id, _source_hub_name);
+                        _conn_mgr.close_client(id).await;
                     }
                 }
             }
@@ -318,7 +364,11 @@ impl GateHubMsgHandle {
             let _conn_mgr_arc: Arc<Mutex<ConnManager>>;
             {
                 let mut _p = _proxy_handle.as_ref().lock().await;
-                _conn_mgr_arc = _p.get_conn_mgr();
+                let Some(_cm_tmp) = _p.get_conn_mgr() else {
+                    error!("conn_mgr 已释放（gate 正在退出），丢弃事件");
+                    return;
+                };
+                _conn_mgr_arc = _cm_tmp;
             }
             let mut _conn_mgr = _conn_mgr_arc.as_ref().lock().await;
 
@@ -336,9 +386,9 @@ impl GateHubMsgHandle {
                         }
                     }
                     if !main_send_ret {
-                        _conn_mgr.delete_client_proxy(&main_conn_id);
+                        _conn_mgr.close_client(&main_conn_id).await;
                         
-                        info!("do_delete_remote_entity main_conn_id delete_client_proxy!");
+                        info!("do_delete_remote_entity main_conn_id close_client!");
                     }
                 }
                 for id in _entity.get_conn_ids().iter() {
@@ -353,9 +403,9 @@ impl GateHubMsgHandle {
                         }
                     }
                     if !send_ret {
-                        _conn_mgr.delete_client_proxy(id);
+                        _conn_mgr.close_client(id).await;
                         
-                        info!("do_delete_remote_entity get_conn_ids delete_client_proxy!");
+                        info!("do_delete_remote_entity get_conn_ids close_client!");
                     }
                 }
             }
@@ -374,7 +424,11 @@ impl GateHubMsgHandle {
             let _conn_mgr_arc: Arc<Mutex<ConnManager>>;
             {
                 let mut _p = _proxy_handle.as_ref().lock().await;
-                _conn_mgr_arc = _p.get_conn_mgr();
+                let Some(_cm_tmp) = _p.get_conn_mgr() else {
+                    error!("conn_mgr 已释放（gate 正在退出），丢弃事件");
+                    return;
+                };
+                _conn_mgr_arc = _cm_tmp;
             }
             let mut _conn_mgr = _conn_mgr_arc.as_ref().lock().await;
 
@@ -391,8 +445,8 @@ impl GateHubMsgHandle {
                 }
             }
             if !send_ret {
-                _conn_mgr.delete_client_proxy(&conn_id);
-                info!("do_client_remove_remote_entity get_conn_ids delete_client_proxy!");
+                _conn_mgr.close_client(&conn_id).await;
+                info!("do_client_remove_remote_entity get_conn_ids close_client!");
             }
                 
             if let Some(_entity) = _conn_mgr.get_entity_mut(&entity_id) {
@@ -411,7 +465,11 @@ impl GateHubMsgHandle {
             let _source_hub_name: String;
             {
                 let mut _p = _proxy_handle.as_ref().lock().await;
-                _conn_mgr_arc = _p.get_conn_mgr();
+                let Some(_cm_tmp) = _p.get_conn_mgr() else {
+                    error!("conn_mgr 已释放（gate 正在退出），丢弃事件");
+                    return;
+                };
+                _conn_mgr_arc = _cm_tmp;
                 _source_hub_name = _p.get_hub_name();
             }
             
@@ -447,7 +505,7 @@ impl GateHubMsgHandle {
                     _entity.set_main_conn_id(Some(conn_id.clone()));
                     if let Some(_client_arc) = _conn_mgr.get_client_proxy(&conn_id.clone()) {
                         let mut _client = _client_arc.as_ref().lock().await;
-                        _client.hub_proxies.insert(_source_hub_name.clone(), _proxy_clone.clone());
+                        _client.hub_proxies.insert(_source_hub_name.clone(), Arc::downgrade(&_proxy_clone));
                     }
                 }
                 else {
@@ -456,9 +514,9 @@ impl GateHubMsgHandle {
             }
             else {
                 let mut _conn_mgr = _conn_mgr_arc.as_ref().lock().await;
-                _conn_mgr.delete_client_proxy(&conn_id);
+                _conn_mgr.close_client(&conn_id).await;
                         
-                info!("do_refresh_entity conn_id delete_client_proxy!");
+                info!("do_refresh_entity conn_id close_client!");
             }
         }
         else {
@@ -476,33 +534,35 @@ impl GateHubMsgHandle {
             let hub_name: String;
             {
                 let mut _p = _proxy_handle.as_ref().lock().await;
-                _conn_mgr_arc = _p.get_conn_mgr();
+                let Some(_cm_tmp) = _p.get_conn_mgr() else {
+                    error!("conn_mgr 已释放（gate 正在退出），丢弃事件");
+                    return;
+                };
+                _conn_mgr_arc = _cm_tmp;
                 hub_name = _p.get_hub_name();
             }
             
             let event = ev.message.unwrap();
             let entity_id = ev.entity_id.unwrap();
             let msg_cb_id = ev.msg_cb_id.unwrap();
-            if let Some(_entity) = get_mut_entity(_conn_mgr_arc.clone(), entity_id.clone()).await {
-                if let Some(main_conn_id) = _entity.get_main_conn_id() {
-                    let mut main_send_ret = false;
-                    {
-                        let mut _conn_mgr = _conn_mgr_arc.as_ref().lock().await;
-                        if let Some(_client_arc) = _conn_mgr.get_client_proxy(&main_conn_id) {
-                            let mut _client = _client_arc.as_ref().lock().await;
-                            if _client.send_client_msg(ClientService::CallRpc(CallRpc::new(hub_name, entity_id, msg_cb_id, event))).await {
-                                main_send_ret = true;
-                            }
+            if let Some(main_conn_id) = get_entity_main_conn(_conn_mgr_arc.clone(), &entity_id).await {
+                let mut main_send_ret = false;
+                {
+                    let mut _conn_mgr = _conn_mgr_arc.as_ref().lock().await;
+                    if let Some(_client_arc) = _conn_mgr.get_client_proxy(&main_conn_id) {
+                        let mut _client = _client_arc.as_ref().lock().await;
+                        if _client.send_client_msg(ClientService::CallRpc(CallRpc::new(hub_name, entity_id.clone(), msg_cb_id, event))).await {
+                            main_send_ret = true;
                         }
                     }
-                    if !main_send_ret {
-                        let mut _entity_mut = _entity;
-                        _entity_mut.set_main_conn_id(None);
-                        let mut _conn_mgr = _conn_mgr_arc.as_ref().lock().await;
-                        _conn_mgr.delete_client_proxy(&main_conn_id);
-                        
-                        info!("do_call_client_rpc main_conn_id delete_client_proxy!");
-                    }
+                }
+                if !main_send_ret {
+                    // 在真表上 CAS 解绑（不是实体副本），再关闭连接（close_client 也会兜底清绑定）
+                    let _ = clear_entity_main_conn(_conn_mgr_arc.clone(), &entity_id, &main_conn_id).await;
+                    let mut _conn_mgr = _conn_mgr_arc.as_ref().lock().await;
+                    _conn_mgr.close_client(&main_conn_id).await;
+                    
+                    info!("do_call_client_rpc main_conn_id close_client!");
                 }
             }
         }
@@ -520,13 +580,17 @@ impl GateHubMsgHandle {
             let _conn_mgr_arc: Arc<Mutex<ConnManager>>;
             {
                 let mut _p = _proxy_handle.as_ref().lock().await;
-                _conn_mgr_arc = _p.get_conn_mgr();
+                let Some(_cm_tmp) = _p.get_conn_mgr() else {
+                    error!("conn_mgr 已释放（gate 正在退出），丢弃事件");
+                    return;
+                };
+                _conn_mgr_arc = _cm_tmp;
             }
             
             let event = ev.rsp.unwrap();
             let conn_id = ev.conn_id.unwrap();
             let entity_id = event.clone().entity_id.unwrap();
-            if let Some(_entity) = get_mut_entity(_conn_mgr_arc.clone(), entity_id.clone()).await {
+            if entity_exists(_conn_mgr_arc.clone(), &entity_id).await {
                 let mut send_ret = false;
                 {
                     let mut _conn_mgr_tmp = _conn_mgr_arc.as_ref().lock().await;
@@ -538,12 +602,11 @@ impl GateHubMsgHandle {
                     }
                 }
                 if !send_ret {
-                    let mut _entity_mut = _entity;
-                    _entity_mut.set_main_conn_id(None);
+                    let _ = clear_entity_main_conn(_conn_mgr_arc.clone(), &entity_id, &conn_id).await;
                     let mut _conn_mgr_tmp = _conn_mgr_arc.as_ref().lock().await;
-                    _conn_mgr_tmp.delete_client_proxy(&conn_id);
+                    _conn_mgr_tmp.close_client(&conn_id).await;
                         
-                    info!("do_call_client_rsp conn_id delete_client_proxy!");
+                    info!("do_call_client_rsp conn_id close_client!");
                 }
             }
         }
@@ -561,13 +624,17 @@ impl GateHubMsgHandle {
             let _conn_mgr_arc: Arc<Mutex<ConnManager>>;
             {
                 let mut _p = _proxy_handle.as_ref().lock().await;
-                _conn_mgr_arc = _p.get_conn_mgr();
+                let Some(_cm_tmp) = _p.get_conn_mgr() else {
+                    error!("conn_mgr 已释放（gate 正在退出），丢弃事件");
+                    return;
+                };
+                _conn_mgr_arc = _cm_tmp;
             }
             
             let event = ev.err.unwrap();
             let conn_id = ev.conn_id.unwrap();
             let entity_id = event.clone().entity_id.unwrap();
-            if let Some(_entity) = get_mut_entity(_conn_mgr_arc.clone(), entity_id.clone()).await {
+            if entity_exists(_conn_mgr_arc.clone(), &entity_id).await {
                 let mut send_ret = false;
                 {
                     let mut _conn_mgr_tmp = _conn_mgr_arc.as_ref().lock().await;
@@ -579,12 +646,11 @@ impl GateHubMsgHandle {
                     }
                 }
                 if !send_ret {
-                    let mut _entity_mut = _entity;
-                    _entity_mut.set_main_conn_id(None);
+                    let _ = clear_entity_main_conn(_conn_mgr_arc.clone(), &entity_id, &conn_id).await;
                     let mut _conn_mgr_tmp = _conn_mgr_arc.as_ref().lock().await;
-                    _conn_mgr_tmp.delete_client_proxy(&conn_id);
+                    _conn_mgr_tmp.close_client(&conn_id).await;
                         
-                    info!("do_call_client_err conn_id delete_client_proxy!");
+                    info!("do_call_client_err conn_id close_client!");
                 }
             }
         }
@@ -612,9 +678,13 @@ impl GateHubMsgHandle {
             return;
         };
 
-        let (_conn_mgr_arc, hub_name): (Arc<Mutex<ConnManager>>, String) = {
+        let (_conn_mgr_opt, hub_name): (Option<Arc<Mutex<ConnManager>>>, String) = {
             let mut _p = _proxy_handle.as_ref().lock().await;
             (_p.get_conn_mgr(), _p.get_hub_name())
+        };
+        let Some(_conn_mgr_arc) = _conn_mgr_opt else {
+            error!("conn_mgr 已释放（gate 正在退出），丢弃 ntf 事件");
+            return;
         };
 
         let (Some(entity_id), Some(event)) = (ev.entity_id, ev.message) else {
@@ -622,7 +692,6 @@ impl GateHubMsgHandle {
         };
 
         // ---- 一次锁：快照"发给谁" + 取连接句柄（同一把锁内完成，锁外不碰全局表）----
-        let explicit_conn = ev.conn_id.is_some();
         let (main_conn_id, clients): (Option<String>, Vec<(String, Arc<Mutex<ClientProxy>>)>) = {
             let _conn_mgr = _conn_mgr_arc.as_ref().lock().await;
 
@@ -657,48 +726,107 @@ impl GateHubMsgHandle {
             }
         };
 
-        // ---- 发送：这里**不持任何全局锁**（只锁每连接自己的写端）----
+        // ---- 发送：同一条通知对 N 个接收者字节完全相同，序列化一次，写 N 次 ----
+        // 以前每个接收者都 event.clone() + Thrift 序列化一遍；mob 整表 3.7KB、P=50
+        // 就是每 tick 50 次序列化 + 50 份 payload 拷贝。
+        let frame = {
+            let msg = ClientService::CallNtf(CallNtf::new(
+                hub_name.clone(), entity_id.clone(), event));
+            let buf = net::vec_transport::new_buf();
+            match net::vec_transport::serialize_to_bytes(&buf, |transport| {
+                let mut o_prot = TCompactOutputProtocol::new(transport);
+                ClientService::write_to_out_protocol(&msg, &mut o_prot).is_ok()
+            }) {
+                Some(v) => std::sync::Arc::new(v),
+                None => {
+                    error!("do_call_client_ntf serialize failed entity:{}", entity_id);
+                    return;
+                }
+            }
+        };
         let mut failed: Vec<String> = Vec::new();
         for (id, client_arc) in clients.iter() {
             let _ok = {
                 let mut _client = client_arc.as_ref().lock().await;
-                _client.send_client_msg(ClientService::CallNtf(CallNtf::new(
-                    hub_name.clone(), entity_id.clone(), event.clone()))).await
+                _client.send_client_bytes(frame.clone()).await
             };
             if !_ok {
                 failed.push(id.clone());
             }
         }
 
-        // 主连接"找不到句柄"也算失效（原逻辑会清 main_conn_id）
+        // 主连接"找不到句柄"才算失效。
+        // ⚠ 单次发送失败**不**算失效：失败的 proxy 下面就会被删掉，下一轮自然会变成
+        //   main_missing；这一轮就解绑，会让"客户端刚好在这一瞬间恢复"变成僵尸会话。
+        // ⚠ 定向发送（ev.conn_id 指定某条连接）跟主连接健不健康完全无关，更不能顺手解绑 ——
+        //   旧逻辑写的是 `explicit_conn || main_failed || main_missing`，任何一次定向 ntf
+        //   都会把 main_conn_id 清掉，玩家随后的上行就会被判成"非法连接"。
         let main_missing = main_conn_id.as_ref()
             .map(|mid| !clients.iter().any(|(id, _)| id == mid))
-            .unwrap_or(false);
-        let main_failed = main_conn_id.as_ref()
-            .map(|mid| failed.iter().any(|id| id == mid))
             .unwrap_or(false);
 
         // ---- 清理：一次锁 ----
         if !failed.is_empty() || main_missing {
             let mut _conn_mgr = _conn_mgr_arc.as_ref().lock().await;
 
-            for id in failed.iter() {
-                _conn_mgr.delete_client_proxy(id);
-                info!("do_call_client_ntf conn delete_client_proxy!");
-            }
-            if main_missing {
+            // ⚠ 解绑必须“比较后再改”（CAS）：`main_conn_id` 是**上一把锁**里取的，
+            //   这两把锁之间 hub 完全可能已经把主连接换成新的（顶号 / 重连都走
+            //   `do_create_remote_entity` / `do_refresh_entity` 的 is_main 分支）。
+            //   无条件 `set_main_conn_id(None)` 会把刚绑上的新连接抹掉，之后广播 ntf 的
+            //   接收者列表全是空的 —— 客户端看着连着、世界不动，最后被判死。
+            let clear_main = if main_missing {
+                let cur_main = _conn_mgr.get_entity(&entity_id)
+                    .and_then(|e| e.get_main_conn_id());
+                should_clear_main(main_conn_id.as_ref(), cur_main.as_ref())
+            } else {
+                false
+            };
+
+            if clear_main {
                 if let Some(ref mid) = main_conn_id {
-                    _conn_mgr.delete_client_proxy(mid);
-                    info!("do_call_client_ntf main_conn_id delete_client_proxy!");
+                    //_conn_mgr.close_client(mid).await;
+                    warn!("do_call_client_ntf main_conn_id close_client! conn:{} entity:{} hub:{}",
+                          mid, entity_id, hub_name);
                 }
+            } else if main_missing {
+                // 主连接在快照后被换掉了（顶号/重连）：这条连接的生命周期归 transfer 管，
+                // 这里不动它，只留痕迹。
+                info!("do_call_client_ntf skip stale main cleanup entity:{} snap:{:?}", entity_id, main_conn_id);
             }
 
+            for id in failed.iter() {
+                _conn_mgr.close_client(id).await;
+                info!("do_call_client_ntf conn close_client! conn:{}", id);
+            }
+
+            let mut notify_main: Option<(String, String)> = None;
             if let Some(_entity) = _conn_mgr.get_entity_mut(&entity_id) {
-                if explicit_conn || main_failed || main_missing {
+                if clear_main {
+                    // ⚠ 必须**真的解绑**：`clear_main` 已经是 CAS 结果（当前 main 仍等于快照），
+                    //   所以这里安全。以前这行是注释掉的，只打日志 —— 于是实体永远指着一个
+                    //   已经不在 `clients` 表里的连接：每条 ntf 都 `main_missing`、收件人列表为空，
+                    //   **这个实体的所有下行永远发不出去**，还每 3~5 条刷一次日志（2026-12-13 现场：
+                    //   每 ~320ms 两行 "unbind main conn / main_conn_id close_client"，客户端一个包收不到）。
                     _entity.set_main_conn_id(None);
+                    if let Some(_mid) = main_conn_id.clone() {
+                        // 通知实体所属 hub：旧连接已断开，免得 hub 侧残留玩家/实体绑定状态（P2-3）。
+                        notify_main = Some((_entity.get_hub_name().clone(), _mid));
+                    }
+                    info!("do_call_client_ntf unbind main conn entity:{}", entity_id);
                 }
                 for id in failed.iter() {
                     _entity.delete_conn_id(id);
+                }
+            }
+
+            if let Some((_hname, _mid)) = notify_main {
+                if let Some(_hub_arc) = _conn_mgr.get_hub_proxy(&_hname).cloned() {
+                    let mut _hub = _hub_arc.as_ref().lock().await;
+                    if !_hub.send_hub_msg(HubService::ClientDisconnnect(
+                        ClientDisconnnect::new(_mid.clone()))).await {
+                        drop(_hub);
+                        _conn_mgr.close_hub_proxy(&_hname).await;
+                    }
                 }
             }
         }
@@ -714,20 +842,36 @@ impl GateHubMsgHandle {
             let hub_name: String;
             {
                 let mut _p = _proxy_handle.as_ref().lock().await;
-                _conn_mgr_arc = _p.get_conn_mgr();
+                let Some(_cm_tmp) = _p.get_conn_mgr() else {
+                    error!("conn_mgr 已释放（gate 正在退出），丢弃事件");
+                    return;
+                };
+                _conn_mgr_arc = _cm_tmp;
                 hub_name = _p.get_hub_name();
             }
             
             let event = ev.message.unwrap();
-            let mut _conn_mgr = _conn_mgr_arc.as_ref().lock().await;
-            let _clients = _conn_mgr.get_all_client_proxy();
+            // 先在短锁里取连接句柄快照；发送循环不再持 conn_mgr 锁，避免一个慢连接
+            // 在 await send 上把整张连接表（登录/断开/消息 poll）全部堵住（P2-2）。
+            let _clients = {
+                let mut _conn_mgr = _conn_mgr_arc.as_ref().lock().await;
+                _conn_mgr.get_all_client_proxy()
+            };
+            // ⚠ 发送时只持 client 锁、不关连接：先收集失败连接，锁外再统一 close。
+            let mut failed: Vec<String> = Vec::new();
             for _client_arc in _clients.iter() {
                 let mut _client = _client_arc.as_ref().lock().await;
                 let _event_tmp = event.clone();
-                if !_client.send_client_msg(ClientService::CallGlobal(CallGlobal::new(hub_name.clone(), _event_tmp))).await {
-                    _conn_mgr.delete_client_proxy(&_client.get_conn_id());
-                        
-                    info!("do_call_client_global get_conn_ids delete_client_proxy!");
+                let ok = _client.send_client_msg(ClientService::CallGlobal(CallGlobal::new(hub_name.clone(), _event_tmp))).await;
+                if !ok {
+                    failed.push(_client.get_conn_id().clone());
+                }
+            }
+            if !failed.is_empty() {
+                let mut _conn_mgr = _conn_mgr_arc.as_ref().lock().await;
+                for conn_id in failed.iter() {
+                    _conn_mgr.close_client(conn_id).await;
+                    info!("do_call_client_global send failed, close_client conn:{}", conn_id);
                 }
             }
         }
@@ -747,15 +891,28 @@ impl GateHubMsgHandle {
             let _conn_mgr_arc: Arc<Mutex<ConnManager>>;
             {
                 let mut _p = _proxy_handle.as_ref().lock().await;
-                _conn_mgr_arc = _p.get_conn_mgr();
+                let Some(_cm_tmp) = _p.get_conn_mgr() else {
+                    error!("conn_mgr 已释放（gate 正在退出），丢弃事件");
+                    return;
+                };
+                _conn_mgr_arc = _cm_tmp;
             }
 
-            let mut _conn_mgr = _conn_mgr_arc.as_ref().lock().await;
             let conn_id = ev.conn_id.unwrap();
-            if let Some(_client_arc) = _conn_mgr.get_client_proxy(&conn_id) {
-                let mut _client = _client_arc.as_ref().lock().await;
-                let _ = _client.send_client_msg(ClientService::KickOff(KickOff::new(ev.prompt_info.unwrap()))).await;
-                _client.ntf_client_offline(_proxy_clone).await;
+            let mut _conn_mgr = _conn_mgr_arc.as_ref().lock().await;
+            if let Some(_client_arc) = _conn_mgr.get_client_proxy(&conn_id).cloned() {
+                // ⚠ 锁序：**已经持着 conn_mgr**，所以关连接的动作必须等 client 锁放下之后再做
+                //   （`ntf_client_offline` 只返回「是否该关」，不再自己 lock conn_mgr ——
+                //   tokio Mutex 不可重入，那样会永远等自己，主循环整个卡死）。
+                let close_client = {
+                    let mut _client = _client_arc.as_ref().lock().await;
+                    let _ = _client.send_client_msg(ClientService::KickOff(KickOff::new(ev.prompt_info.unwrap()))).await;
+                    _client.ntf_client_offline(_proxy_clone).await
+                };
+                if close_client {
+                    _conn_mgr.close_client(&conn_id).await;
+                    info!("do_kick_off_client close_client conn:{}", conn_id);
+                }
             }
         }
         else {
@@ -769,13 +926,32 @@ impl GateHubMsgHandle {
         trace!("do_hub_event kick_off_client_complete begin!");
 
         if let Some(_proxy_handle) = _proxy.upgrade() {
-            let mut _p = _proxy_handle.as_ref().lock().await;
-            let _conn_mgr_arc = _p.get_conn_mgr();
-            let mut _conn_mgr = _conn_mgr_arc.as_ref().lock().await;
+            // hub 锁只用来取句柄 / 名字，拿到就放 —— 下面还要拿 conn_mgr 和 client。
+            let _conn_mgr_arc: Arc<Mutex<ConnManager>>;
+            let hub_name: String;
+            {
+                let mut _p = _proxy_handle.as_ref().lock().await;
+                let Some(_cm_tmp) = _p.get_conn_mgr() else {
+                    error!("conn_mgr 已释放（gate 正在退出），丢弃事件");
+                    return;
+                };
+                _conn_mgr_arc = _cm_tmp;
+                hub_name = _p.get_hub_name();
+            }
 
-            if let Some(_client_arc) = _conn_mgr.get_client_proxy(&ev.conn_id.unwrap()) {
-                let mut _client = _client_arc.as_ref().lock().await;
-                _client.check_hub_kick_off(_p.get_hub_name()).await;
+            let conn_id = ev.conn_id.unwrap();
+            let mut _conn_mgr = _conn_mgr_arc.as_ref().lock().await;
+            if let Some(_client_arc) = _conn_mgr.get_client_proxy(&conn_id).cloned() {
+                // ⚠ 锁序：`check_hub_kick_off` 只返回「是否已经没有归属 hub」，**它不碰
+                //   conn_mgr**（我们正持着）；关连接在放下 client 锁之后再做。
+                let close_client = {
+                    let mut _client = _client_arc.as_ref().lock().await;
+                    _client.check_hub_kick_off(hub_name)
+                };
+                if close_client {
+                    _conn_mgr.close_client(&conn_id).await;
+                    info!("do_kick_off_client_complete close_client conn:{}", conn_id);
+                }
             }
         }
         else {
@@ -794,7 +970,11 @@ impl GateHubMsgHandle {
             let _conn_mgr_arc: Arc<Mutex<ConnManager>>;
             {
                 let mut _p = _proxy_handle.as_ref().lock().await;
-                _conn_mgr_arc = _p.get_conn_mgr();
+                let Some(_cm_tmp) = _p.get_conn_mgr() else {
+                    error!("conn_mgr 已释放（gate 正在退出），丢弃事件");
+                    return;
+                };
+                _conn_mgr_arc = _cm_tmp;
             }
 
             let conn_id = ev.conn_id.unwrap();
@@ -817,7 +997,9 @@ impl GateHubMsgHandle {
                     let mut _client = _client_arc.as_ref().lock().await;
                     let _ = _client.send_client_msg(ClientService::KickOff(KickOff::new(prompt_info))).await;
 
-                    for (_, _hub_proxy) in &_client.hub_proxies {
+                    for _weak_hub in _client.hub_proxies.values() {
+                        // 弱引用：hub 已经从表里摘掉就跳过（不能把它钉在这里）
+                        let Some(_hub_proxy) = _weak_hub.upgrade() else { continue };
                         let _hub_name = {
                             let _hub = _hub_proxy.as_ref().lock().await;
                             _hub.get_hub_name()
@@ -861,12 +1043,26 @@ impl GateHubMsgHandle {
         trace!("do_hub_event transfer_client_complete begin!");
 
         if let Some(_proxy_handle) = _proxy.upgrade() {
-            let mut _p = _proxy_handle.as_ref().lock().await;
-            let _conn_mgr_arc = _p.get_conn_mgr();
+            // ⚠ 锁序：HubProxy 锁只用来取 conn_mgr，拿到就放；接下来要拿 conn_mgr → client，
+            //   与 close_client / 心跳巡检（conn_mgr → hub/client）同向。
+            //   以前带着 HubProxy guard 等 conn_mgr 是 ABBA（lock_order_test 守门）。
+            let _conn_mgr_arc: Arc<Mutex<ConnManager>>;
+            {
+                let mut _p = _proxy_handle.as_ref().lock().await;
+                let Some(_cm_tmp) = _p.get_conn_mgr() else {
+                    error!("conn_mgr 已释放（gate 正在退出），丢弃事件");
+                    return;
+                };
+                _conn_mgr_arc = _cm_tmp;
+            }
             let mut _conn_mgr = _conn_mgr_arc.as_ref().lock().await;
-            if let Some(_client_arc) = _conn_mgr.get_client_proxy(&ev.conn_id.unwrap()) {
-                let mut _client = _client_arc.as_ref().lock().await;
-                _client.check_hub_transfer(ev.entity_id.unwrap()).await;
+            if let Some(conn_id) = ev.conn_id {
+                if let Some(_client_arc) = _conn_mgr.get_client_proxy(&conn_id) {
+                    let mut _client = _client_arc.as_ref().lock().await;
+                    if let Some(entity_id) = ev.entity_id {
+                        _client.check_hub_transfer(entity_id).await;
+                    }
+                }
             }
         }
         else {
@@ -880,12 +1076,21 @@ impl GateHubMsgHandle {
         trace!("do_hub_event wait_migrate_entity begin!");
 
         if let Some(_proxy_handle) = _proxy.upgrade() {
-            let mut _p = _proxy_handle.as_ref().lock().await;
-            let _conn_mgr_arc = _p.get_conn_mgr();
+            // ⚠ 同上：先取到 conn_mgr 的 Arc 就放下 HubProxy 锁，不能带着 hub 锁等 conn_mgr。
+            let _conn_mgr_arc: Arc<Mutex<ConnManager>>;
+            {
+                let mut _p = _proxy_handle.as_ref().lock().await;
+                let Some(_cm_tmp) = _p.get_conn_mgr() else {
+                    error!("conn_mgr 已释放（gate 正在退出），丢弃事件");
+                    return;
+                };
+                _conn_mgr_arc = _cm_tmp;
+            }
             let mut _conn_mgr = _conn_mgr_arc.as_ref().lock().await;
-            let _entity_id = ev.entity_id.unwrap();
-            if let Some(_entity) = _conn_mgr.get_entity_mut(&_entity_id) {
-                _entity.set_is_migrate(true);
+            if let Some(_entity_id) = ev.entity_id {
+                if let Some(_entity) = _conn_mgr.get_entity_mut(&_entity_id) {
+                    _entity.set_is_migrate(true);
+                }
             }
         }
         else {
@@ -899,12 +1104,22 @@ impl GateHubMsgHandle {
         trace!("do_hub_event migrate_entity_complete begin!");
 
         if let Some(_proxy_handle) = _proxy.upgrade() {
-            let mut _p = _proxy_handle.as_ref().lock().await;
-            let _conn_mgr_arc = _p.get_conn_mgr();
-            let mut _conn_mgr = _conn_mgr_arc.as_ref().lock().await;
-            if let Some(_entity) = _conn_mgr.get_entity_mut(&ev.entity_id.unwrap()) {
-                _entity.do_cache_msg(ev.hub_name.unwrap()).await;
+            // ⚠ hub 锁只用来取 conn_mgr，拿到就放：下面 flush 会往**这个 hub 自己**发消息，
+            //   带着 `_p` 去 lock 同一个 HubProxy 就是又一种"永远等自己"
+            //   （`ev.hub_name` 就是发送方自己，hub/lib.rs `hub_call_gate_migrate_entity_complete`）。
+            let _conn_mgr_arc: Arc<Mutex<ConnManager>>;
+            {
+                let mut _p = _proxy_handle.as_ref().lock().await;
+                let Some(_cm_tmp) = _p.get_conn_mgr() else {
+                    error!("conn_mgr 已释放（gate 正在退出），丢弃事件");
+                    return;
+                };
+                _conn_mgr_arc = _cm_tmp;
             }
+            let mut _conn_mgr = _conn_mgr_arc.as_ref().lock().await;
+            // flush 在 ConnManager 自己身上做（它已经持着锁）——以前是 Entity::do_cache_msg
+            // 在锁里再 lock 一次自己，迁移落地直接挂死。
+            _conn_mgr.migrate_entity_complete(&ev.entity_id.unwrap(), ev.hub_name.unwrap()).await;
         }
         else {
             error!("do_migrate_entity_complete HubProxy is destory!");

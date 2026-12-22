@@ -24,7 +24,9 @@ use queue::Queue;
 use crate::db;
 
 pub struct DBProxyHubMsgHandle {
-    proxy: MongoProxy,
+    /// Mongo 操作单独一把锁：dequeue 之后立刻放开 handle 锁，
+    /// reader 在 Mongo await 期间仍能继续入队（原来整条 DB 操作期间入队全被堵住）。
+    proxy: Arc<Mutex<MongoProxy>>,
     queue: Queue<Box<db::DBEvent>>
 }
 
@@ -40,7 +42,7 @@ fn deserialize(data: Vec<u8>) -> Result<DbEvent, Box<dyn std::error::Error>> {
 impl DBProxyHubMsgHandle {
     pub async fn new(mongo_proxy:MongoProxy) -> Result<Arc<Mutex<DBProxyHubMsgHandle>>, Box<dyn std::error::Error>> {
         let mut _db_server = Arc::new(Mutex::new(DBProxyHubMsgHandle {
-            proxy: mongo_proxy,
+            proxy: Arc::new(Mutex::new(mongo_proxy)),
             queue: Queue::new(), 
         }));
         Ok(_db_server)
@@ -87,15 +89,18 @@ impl DBProxyHubMsgHandle {
 
     pub async fn poll(_handle: Arc<Mutex<DBProxyHubMsgHandle>>) {
         loop {
-            let mut _self: tokio::sync::MutexGuard<'_, DBProxyHubMsgHandle> = _handle.as_ref().lock().await;
-            let opt_ev_data = _self.queue.deque();
-            match opt_ev_data {
+            // 锁内只取一条事件 + 拿 proxy 句柄；Mongo await 不再持 handle 锁。
+            let (opt_ev_data, proxy) = {
+                let mut _self: tokio::sync::MutexGuard<'_, DBProxyHubMsgHandle> =
+                    _handle.as_ref().lock().await;
+                (_self.queue.deque(), _self.proxy.clone())
+            };
+            let mut mut_ev_data = match opt_ev_data {
                 None => break,
-                Some(ev_data) => {
-                    let mut mut_ev_data = ev_data;
-                    mut_ev_data.do_event(&mut _self.proxy).await;
-                }
-            }
+                Some(ev_data) => ev_data,
+            };
+            let mut _proxy = proxy.as_ref().lock().await;
+            mut_ev_data.do_event(&mut *_proxy).await;
         }
     }
 

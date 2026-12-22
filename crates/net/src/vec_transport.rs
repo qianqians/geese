@@ -1,4 +1,6 @@
+use std::cell::RefCell;
 use std::io::{self, Read, Write};
+use std::rc::Rc;
 use std::sync::{Arc, Mutex as StdMutex};
 
 use tokio::sync::Mutex;
@@ -16,12 +18,16 @@ use crate::NetWriter;
 ///     · hub  → dbproxy       16 MB  ← 每条消息一次 16MB 分配
 ///     · hub  → gate、redis MQ  1 MB
 ///   既浪费分配，又有"超过容量就截断"的隐患。这个实现按需扩容，没有长度上限。
+///
+/// ⚠ 内部用 `Rc<RefCell<Vec<u8>>>` 而不是 `Arc<Mutex<Vec<u8>>>`：
+///   每条消息 thrift 会调 10~50 次 `write()`，以前**每次都要锁一次 std Mutex**；
+///   序列化本身是单线程同步完成的，用 RefCell 就够，省掉这些锁。
 pub struct TVecTransport {
-    buf: Arc<StdMutex<Vec<u8>>>,
+    buf: Rc<RefCell<Vec<u8>>>,
 }
 
 impl TVecTransport {
-    pub fn new(buf: Arc<StdMutex<Vec<u8>>>) -> TVecTransport {
+    fn new(buf: Rc<RefCell<Vec<u8>>>) -> TVecTransport {
         TVecTransport { buf }
     }
 }
@@ -34,13 +40,8 @@ impl Read for TVecTransport {
 
 impl Write for TVecTransport {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        // extend_from_slice 会自动扩容，永远不会短写。
-        // 用 into_inner() 兜住 poison：thrift 序列化有 panic 点，一旦在持锁时 panic，
-        // `.unwrap()` 会让之后**每一次发送**都接着 panic（hub-deadlock-audit.md D7）。
-        self.buf
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .extend_from_slice(buf);
+        // extend_from_slice 会自动扩容，永远不会短写
+        self.buf.borrow_mut().extend_from_slice(buf);
         Ok(buf.len())
     }
 
@@ -52,45 +53,6 @@ impl Write for TVecTransport {
 /// 建一块新缓冲（每个 writer 一块即可）
 pub fn new_buf() -> Arc<StdMutex<Vec<u8>>> {
     Arc::new(StdMutex::new(Vec::with_capacity(256)))
-}
-
-/// 直接写进 `&mut Vec<u8>` 的 thrift 写传输：**全程无锁**。
-///
-/// `TVecTransport` 每次 `write()` 都要锁一次 `Arc<StdMutex<Vec<u8>>>`，
-/// 而 compact 协议一条消息会发起几十次 `write()`；给「序列化成一整包、
-/// 再交给写任务」的路径用这个，就没有这把锁了。
-pub struct VecWrite<'a>(pub &'a mut Vec<u8>);
-
-impl<'a> Write for VecWrite<'a> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0.extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-/// 序列化并加 4 字节小端长度帧头，返回**可直接 `write_all`** 的整包。
-///
-/// 帧头是 `NetPack` 的分包格式（`[u32 len][payload]`），所以多个这样的整包
-/// 可以首尾拼在一起一次写出，对端仍能正确分包 —— 这是"一次系统调用发多条消息"的基础。
-///
-/// 每次调用分配一个新 `Vec`（旧实现是 `mem::take` 复用缓冲，但那样没法把
-/// 所有权交给写任务）；相比旧路径仍然少一次整包 memcpy。
-pub fn serialize_framed<F>(serialize: F) -> Option<Vec<u8>>
-where
-    F: FnOnce(&mut Vec<u8>) -> bool,
-{
-    let mut bytes = Vec::with_capacity(256);
-    bytes.extend_from_slice(&[0u8; 4]);
-    if !serialize(&mut bytes) {
-        return None;
-    }
-    let len = (bytes.len() - 4) as u32;
-    bytes[0..4].copy_from_slice(&len.to_le_bytes());
-    Some(bytes)
 }
 
 /// 用一块**可复用**的缓冲做"序列化 + 发送"。
@@ -128,20 +90,65 @@ pub fn serialize_to_bytes<F>(buf: &Arc<StdMutex<Vec<u8>>>, serialize: F) -> Opti
 where
     F: FnOnce(TVecTransport) -> bool,
 {
-    if !serialize(TVecTransport::new(buf.clone())) {
+    // 把缓冲从共享槽里**取走**（只搬指针）：序列化全程不再碰 std Mutex。
+    let owned = {
+        let mut g = buf.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *g)
+    };
+    let cell = Rc::new(RefCell::new(owned));
+
+    if !serialize(TVecTransport::new(cell.clone())) {
+        // 序列化失败：把（可能已经写了一半的）缓冲还回去，调用方不能发半个包
+        if let Ok(c) = Rc::try_unwrap(cell) {
+            restore(buf, c.into_inner());
+        }
         return None;
     }
-    let bytes = std::mem::take(&mut *buf.lock().unwrap_or_else(|e| e.into_inner()));
+
+    let bytes = match Rc::try_unwrap(cell) {
+        Ok(c) => c.into_inner(),
+        // 理论上不会发生（协议在 serialize 里就 drop 了）；真发生就退化成空包
+        Err(_) => return None,
+    };
     if bytes.is_empty() {
         restore(buf, bytes);
-        return None;    // 序列化失败（协议不完整）就不要发半个包
+        return None; // 序列化失败（协议不完整）就不要发半个包
     }
     Some(bytes)
 }
 
-fn restore(buf: &Arc<StdMutex<Vec<u8>>>, bytes: Vec<u8>) {
+fn restore(buf: &Arc<StdMutex<Vec<u8>>>, mut bytes: Vec<u8>) {
+    // 失败/发送完毕后归还的只是“容量”，绝不能把本次写入的半截内容一起带回去：
+    // 旧实现只在 g.capacity() < bytes.capacity() 时直接 `*g = bytes`（len 可能 >0），
+    // 下一次 mem::take 拿到的就是带脏前缀的 Vec，新包被拼坏（P2-4）。
+    bytes.clear();
     let mut g = buf.lock().unwrap_or_else(|e| e.into_inner());
     if g.capacity() < bytes.capacity() {
         *g = bytes;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_serialization_does_not_leave_dirty_buffer() {
+        let buf = new_buf();
+        let first = serialize_to_bytes(&buf, |mut t| {
+            std::io::Write::write_all(&mut t, b"hello").is_ok()
+        });
+        assert_eq!(first.as_deref(), Some(&b"hello"[..]));
+
+        let failed = serialize_to_bytes(&buf, |mut t| {
+            let _ = std::io::Write::write_all(&mut t, b"garbage");
+            false
+        });
+        assert!(failed.is_none());
+
+        let next = serialize_to_bytes(&buf, |mut t| {
+            std::io::Write::write_all(&mut t, b"ok").is_ok()
+        });
+        assert_eq!(next.as_deref(), Some(&b"ok"[..]));
     }
 }

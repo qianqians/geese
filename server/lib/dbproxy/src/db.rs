@@ -6,7 +6,7 @@ use net::NetWriter;
 use thrift::protocol::{TCompactOutputProtocol, TSerializable};
 
 use tracing::{trace, error};
-use mongodb::bson::doc;
+use mongodb::bson::{doc, Document};
 
 /// Macro that extracts the common pattern shared by most `do_*` methods:
 /// trace log → downcast ev_data → call mongo operation → build callback → serialize & send.
@@ -132,8 +132,9 @@ impl DBEvGetObjectInfo {
     pub fn new(_query_info:Vec<u8>, _skip: i32, _limit: i32, _sort: String, _ascending: bool) -> DBEvGetObjectInfo {
         DBEvGetObjectInfo {
             query_info: _query_info,
-            skip: _skip as u32,
-            limit: _limit as u32,
+            // 负数 i32 强转 u32 会变成巨大值（4294967295），先把非法值归零。
+            skip: _skip.max(0) as u32,
+            limit: _limit.max(0) as u32,
             sort: _sort,
             ascending: _ascending
         }
@@ -251,6 +252,18 @@ impl DBEvent {
             result, DbCallback::UpdataObject(AckUpdataObject::new(self.callback_id.to_string(), result)));
     }
 
+    async fn send_docs_batch(&self, p_send: &mut Box<dyn NetWriter + Send + 'static>, docs: Vec<Document>) {
+        let doc = doc!{"__list__": docs};
+        let mut bin: Vec<u8> = Vec::new();
+        if let Err(e) = doc.to_writer(&mut bin) {
+            error!("do_get_object_info encode batch err:{}!", e);
+            return;
+        }
+        let wsize = (bin.len() + 2047) / 1024 * 1024;
+        let cb = DbCallback::GetObjectInfo(AckGetObjectInfo::new(self.callback_id.to_string(), bin));
+        self.send_batched_docs(p_send, &cb, wsize).await;
+    }
+
     async fn do_find_and_modify(&mut self, mongo_proxy:&mut MongoProxy) {
         trace!("begin do_find_and_modify");
         let p_ev_data = self.ev_data.as_any().downcast_ref::<DBEvFindAndModify>();
@@ -265,7 +278,8 @@ impl DBEvent {
         let opt_doc = match result {
             Err(err) => {
                 error!("do_find_and_modify find_and_modify err:{}!", err);
-                return;
+                // 必须回包（Python 侧在 await 回调，不回包会永久挂起）；空文档等价于没找到。
+                None
             },
             Ok(v) => v
         };
@@ -300,28 +314,30 @@ impl DBEvent {
         let docs = match result {
             Err(err) => {
                 error!("do_get_object_info find err:{}!", err);
-                return
+                // 必须回空列表 + End（Python 的 get_object_info/get_object_one 在等回调，
+                // 旧代码直接 return 会让 Future 永久挂起且回调字典泄漏）。
+                Vec::new()
             },
             Ok(v) => v
         };
         if let Some(p) = self.send_proxy.upgrade() {
             let mut p_send = p.as_ref().lock().await;
-            if docs.len() <= 0 {
-                trace!("do_get_object_info doc is empty!");
-                let doc = doc!{"__list__": docs};
-                let mut bin: Vec<u8> = Vec::new();
-                let _ = doc.to_writer(&mut bin);
-                let wsize = (bin.len() + 2047) / 1024 * 1024;
-                let cb = DbCallback::GetObjectInfo(AckGetObjectInfo::new(self.callback_id.to_string(), bin));
-                self.send_batched_docs(&mut p_send, &cb, wsize).await;
+            if docs.is_empty() {
+                self.send_docs_batch(&mut p_send, Vec::new()).await;
             }
             else {
-                let doc = doc!{"__list__": docs.to_vec()};
-                let mut bin: Vec<u8> = Vec::new();
-                let _ = doc.to_writer(&mut bin);
-                let wsize = (bin.len() + 2047) / 1024 * 1024;
-                let cb = DbCallback::GetObjectInfo(AckGetObjectInfo::new(self.callback_id.to_string(), bin));
-                self.send_batched_docs(&mut p_send, &cb, wsize).await;
+                // 分批发送（每批最多 64 条）：避免整表塞进一个 BSON 文档超过 16MB 上限
+                // 导致 to_writer 失败/截断；Python 侧回调会按批合并。
+                let mut batch: Vec<Document> = Vec::with_capacity(64);
+                for d in docs {
+                    batch.push(d);
+                    if batch.len() >= 64 {
+                        self.send_docs_batch(&mut p_send, std::mem::take(&mut batch)).await;
+                    }
+                }
+                if !batch.is_empty() {
+                    self.send_docs_batch(&mut p_send, batch).await;
+                }
             }
             let cb = DbCallback::GetObjectInfoEnd(AckGetObjectInfoEnd::new(self.callback_id.to_string()));
             self.send_batched_docs(&mut p_send, &cb, 1024).await;

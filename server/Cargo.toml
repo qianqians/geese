@@ -33,6 +33,18 @@ name="pyhub"
 path="./src/hub_lib.rs"
 crate-type = ["cdylib"]
 
+# ---- 平台相关的 OpenSSL（部署依赖）----
+# `pyhub` 是 cdylib，会用 wss → native-tls → openssl 这套链。以前在 Linux 上编出来的 .so
+# 动态链着**构建环境那套自定义 OpenSSL**（`libssl_1_1f9e9a5.so.3`），拷到别的机器上就
+# `ImportError: cannot open shared object file`（要么带 .so，要么配 LD_LIBRARY_PATH）。
+# 这里在 unix 上把 OpenSSL **静态编进来**（openssl-sys 的 vendored 特性，会现场用 openssl-src
+# 编一份），产物只依赖 glibc，换机器不用再带库、也不用配环境变量。
+# 代价：unix 构建多一道 OpenSSL 编译（需要 perl + C 编译器，首次约 1~2 分钟，之后有缓存）。
+# Windows 的 native-tls 走 SChannel、macOS 走 Security framework，都不碰 OpenSSL，
+# 所以这两条不受影响（也就不用装 perl）。
+[target.'cfg(unix)'.dependencies]
+openssl-sys = { version = "0.9", features = ["vendored"] }
+
 [[bin]]
 name="dbproxy"
 path="./src/dbproxy_main.rs"

@@ -1,4 +1,4 @@
-use mongodb::options::{IndexOptions, ReturnDocument, FindOptions};
+use mongodb::options::{IndexOptions, ReturnDocument};
 use mongodb::{Client, options::ClientOptions, IndexModel};
 use mongodb::bson::{doc, Document};
 use futures::stream::TryStreamExt;
@@ -23,8 +23,11 @@ impl MongoProxy {
         let _collection  = _db.collection::<Document>(&collection);
 
         let _options = IndexOptions::builder().unique(is_unique).build();
+        // 动态字段名：doc!{ key: 1 } 会把字段名写成字面量 "key"，而不是 key 参数的值。
+        let mut _keys = Document::new();
+        _keys.insert(key.clone(), 1);
         let _index = IndexModel::builder()
-            .keys(doc!{ key: 1})
+            .keys(_keys)
             .options(_options)
             .build();
         let result = _collection.create_index(_index).await;
@@ -43,7 +46,14 @@ impl MongoProxy {
         let _db = self.client.database(&db);
         let _collection  = _db.collection::<Document>(&collection);
 
-        let result = _collection.insert_one(doc!{ "GuidIndexKey": "__guid__", "guid": initial_guid }).await;
+        // 用 upsert + $setOnInsert：重启时不会重复插入多份 __guid__ 种子文档。
+        let result = _collection
+            .update_one(
+                doc! { "GuidIndexKey": "__guid__" },
+                doc! { "$setOnInsert": { "GuidIndexKey": "__guid__", "guid": initial_guid } },
+            )
+            .upsert(true)
+            .await;
         match result {
             Ok(_v) => return true,
             Err(_e) => {
@@ -142,15 +152,18 @@ impl MongoProxy {
         let _query = mongodb::bson::Document::from_reader(&mut _query_bin)?;
         
         let ascending = if _ascending { 1 } else { -1 };
-        let mut _opts_builder = FindOptions::builder().projection(doc! { "_id": 0 });
-        let _opts: FindOptions;
+        // 统一排除 _id（旧代码只建了 builder 但从未传给 find，_id 仍被返回）。
+        let _find = _collection.find(_query).projection(doc! { "_id": 0 });
         if !sort.is_empty() {
-            let mut _cursor = _collection.find(_query).sort(doc! { sort: ascending }).skip(skip as u64).limit(limit as i64).await?;
+            // 动态排序字段：doc!{ sort: ascending } 是字面量 key "sort"，应按 sort 参数值。
+            let mut _sort_doc = Document::new();
+            _sort_doc.insert(sort, ascending);
+            let mut _cursor = _find.sort(_sort_doc).skip(skip as u64).limit(limit as i64).await?;
             let vec: Vec<_> = _cursor.try_collect().await?;
             Ok(vec)
         }
         else {
-            let mut _cursor = _collection.find(_query).skip(skip as u64).limit(limit as i64).await?;
+            let mut _cursor = _find.skip(skip as u64).limit(limit as i64).await?;
             let vec: Vec<_> = _cursor.try_collect().await?;
             Ok(vec)
         }

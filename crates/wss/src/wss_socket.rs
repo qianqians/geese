@@ -54,7 +54,15 @@ impl WssConnection {
         let result = tokio::select! {
             biased;
             _ = closed.changed() => None,
-            result = sink.send(message) => Some(result),
+            result = tokio::time::timeout(net::SEND_TIMEOUT, sink.send(message)) => match result {
+                Ok(result) => Some(result),
+                Err(_) => {
+                    // 超时：对端不读包。和"连接关闭"走同一条收尾路径（disconnect + 丢弃 sink），
+                    // 否则半个 WebSocket 帧留在流里，后续消息全废（H-B）。
+                    error!("WSSWriter send timeout after {:?}", net::SEND_TIMEOUT);
+                    None
+                }
+            },
         };
         if matches!(result, Some(Ok(()))) {
             return true;

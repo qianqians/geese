@@ -69,14 +69,43 @@ impl NetReader for TcpReader {
     }
 }
 
+/// 带超时的 `write_all`。
+///
+/// ⚠ 必须有超时：调用方（hub 的 `send_gate_msg` / `send_hub_msg`）是 **Python 主线程持 GIL +
+/// 持 `HubServer` 锁**进来的，`write_all` 一旦卡住就是整个 hub 进程冻死（H-B）。
+///
+/// 超时后**直接 shutdown 写半边**：这一帧可能已经写出去一半，再往同一条流里写就会串帧，
+/// 上层拿到 `false` 必须把连接当死连接。
+async fn write_all_with_timeout<W>(wr: &mut W, buf: &[u8], limit: std::time::Duration) -> bool
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    match tokio::time::timeout(limit, tokio::io::AsyncWriteExt::write_all(wr, buf)).await {
+        Ok(Ok(())) => true,
+        Ok(Err(err)) => {
+            error!("tcp write failed: {}", err);
+            false
+        }
+        Err(_) => {
+            error!("tcp write timeout after {:?}, shutdown", limit);
+            let _ = tokio::io::AsyncWriteExt::shutdown(wr).await;
+            false
+        }
+    }
+}
+
 pub struct TcpWriter {
-    wr: WriteHalf<TcpStream>, 
+    wr: WriteHalf<TcpStream>,
+    /// 复用发送缓冲：以前每条消息都 `vec![0;4]` 再整包拷一份，
+    /// 现在长度头和数据都写进同一块缓冲，一次 `write_all` 发出去。
+    buf: Vec<u8>,
 }
 
 impl TcpWriter {
     pub fn new(_wr: WriteHalf<TcpStream>) -> TcpWriter {
-        TcpWriter{
-            wr: _wr
+        TcpWriter {
+            wr: _wr,
+            buf: Vec::with_capacity(256),
         }
     }
 }
@@ -84,36 +113,70 @@ impl TcpWriter {
 #[async_trait]
 impl NetWriter for TcpWriter {
     async fn send(&mut self, buf: &[u8]) -> bool {
-        let len = buf.len();
-        let len0 = (len & 0xff) as u8;
-        let len1 = ((len >> 8) & 0xff) as u8;
-        let len2 = ((len >> 16) & 0xff) as u8;
-        let len3 = ((len >> 24) & 0xff) as u8;
+        let len = buf.len() as u32;
+        self.buf.clear();
+        self.buf.reserve(4 + buf.len());
+        self.buf.extend_from_slice(&len.to_le_bytes());
+        self.buf.extend_from_slice(buf);
 
-        let mut tmp_buf = vec![0u8; 4];
-        tmp_buf[0] = len0;
-        tmp_buf[1] = len1;
-        tmp_buf[2] = len2;
-        tmp_buf[3] = len3;
-        tmp_buf.extend_from_slice(buf);
-
-        match self.wr.write_all(&tmp_buf).await {
-            Err(_) => {
-                return false;
-            },
-            Ok(_) => {
-                return true;
-            }
-        }
-    }
-
-    /// buf 已经带了 4 字节帧头（`net::vec_transport::serialize_framed`），
-    /// 这里原样写出：不再整包拷贝、不再加帧。
-    async fn send_framed(&mut self, buf: &[u8]) -> bool {
-        self.wr.write_all(buf).await.is_ok()
+        write_all_with_timeout(&mut self.wr, &self.buf, net::SEND_TIMEOUT).await
     }
 
     async fn close(&mut self) {
         let _ = self.wr.shutdown().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncWrite;
+
+    /// "永远写不进去"的流：`poll_write` 一直 `Pending` —— 等价于对端不读包、socket 缓冲塞满。
+    struct StuckWriter;
+
+    impl AsyncWrite for StuckWriter {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Pending
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// H-B 的最小复现：写不进去时必须在超时后返回 `false`，不能把调用方（持 GIL + 持
+    /// `HubServer` 锁的 Python 主线程）永远挂住。
+    #[tokio::test]
+    async fn write_all_with_timeout_gives_up_on_stuck_peer() {
+        let limit = std::time::Duration::from_millis(50);
+        let started = std::time::Instant::now();
+        let ok = write_all_with_timeout(&mut StuckWriter, b"hello", limit).await;
+        let elapsed = started.elapsed();
+
+        assert!(!ok, "写不进去时必须返回 false");
+        assert!(elapsed >= limit, "应当等满 timeout 才放弃，实际 {:?}", elapsed);
+        assert!(elapsed < limit + std::time::Duration::from_secs(1), "不能比 timeout 多等太多");
+    }
+
+    /// 对端正常时不能误伤。
+    #[tokio::test]
+    async fn write_all_with_timeout_succeeds_normally() {
+        let mut buf: Vec<u8> = Vec::new();
+        let ok = write_all_with_timeout(&mut buf, b"hello", net::SEND_TIMEOUT).await;
+        assert!(ok);
+        assert_eq!(buf, b"hello");
     }
 }

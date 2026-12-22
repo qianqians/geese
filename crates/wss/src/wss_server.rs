@@ -33,6 +33,19 @@ pub trait WSSListenCallback {
     async fn cb(&mut self, rd: WSSReader, wr: WSSWriter);
 }
 
+/// 同 tcp_server：CloseHandle 无 Notify，100ms 轮询让 accept 可被关闭信号打断。
+async fn wait_close(close: Arc<Mutex<CloseHandle>>) {
+    loop {
+        {
+            let c_ref = close.as_ref().lock().await;
+            if c_ref.is_closed() {
+                return;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 impl WSSServer {
     pub async fn listen_wss(
         host: String,
@@ -62,7 +75,11 @@ impl WSSServer {
                     }
                 }
 
-                let (stream, addr) = match listener.accept().await {
+                let (stream, addr) = match tokio::select! {
+                    biased;
+                    _ = wait_close(close.clone()) => break,
+                    r = listener.accept() => r,
+                } {
                     Err(e) => {
                         error!("TcpServer listener loop err:{}!", e);
                         continue;
@@ -149,7 +166,11 @@ impl WSSServer {
                     }
                 }
 
-                let (stream, addr) = match listener.accept().await {
+                let (stream, addr) = match tokio::select! {
+                    biased;
+                    _ = wait_close(close.clone()) => break,
+                    r = listener.accept() => r,
+                } {
                     Err(e) => {
                         error!("ws accept client err:{}", e);
                         continue;

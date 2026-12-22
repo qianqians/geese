@@ -19,14 +19,13 @@ use proto::dbproxy::{
 
 use crate::hub_service_manager::StdMutex;
 use crate::dbproxy_msg_handle::DBCallbackMsgHandle;
-use crate::lock_watch::WatchMutex;
 use crate::conn_manager::ConnManager;
 
 
 pub async fn entry_dbproxy_service(
     _dbproxy_msg_handle: Arc<StdMutex<DBCallbackMsgHandle>>, 
-    _conn_mgr: Arc<WatchMutex<ConnManager>>,
-    _redis_mq_service: Arc<WatchMutex<RedisService>>,
+    _conn_mgr: Arc<Mutex<ConnManager>>,
+    _redis_mq_service: Arc<Mutex<RedisService>>,
     _consul_impl: Arc<Mutex<ConsulImpl>>,
     _close: Arc<Mutex<CloseHandle>>) -> String
 {
@@ -93,19 +92,24 @@ pub async fn entry_dbproxy_service(
 
 pub struct DBProxyProxy {
     pub dbproxy_name: String,
-    pub wr: Arc<Mutex<Box<dyn NetWriter + Send + 'static>>>,
     msg_handle: Arc<StdMutex<DBCallbackMsgHandle>>,
     /// 序列化用的可复用缓冲（自动扩容，见 net::vec_transport）
-    tx_buf: Arc<std::sync::Mutex<Vec<u8>>>
+    tx_buf: Arc<std::sync::Mutex<Vec<u8>>>,
+    /// 每对端一个有界发送队列（语义同 `GateProxy.tx`）：
+    /// `send_db_msg` 只 `try_send`，写 Redis 由 writer task 做（那是个**同步 lpush**，
+    /// 更不该占着调用方）。
+    tx: net::SendQueue,
 }
 
 impl DBProxyProxy {
     pub fn new(_name: String, _wr: Arc<Mutex<Box<dyn NetWriter + Send + 'static>>>, _handle: Arc<StdMutex<DBCallbackMsgHandle>>) -> DBProxyProxy {
+        let (tx, rx) = net::new_send_channel();
+        net::spawn_writer_task(_wr.clone(), rx, "dbproxy proxy".to_string());
         DBProxyProxy {
             dbproxy_name: _name,
-            wr: _wr,
             msg_handle: _handle,
-            tx_buf: net::vec_transport::new_buf()
+            tx_buf: net::vec_transport::new_buf(),
+            tx,
         }
     }
 
@@ -118,7 +122,8 @@ impl DBProxyProxy {
         // 复用缓冲 + 自动扩容：**原来每条消息预分配 16MB**（DB_THRIFT_BUFFER_CAPACITY），
         // 而且超过容量会被静默截断。现在按实际大小增长，稳态零分配。
         let tx_buf = self.tx_buf.clone();
-        net::vec_transport::send_via_buffer(&self.wr, &tx_buf, |transport| {
+        let tx = self.tx.clone();
+        net::send_bytes(&tx, &tx_buf, |transport| {
             let mut o_prot = TCompactOutputProtocol::new(transport);
             match DbEvent::write_to_out_protocol(&msg, &mut o_prot) {
                 Ok(_) => true,
@@ -127,7 +132,7 @@ impl DBProxyProxy {
                     false
                 }
             }
-        }).await
+        })
     }
 }
 

@@ -5,8 +5,23 @@ use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::fmt;
 use opentelemetry_sdk::runtime::Tokio;
 
+/// 第三方 HTTP / consul 客户端的内部日志（consulrs、rustify、hyper）。
+/// 它们会把一次服务注册刷成几十行 DEBUG/TRACE；这里固定关掉，
+/// **不管 cfg 的 log_level 或 RUST_LOG 开多高**都不会漏出来。
+const QUIET_TARGETS: [&str; 4] = ["consulrs=off", "rustify=off", "hyper=off", "hyper_util=off"];
+
+fn build_filter(filter: String) -> EnvFilter {
+    let mut env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(filter));
+    for directive in QUIET_TARGETS {
+        if let Ok(d) = directive.parse::<tracing_subscriber::filter::Directive>() {
+            env_filter = env_filter.add_directive(d);
+        }
+    }
+    env_filter
+}
+
 pub fn init(filter: String, log_dir: String, log_file: String, jaeger_url: Option<String>, s_name: Option<String>) -> (bool, WorkerGuard) {
-    let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(filter));
+    let env_filter = build_filter(filter);
     let file_appender = rolling::daily(log_dir, log_file);
     let (non_blocking_appender, _guard) = non_blocking(file_appender);
 
