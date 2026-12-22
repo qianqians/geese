@@ -15,6 +15,7 @@ export const GEESE_ENGINE_PROMPT = `
 - \`assets/models/\`：存放 \`.gltf\` / \`.glb\` 3D 模型资产。
 - \`scripts/*.py\`：挂载在场景对象或模型上的 Python \`behavior\` 脚本。
 - \`.geese/dev.json\`：当前运行中的调试预览窗口状态记录（\`pid\`、\`cwd\`、\`argv\`、\`kind\`、\`started_at\`）。
+- 构建命令：\`geese build [--release] [game|editors|all]\` 显式构建运行时（缺省 \`game\`：\`geese_game\`，Python 工程为工程自己的 Cargo 入口）或三个编辑器工具；\`geese run\` / 编辑器不会自动构建。
 
 ## 2. 坐标系与变换约定
 - **右手坐标系（cgmath）**，**Y 轴朝上**（+Y 向上，XZ 为水平地面）。

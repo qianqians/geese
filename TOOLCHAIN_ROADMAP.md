@@ -27,7 +27,7 @@ geese create proj / run / reload / ai
 | P0 | 资产烘焙 CLI（`cook`） | `asset` crate 里 `mesh_cooker` / `texture_cooker` / `bundle` 都写了，但**没有任何入口调用** |
 | P0 | 材质 v2（贴图槽位） | `.material.json` 目前只有标量参数，材质编辑器只能改颜色/金属度/粗糙度等，改不了贴图 |
 | P0 | 资源校验 CLI（`validate`） | 校验目前只藏在 AI Agent 工具 `geese_validate_scene` 里，CI 无法调用 |
-| P0 | 构建/打包统一入口（`build` / `package`） | `build.ps1` 只构建 server/client，游戏运行时与工具各自 `cargo build`，没有统一命令 |
+| P0 | 构建/打包统一入口（`build` / `package`） | `build.ps1` 只构建 server/client；`geese build` 已支持 `game` / `editors`（见 T4），剩余 server/client、统一 `dist/` 打包与 `package` |
 | P1 | 运行时热重载总线 | shader 有热重载，`asset::hot_reload` 写了没接线；材质/场景改完只能 `geese reload` 杀进程重拉 |
 | P1 | 性能剖析工具 | `GpuProfiler` 已有（feature `profiling`），但没有运行时 HUD / 导出 |
 | P1 | Shader 离线校验/预编译 | WESL 在运行时链接；缺一个能一次校验全部 root×variant 变体的工具 |
@@ -62,8 +62,9 @@ geese create proj / run / reload / ai
 | `geese scene` / `material` / `animation` | 把工程根作为 `--workdir` 启动对应编辑器 | 可用 |
 | `geese run` | 前台启动调试窗口（Python 工程 `cargo run`，其它跑 `geese_game`） | 可用；**不自动构建** |
 | `geese reload` | 杀掉 `.geese/dev.json` 记录的进程并重拉（重启等价，不是热重载） | 可用 |
+| `geese build [--release] [game\|editors\|all]` | 在各自 crate 目录里 `cargo build`：`game`（缺省，`geese_game` 或 Python 工程的 Cargo 入口）与 `editors`（scene/material/animation 三个编辑器） | 可用 |
 | `geese ai [参数...]` | 启动内置 `geese-agent`（TS，bun 编译单文件） | 可用 |
-| — | 没有 `build` / `cook` / `validate` / `package` / `stop` / `status` 子命令 | 缺口 |
+| — | 没有 `cook` / `validate` / `package` / `stop` / `status` 子命令 | 缺口 |
 
 `geese-agent`（`tools/cli/agent`）内置工具：`geese_project_info`（工程/资产列表/调试窗口状态）、`geese_validate_scene`（校验 `.scene.json` 与 `.material.json` 结构及引用）、`geese_reload`（后台重启并轮询新 PID）。
 
@@ -196,6 +197,7 @@ geese create proj / run / reload / ai
 #### T4. 统一构建/打包入口：`geese build` / `geese package`
 
 - **现状**：`build.ps1` 只构建 server/client 并打包到 `dist/`；`geese_game` 在 `crates/game_runtime` 单独 `cargo build`；工具在各自目录 build（静态 CRT）；CLI 自己也是独立构建。`tools/cli/SPEC.md` 明确说 `geese` 不自动构建。
+- **进展（2026-12-22，已部分实现）**：新增 `geese build [--release] [game|editors|all]`——`game`（缺省）在 `crates/game_runtime`（或 Python 工程根）里 `cargo build`，`editors` 在 `tools/edit/{scene,material,animation}` 各自 `cargo build`；每步以对应 crate 目录为 cargo 工作目录（静态 CRT 生效），失败即停并返回 cargo 退出码。**剩余**：`server`/`client` 目标、统一 `dist/` 输出布局、版本/commit 注入、Linux/macOS 兼容（不自带 PowerShell）、`geese package`。
 - **做什么**（需先决定：保留 build.ps1 还是把构建收进 CLI）：
   - 一条命令构建：`game_runtime`、`tools/cli`、`tools/edit/*`、`server`/`client`；按平台/目标 profile 输出到统一 `dist/`；
   - 处理工具静态 CRT 与根目录动态 CRT 的差异（不要从根目录构建工具）；

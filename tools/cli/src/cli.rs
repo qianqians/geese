@@ -38,6 +38,24 @@ impl Editor {
     }
 }
 
+/// `build` 可以构建的目标。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BuildTarget {
+    /// 引擎运行时 `geese_game`（Python 工程则为工程自己的 Cargo 入口）。
+    Game,
+    /// 三个编辑器工具：scene / material-editor / animation-preview。
+    Editors,
+}
+
+/// `build` 命令的参数。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BuildOptions {
+    /// `--release`；缺省 debug。
+    pub release: bool,
+    /// 要构建的目标（至少一个）。
+    pub targets: Vec<BuildTarget>,
+}
+
 /// 一条待执行的命令。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
@@ -49,6 +67,10 @@ pub enum Command {
     Run,
     /// `reload`
     Reload,
+    /// `build [--release] [game|editors|all]`
+    Build(BuildOptions),
+    /// `build --help`
+    BuildHelp,
     /// `ai [参数...]`
     Ai(Vec<String>),
     /// 无参数 / `help` / `--help` / `-h`
@@ -65,11 +87,29 @@ pub const USAGE: &str = "\
   animation     打开动画预览
   run           拉起调试窗口：有 Python 游戏就跑游戏，否则预览工程场景（前台，Ctrl+C 结束）
   reload        重启当前调试窗口（读 `.geese/dev.json` 记下的进程）
+  build         构建工程需要的运行时/编辑器（`geese build [--release] [game|editors|all]`，见 `geese build --help`）
   ai [参数...]  在工程根下启动内置 AI Agent（无参进入交互式 TUI，带参数原样透传）
   help          显示本用法
 
 环境变量：
   GEESE_BIN_DIR  先到这个目录找编辑器/运行时/Agent 二进制
+";
+
+/// `build` 子命令的用法（`geese build --help`）。
+pub const BUILD_USAGE: &str = "\
+用法：geese build [选项] [目标...]
+
+目标（缺省 game）：
+  game      构建引擎运行时 geese_game；Python 游戏工程改为构建工程自己的 Cargo 入口
+  editors   构建三个编辑器工具：scene / material-editor / animation-preview
+  all       game + editors
+
+选项：
+  --release  release 构建（默认 debug）
+  help       显示本用法
+
+每个目标在各自 crate 目录里运行 `cargo build`，因此 `tools/.cargo/config.toml` 的静态 CRT
+等按目录查找的配置照常生效。`geese run` / 编辑器本身不会自动构建，先跑 `geese build`。
 ";
 
 /// 解析失败：`message` 面向用户，调用方补上用法并以参数错误（码 2）退出。
@@ -114,9 +154,50 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             }
         }
         "reload" => reject_extra("reload").map(|()| Command::Reload),
+        "build" => {
+            if rest
+                .iter()
+                .any(|arg| matches!(arg.as_str(), "help" | "--help" | "-h"))
+            {
+                return Ok(Command::BuildHelp);
+            }
+            parse_build(rest)
+        }
         "ai" => Ok(Command::Ai(rest.to_vec())),
         other => Err(format!("未知子命令：{other}")),
     }
+}
+
+/// 解析 `build` 的参数：`[--release] [game|editors|all]...`，缺省构建 `game`。
+fn parse_build(rest: &[String]) -> Result<Command, String> {
+    let mut release = false;
+    let mut targets: Vec<BuildTarget> = Vec::new();
+    let mut add = |target: BuildTarget| {
+        if !targets.contains(&target) {
+            targets.push(target);
+        }
+    };
+
+    for arg in rest {
+        match arg.as_str() {
+            "--release" => release = true,
+            "game" => add(BuildTarget::Game),
+            "editors" => add(BuildTarget::Editors),
+            "all" => {
+                add(BuildTarget::Game);
+                add(BuildTarget::Editors);
+            }
+            other => {
+                return Err(format!(
+                    "`build` 不认识参数：{other}（可用目标：game / editors / all；选项：--release）"
+                ));
+            }
+        }
+    }
+    if targets.is_empty() {
+        targets.push(BuildTarget::Game);
+    }
+    Ok(Command::Build(BuildOptions { release, targets }))
 }
 
 #[cfg(test)]
@@ -162,8 +243,53 @@ mod tests {
 
     #[test]
     fn unknown_subcommand_is_an_error() {
-        assert!(parse(&args(&["build"])).is_err());
+        assert!(parse(&args(&["bogus"])).is_err());
         assert!(parse(&args(&["scene", "x.scene.json"])).is_err(), "编辑器不收文件参数");
+    }
+
+    #[test]
+    fn build_defaults_to_game_debug() {
+        assert_eq!(
+            parse(&args(&["build"])).unwrap(),
+            Command::Build(BuildOptions {
+                release: false,
+                targets: vec![BuildTarget::Game],
+            })
+        );
+    }
+
+    #[test]
+    fn build_accepts_targets_and_release() {
+        assert_eq!(
+            parse(&args(&["build", "--release", "editors"])).unwrap(),
+            Command::Build(BuildOptions {
+                release: true,
+                targets: vec![BuildTarget::Editors],
+            })
+        );
+        assert_eq!(
+            parse(&args(&["build", "all", "game"])).unwrap(),
+            Command::Build(BuildOptions {
+                release: false,
+                targets: vec![BuildTarget::Game, BuildTarget::Editors],
+            }),
+            "all 展开为 game + editors，重复目标只出现一次"
+        );
+        assert_eq!(
+            parse(&args(&["build", "game", "editors"])).unwrap(),
+            Command::Build(BuildOptions {
+                release: false,
+                targets: vec![BuildTarget::Game, BuildTarget::Editors],
+            })
+        );
+    }
+
+    #[test]
+    fn build_rejects_unknown_arguments_and_has_help() {
+        let err = parse(&args(&["build", "--watch"])).unwrap_err();
+        assert!(err.contains("--watch"), "{err}");
+        assert_eq!(parse(&args(&["build", "--help"])).unwrap(), Command::BuildHelp);
+        assert_eq!(parse(&args(&["build", "help"])).unwrap(), Command::BuildHelp);
     }
 
     #[test]

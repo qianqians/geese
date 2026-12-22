@@ -336,7 +336,11 @@ mod tests {
     use super::*;
 
     fn tmp(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("geese-cli-dev-{}-{tag}", std::process::id()));
+        // 放在 crate 的 target/ 下：某些受限环境不允许写系统临时目录
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-artifacts")
+            .join(format!("geese-cli-dev-{tag}"));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir

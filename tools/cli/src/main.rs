@@ -1,9 +1,11 @@
 //! `geese` — Geese 工程的命令行入口。
 //!
 //! 用法见 [`cli::USAGE`]。这个 crate 只做「找工程 + 拉起别的可执行文件」两件事：
-//! 不链接引擎、不自动构建，编辑器与运行时的产物要事先用 cargo 建好。
+//! 不链接引擎；`geese build` 是显式调用 `cargo build` 构建运行时/编辑器，
+//! `run` / `reload` / 编辑器本身不会自动构建。
 
 mod binaries;
+mod build;
 mod cli;
 mod dev;
 mod project;
@@ -21,6 +23,10 @@ fn main() {
     let code = match cli::parse(&args) {
         Ok(Command::Help) => {
             print!("{}", cli::USAGE);
+            0
+        }
+        Ok(Command::BuildHelp) => {
+            print!("{}", cli::BUILD_USAGE);
             0
         }
         Err(message) => {
@@ -48,9 +54,45 @@ fn execute(command: Command) -> Result<i32, String> {
         Command::OpenEditor(editor) => open_editor(editor, &cwd),
         Command::Run => run(&cwd),
         Command::Reload => reload(&cwd),
+        Command::Build(options) => build(&cwd, &options),
+        Command::BuildHelp => Ok(0),
         Command::Ai(args) => run_ai(&args, &cwd),
         Command::Help => Ok(0),
     }
+}
+
+/// `geese build`：按计划逐个在对应 crate 目录里运行 `cargo build`。
+fn build(cwd: &Path, options: &cli::BuildOptions) -> Result<i32, String> {
+    let repo = build::locate_repo(cwd);
+    let steps = build::plan(cwd, repo.as_deref(), options)?;
+    let profile = if options.release { "release" } else { "debug" };
+    for step in &steps {
+        println!(
+            "构建 {}（{}）：cargo {}（目录 {}）",
+            step.label,
+            profile,
+            step.args.join(" "),
+            step.dir.display()
+        );
+        let status = Process::new("cargo")
+            .args(&step.args)
+            .current_dir(&step.dir)
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .status()
+            .map_err(|e| format!("启动 cargo 失败：{e}"))?;
+        if !status.success() {
+            eprintln!(
+                "构建 {} 失败（退出码 {}）",
+                step.label,
+                status.code().unwrap_or(1)
+            );
+            return Ok(status.code().unwrap_or(1));
+        }
+    }
+    println!("构建完成（{profile}）");
+    Ok(0)
 }
 
 fn create_proj(cwd: &Path) -> Result<i32, String> {

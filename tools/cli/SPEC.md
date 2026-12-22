@@ -9,7 +9,7 @@ references: [tools-edit]
 
 ## 是什么
 
-`tools/cli` 产出 `geese`：把「找工程」和「拉起别的可执行文件」两件事收在一处。它**不链接引擎**（依赖只有 `serde` / `serde_json` / `toml` / `log`），也不自动构建任何东西——编辑器与运行时的产物必须先各自 `cargo build`（编辑器见 `tools-edit`）。
+`tools/cli` 产出 `geese`：把「找工程」「拉起别的可执行文件」「显式构建（`geese build`）」收在一处。它**不链接引擎**（依赖只有 `serde` / `serde_json` / `toml` / `log`）；`run` / 编辑器不会自动构建，产物要先 `geese build` 或各自 `cargo build`（见下）。
 
 产物是**静态 CRT**（`tools/.cargo/config.toml` 的 `+crt-static`，只对 windows-msvc 生效）：只依赖系统 DLL，不再需要 `vcruntime140.dll` / `api-ms-win-crt-*`。前提是**在 `tools/cli` 目录里**构建——Cargo 从当前工作目录向上找 `.cargo/config.toml`，在仓库根用 `--manifest-path` 构建读不到这条规则。
 
@@ -21,10 +21,27 @@ references: [tools-edit]
 | `geese scene` / `material` / `animation` | 把工程根作为 `--workdir` 前台启动对应编辑器，退出码跟随编辑器 | 不在工程内 / 找不到二进制 |
 | `geese run` | 前台拉起调试窗口并透传 stdio，退出码跟随子进程 | 见下 |
 | `geese reload` | 杀掉 `.geese/dev.json` 记录的调试窗口，再按记录的 argv 前台重拉 | 记录损坏时当作没有记录 |
+| `geese build [--release] [game\|editors\|all]` | 在各自 crate 目录里 `cargo build`（见「`build` 子命令」）；某步失败立即停止并返回 cargo 的退出码 | 找不到仓库根 / 目录 / 工程 Cargo 入口 |
 | `geese ai [参数...]` | 把工程根作为工作目录前台启动内置 `geese-agent`（无参进入交互式 TUI，带参数原样透传），退出码跟随子进程 | 不在工程内 / 找不到二进制 |
 | `geese help` / 无参数 | 打印用法，码 0 | — |
 
 参数错误（未知子命令、多余参数）→ 用法 + 码 2。`run` 不接受参数：不再区分 `run scene`。
+
+## `build` 子命令
+
+`geese build [选项] [目标...]` 显式调用 `cargo build` 构建运行时/编辑器（`run` / `reload` / 编辑器仍不自动构建）。
+
+| 目标 | 在哪构建 | 产物 |
+| --- | --- | --- |
+| `game`（缺省） | 场景预览工程：引擎仓库的 `crates/game_runtime`；Python 游戏工程（`[game].type = "python"`）：工程根（要求 `Cargo.toml`） | `geese_game` / 工程自己的可执行文件 |
+| `editors` | `tools/edit/scene`、`tools/edit/material`、`tools/edit/animation` 各一次 | scene / material-editor / animation-preview |
+| `all` | `game` + `editors` | — |
+
+- 选项 `--release` 给每个 `cargo build` 追加 `--release`；缺省 debug。重复目标去重；`geese build --help`（或 `build help`）打印 build 用法。
+- 每个步骤的 cargo 工作目录就是对应 crate 目录，因此 `tools/.cargo/config.toml`（静态 CRT）等按目录向上查找的配置照常生效。
+- 引擎仓库根：从 `geese` 自己所在目录向上找含 `tools/edit` 的目录，找不到再从当前目录向上找；都没有时报错。不在工程内时也可以构建（`game` / `editors` 用仓库内路径）。
+- 某一步 cargo 失败立即停止并返回 cargo 的退出码；全部成功返回 0。
+- 不构建 server/client、`geese` 自身与 AI Agent（`bun`）。
 
 ## 工程判定
 
@@ -79,4 +96,4 @@ references: [tools-edit]
 
 - 编辑器子命令不接受资源文件参数（那要改四个工具的 CLI）。
 - 没有 `stop` / `status` 子命令；`run`/`reload` 都是前台，`reload` 重启后的窗口是孤儿进程，原来那个终端里的 `run` 会退出。
-- 不自动构建、不支持工程模板选择（只有 `empty`）、不管理多实例/多窗口。
+- `run` / `reload` / 编辑器不自动构建（需先 `geese build`）；`build` 不构建 server/client、`geese` 自身与 AI Agent；不支持工程模板选择（只有 `empty`）、不管理多实例/多窗口。
