@@ -102,7 +102,7 @@ geese daemon（Rust，`geese daemon`，每个工程一个独立进程）
 ### 落地分期
 
 - **一期**：`tools/agent_protocol`；`geese daemon` 与 `geese validate`；daemon（队列、git worktree、Pi RPC 桥、危险操作确认、verifying 自验、任务持久化）；`tools/edit/agent-panel` 面板组件；scene 编辑器挂载 + 历史任务 + diff/合并/丢弃/续聊 + 一键初始化 git；错误态（非 git、校验失败、预览起不来、取消、daemon 重启恢复）。
-- **二期**：material / animation 接入同一面板；面板「预览」按钮；系统通知。
+- **二期**：material / animation 接入同一面板；面板「预览」按钮；系统通知。（已全部实现）
 
 ### 验证
 
@@ -132,6 +132,5 @@ geese daemon（Rust，`geese daemon`，每个工程一个独立进程）
 - 引擎源码开发场景（本计划只面向游戏工程资产/脚本）。
 - IM 机器人、远程服务器节点、终端 REPL 对话入口。
 - 多任务并行、自动合并、自动开 PR。
-- 面板内预览按钮、系统通知（二期）。
 - 多工程共享单 daemon、远程多用户鉴权。
 - 历史任务自动清理/迁移。
