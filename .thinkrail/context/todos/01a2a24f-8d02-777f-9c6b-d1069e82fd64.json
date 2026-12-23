@@ -209,7 +209,82 @@
           "commitSubject": "更新编辑器规范中的 AI 面板接入范围"
         }
       ]
+    },
+    {
+      "id": "g_d789df87f6dd",
+      "title": "二期收尾：面板预览按钮与系统通知",
+      "todos": [
+        {
+          "id": "t_87f47b613215",
+          "title": "协议与 daemon 支持 preview_task（worktree 独立预览窗口 + 清理）",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-12-23T11:23:30.076Z",
+          "updatedAt": "2026-12-23T11:24:36.926Z",
+          "note": "ClientRequest::PreviewTask、TaskRecord.preview_pid；daemon 复用 verify 的启动规则；合并/丢弃/续聊/stop 清理；引擎测试",
+          "summary": "协议新增 `ClientRequest::PreviewTask{task_id}` 与 `TaskRecord.preview_pid`；daemon `preview_task` 复用 verify 的 `preview_command` 在隔离 worktree 里单独拉起预览窗口（不碰主工作区 dev.json），重复请求复用存活窗口，合并/丢弃/续聊前结束预览并清空 `preview_pid`，`daemon stop` 与 Engine Drop 也清理预览进程。新增引擎测试覆盖启动、重复请求不叠窗、丢弃清理。",
+          "verification": "cd tools/cli && cargo test daemon::engine::tests::preview_task → 1 passed（其余测试随后全量回归）",
+          "commitSubject": "daemon 支持隔离 worktree 预览任务窗口",
+          "artifacts": [
+            {
+              "kind": "commit",
+              "sha": "5b66ccf04207b98e8e316763fabd19a527fdd8d5",
+              "label": "协议与 daemon 支持 preview_task（worktree 独立预览窗口 + 清理）"
+            }
+          ]
+        },
+        {
+          "id": "t_82f4dbfb51c6",
+          "title": "面板加入「预览」按钮并显示预览窗口状态",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-12-23T11:23:30.078Z",
+          "updatedAt": "2026-12-23T11:25:24.130Z",
+          "note": "待确认任务卡片加预览按钮；显示 preview_pid 运行状态",
+          "summary": "面板在待确认任务的按钮行加入「预览」按钮（发送 `PreviewTask`），并在任务有 `preview_pid` 时显示「预览窗口运行中（pid …）」。`handle_event` 现带 `focused` 参数并新增 `completion_notification` 纯函数单测。",
+          "verification": "cd tools/edit/agent-panel && cargo test → 3 passed",
+          "commitSubject": "面板加入隔离预览按钮与运行状态",
+          "artifacts": [
+            {
+              "kind": "commit",
+              "sha": "d1c1ae8c98cee7479836bb81c4bfeece2223ee94",
+              "label": "面板加入「预览」按钮并显示预览窗口状态"
+            }
+          ]
+        },
+        {
+          "id": "t_a609317b6f79",
+          "title": "编辑器不在前台时任务完成/失败发系统通知",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-12-23T11:23:30.080Z",
+          "updatedAt": "2026-12-23T11:25:18.446Z",
+          "note": "agent-panel notify 模块（Windows PowerShell NotifyIcon / macOS osascript / Linux notify-send）；用 egui focused 判定；状态迁移触发；单测",
+          "summary": "新增 `agent-panel/src/notify.rs`：Windows 用 PowerShell + `System.Windows.Forms.NotifyIcon` 气泡（CREATE_NO_WINDOW）、macOS 用 `osascript`、其它 Unix 用 `notify-send`，后台线程启动失败静默忽略，不引入平台 crate。面板用 egui `input.focused` 判定窗口是否在前台，仅在非前台且任务状态从旧值迁移到 `pending_review` 或 `failed`（排除手动取消）时通知，`Tasks` 全量快照不重复通知。",
+          "verification": "cd tools/edit/agent-panel && cargo test → 3 passed（含 completion_notification 迁移单测）；真实系统通知气泡未在本机目视验证",
+          "commitSubject": "面板在后台完成任务时发送系统通知"
+        },
+        {
+          "id": "t_60a67eb59c9d",
+          "title": "同步规范并运行全部验证",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-12-23T11:23:30.081Z",
+          "updatedAt": "2026-12-23T11:31:54.858Z",
+          "note": "tools/cli/SPEC.md、tools/edit/SPEC.md 更新；Rust 测试与三个编辑器构建",
+          "summary": "同步规范：`tools/cli/SPEC.md` 增加 `preview_task` 请求、隔离预览契约、`preview_pid` 清理与 stop/重启说明，移除二期占位句；`tools/edit/SPEC.md` 增加面板预览按钮与系统通知说明；更新任务规格。全量验证通过：协议 6 项、CLI 55 项（含 preview_task 引擎测试）、面板 3 项、三个编辑器构建成功、spec-graph 有效。真实 Windows 通知气泡未目视验证；真实 `geese_game` 预览窗口沿用与验证门槛相同的 `dev::plan` 路径。",
+          "verification": "- cd tools/agent_protocol && cargo test → 6 passed\n- cd tools/cli && cargo test → 55 passed\n- cd tools/edit/agent-panel && cargo test → 3 passed\n- cd tools/edit/scene && cargo build → success\n- cd tools/edit/material && cargo build → success\n- cd tools/edit/animation && cargo build → success\n- spec_validate → valid",
+          "commitSubject": "同步预览与系统通知规范并补全验证",
+          "artifacts": [
+            {
+              "kind": "commit",
+              "sha": "049047b11cad81007cc087c2e12085ef9aa1479a",
+              "label": "同步规范并运行全部验证"
+            }
+          ]
+        }
+      ]
     }
   ],
-  "summary": "## Summary\n\n按已确认的设计落地「Pi 后台对话式开发工作流」一、二期（材质/动画编辑器接入）：开发者在编辑器聊天面板下需求，本机每工程一个 Rust 守护进程（`geese daemon`）把任务排队，交给 Pi（`geese-agent --mode rpc`）在隔离 git worktree 后台开发，经过 `geese validate` + 预览进程就绪自验后，把 diff 交回面板确认，可合并、丢弃或续聊调整。主工作区在确认合并前完全不被触碰。三个编辑器（scene / material / animation）现在都挂载了同一聊天面板。\n\n## Changes\n\n- 新增协议 crate `tools/agent_protocol`（JSONL 类型 + 编解码）。\n- `tools/cli` 新增 `validate` 子命令（校验规则从 TS agent 下沉到 Rust，agent 工具改为优先调用 CLI），以及 `daemon [start|stop|status]` / 内部 `serve --workdir`：daemon.json 发现与 token 鉴权、TCP JSONL 服务端、任务队列与 `.geese/tasks/<id>.json` 持久化、git worktree 隔离/合并/冲突中止/丢弃、Pi RPC 桥与事件翻译、confirm 请求阻断等待面板决定、自验（校验 + worktree 预览存活阈值）与自动修复轮次、续聊复用会话（重启用 `--session`）、重启恢复（running/verifying/waiting_confirm → failed(interrupted)，queued 继续）。\n- 验证通过后 daemon 会把 worktree 中未提交改动自动提交到隔离分支（Pi 已提交则 no-op），diff 相对发起时 HEAD 计算。\n- `geese-agent` 扩展新增 `tool_call` 危险操作闸门（规则 R1–R9：越界路径/越权外联直接拒绝，删除/构建/进程控制/白名单外命令走 `ctx.ui.confirm`，只读白名单与专属/工作区内工具放行），并补充 bun 测试用例；测试发现并修复了 `taskkill /F` 被误判为越界路径的问题。`geese-agent.exe` 已用 bun 重新编译。\n- 新增共享面板 crate `tools/edit/agent-panel`（daemon 客户端发现/拉起/握手/轮询 + egui 0.29 聊天面板）：历史任务列表、聊天流式显示、确认卡片、diff、合并/丢弃/续聊/取消、初始化 git。\n- 面板挂载范围：`scene` 工具栏「AI 助手」开关、`material` 左侧「材质」标题行「AI 助手」开关、`animation` 左侧「剪辑」标题行「AI 助手」开关，展开后在右侧显示可调宽度面板。\n- 同步更新 `tools/cli/SPEC.md` 与 `tools/edit/SPEC.md`。\n- 剩余二期项（未做）：面板内「预览」按钮、编辑器不在前台时的系统通知。\n- 环境：通过 npm 全局安装 bun 1.5.0；`bun install` 生成的 `bun.lock` 已删除以保持仓库沿用 `package-lock.json`。\n\n## Testing\n\n- `cd tools/agent_protocol && cargo test` → 6 passed\n- `cd tools/cli && cargo test` → 54 passed（含 validate 规则、git worktree/合并/冲突、假 Pi RPC 全流程：happy path 合并、确认+修复循环、拒绝确认、验证失败续聊修复、重启恢复、TCP 鉴权/InitGit）\n- `cd tools/edit/agent-panel && cargo test` → 2 passed\n- `cd tools/edit/scene && cargo build` → success\n- `cd tools/edit/material && cargo build` → success\n- `cd tools/edit/animation && cargo build` → success\n- `cd tools/cli && cargo build` → success\n- `cd tools/cli/agent && bun test` → 9 passed（62 expect）\n- `cd tools/cli/agent && bun run build` → success（`dist/geese-agent.exe` 更新为约 173 MB）\n- `geese-agent.exe --mode rpc` 冒烟：`get_state` 返回 success，`--session-dir` 生效且 stderr 为空"
+  "summary": "## Summary\n\n按已确认的设计落地「Pi 后台对话式开发工作流」一、二期全部内容：开发者在编辑器聊天面板下需求，本机每工程一个 Rust 守护进程（`geese daemon`）把任务排队，交给 Pi（`geese-agent --mode rpc`）在隔离 git worktree 后台开发，经过 `geese validate` + 预览进程就绪自验后，把 diff 交回面板确认，可预览、合并、丢弃或续聊调整；编辑器不在前台时任务完成/失败会发系统通知。主工作区在确认合并前完全不被触碰。三个编辑器（scene / material / animation）都挂载了同一聊天面板。\n\n## Changes\n\n- 新增协议 crate `tools/agent_protocol`（JSONL 类型 + 编解码）；`ClientRequest` 含 `preview_task`，`TaskRecord` 持久化 `preview_pid`。\n- `tools/cli` 新增 `validate` 子命令（校验规则从 TS agent 下沉到 Rust，agent 工具改为优先调用 CLI），以及 `daemon [start|stop|status]` / 内部 `serve --workdir`：daemon.json 发现与 token 鉴权、TCP JSONL 服务端、任务队列与 `.geese/tasks/<id>.json` 持久化、git worktree 隔离/合并/冲突中止/丢弃、Pi RPC 桥与事件翻译、confirm 请求阻断等待面板决定、自验（校验 + worktree 预览存活阈值）与自动修复轮次、续聊复用会话（重启用 `--session`）、重启恢复（running/verifying/waiting_confirm → failed(interrupted)，queued 继续；旧 pi_pid/preview_pid 清空）。\n- 隔离预览：`preview_task` 在任务 worktree 里按 `geese run` 同一套解析单独拉起调试窗口，不碰主工作区 `.geese/dev.json`/窗口；重复点击复用存活窗口，合并/丢弃/续聊前结束并清 `preview_pid`，`daemon stop` 与 Engine Drop 也清理预览进程。\n- 验证通过后 daemon 会把 worktree 中未提交改动自动提交到隔离分支（Pi 已提交则 no-op），diff 相对发起时 HEAD 计算。\n- `geese-agent` 扩展新增 `tool_call` 危险操作闸门（规则 R1–R9：越界路径/越权外联直接拒绝，删除/构建/进程控制/白名单外命令走 `ctx.ui.confirm`，只读白名单与专属/工作区内工具放行），并补充 bun 测试；修复 `taskkill /F` 被误判为越界路径的问题；`dist/geese-agent.exe` 已重新编译。\n- 共享面板 crate `tools/edit/agent-panel`：daemon 客户端发现/拉起/握手/轮询 + egui 0.29 聊天面板（历史任务列表、聊天流式文本、危险操作确认卡片、diff、合并/丢弃/续聊/取消、初始化 git、待确认任务的「预览」按钮与预览 pid 状态）。\n- 系统通知：`agent-panel/src/notify.rs` 在编辑器窗口不在前台且任务迁移到待确认/失败（排除手动取消）时通知（Windows PowerShell `NotifyIcon` 气泡 / macOS `osascript` / 其它 Unix `notify-send`，后台线程、失败静默，不引入平台 crate）。\n- 面板挂载范围：`scene` 工具栏、`material` 左侧「材质」标题行、`animation` 左侧「剪辑」标题行的「AI 助手」开关，展开后在右侧显示可调宽度面板。\n- 同步更新 `tools/cli/SPEC.md`、`tools/edit/SPEC.md` 与任务规格。\n- 环境：通过 npm 全局安装 bun 1.5.0；生成的 `bun.lock` 已删除以保持沿用 `package-lock.json`。一、二期计划项均已落地，无剩余未做项。\n\n## Testing\n\n- `cd tools/agent_protocol && cargo test` → 6 passed\n- `cd tools/cli && cargo test` → 55 passed（含 validate 规则、git worktree/合并/冲突、假 Pi RPC 全流程：happy path 合并、确认+修复循环、拒绝确认、验证失败续聊修复、重启恢复、TCP 鉴权/InitGit、隔离预览启动/复用/丢弃清理）\n- `cd tools/edit/agent-panel && cargo test` → 3 passed（含状态更新、流式/历史、完成/失败通知迁移判定）\n- `cd tools/edit/scene && cargo build` → success\n- `cd tools/edit/material && cargo build` → success\n- `cd tools/edit/animation && cargo build` → success\n- `cd tools/cli && cargo build` → success\n- `cd tools/cli/agent && bun test` → 9 passed（62 expect）\n- `cd tools/cli/agent && bun run build` → success（`dist/geese-agent.exe` 更新为约 173 MB）\n- `geese-agent.exe --mode rpc` 冒烟：`get_state` 返回 success，`--session-dir` 生效且 stderr 为空\n- `spec_validate` → valid\n- 未目视验证：Windows 系统通知气泡的实际显示（代码路径已编译，逻辑有单测）；真实 `geese_game` 的隔离预览窗口（与自验门槛共用 `dev::plan` 路径，引擎测试用 node 进程代替预览程序）"
 }

@@ -304,9 +304,9 @@ fn stop(root: &Path) -> Result<i32, String> {
         return Ok(0);
     };
 
-    // 先把各任务记下的 Pi 子进程结束掉，避免 daemon 被杀后留下孤儿。
+    // 先把各任务记下的 Pi 子进程与隔离预览窗口结束掉，避免 daemon 被杀后留下孤儿。
     for task in load_tasks(root) {
-        if let Some(pid) = task.pi_pid {
+        for pid in [task.pi_pid, task.preview_pid].into_iter().flatten() {
             if dev::is_alive(pid) {
                 let _ = dev::terminate(pid, Duration::from_secs(3));
             }
@@ -525,6 +525,7 @@ mod tests {
             worktree: None,
             session_file: None,
             pi_pid: None,
+            preview_pid: None,
             changed_files: vec![],
             diff: None,
             verification: None,

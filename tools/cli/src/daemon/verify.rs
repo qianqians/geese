@@ -3,7 +3,7 @@
 //! 预览窗口用 worktree 自己的目录作为工程根启动，和主工作区正在跑的调试窗口互不干扰。
 
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -13,6 +13,21 @@ use agent_protocol::Verification;
 
 use crate::daemon::{DaemonConfig, PreviewMode};
 use crate::{dev, project, validate};
+
+/// 解析在 worktree 里起预览窗口要执行的程序与参数：调试开关覆盖优先，否则走 `geese run` 的规则。
+pub fn preview_command(
+    worktree: &Path,
+    config: &DaemonConfig,
+) -> Result<(PathBuf, Vec<String>), String> {
+    match &config.preview {
+        PreviewMode::Command { program, args } => Ok((program.clone(), args.clone())),
+        PreviewMode::Auto => {
+            let project_config = project::load(worktree)?;
+            let launch = dev::plan(worktree, &project_config)?;
+            Ok((launch.program, launch.args))
+        }
+    }
+}
 
 /// 对 worktree 做完整自验。
 pub fn verify_task(worktree: &Path, config: &DaemonConfig) -> Verification {
@@ -37,21 +52,9 @@ pub fn verify_task(worktree: &Path, config: &DaemonConfig) -> Verification {
         };
     }
 
-    let preview = match &config.preview {
-        PreviewMode::Command { program, args } => {
-            check_preview(program, args, worktree, config.preview_wait)
-        }
-        PreviewMode::Auto => match project::load(worktree)
-            .and_then(|project_config| dev::plan(worktree, &project_config))
-        {
-            Ok(launch) => check_preview(
-                &launch.program,
-                &launch.args,
-                worktree,
-                config.preview_wait,
-            ),
-            Err(error) => Err(error),
-        },
+    let preview = match preview_command(worktree, config) {
+        Ok((program, args)) => check_preview(&program, &args, worktree, config.preview_wait),
+        Err(error) => Err(error),
     };
 
     match preview {

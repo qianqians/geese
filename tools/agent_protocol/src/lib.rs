@@ -136,6 +136,9 @@ pub struct TaskRecord {
     /// 当前 Pi 子进程 pid（daemon stop 时一并清理）。
     #[serde(default)]
     pub pi_pid: Option<u32>,
+    /// 隔离 worktree 的预览窗口 pid（面板「预览」拉起的调试窗口）。
+    #[serde(default)]
+    pub preview_pid: Option<u32>,
     /// 相对基线改动过的文件。
     #[serde(default)]
     pub changed_files: Vec<String>,
@@ -211,6 +214,8 @@ pub enum ClientRequest {
     CreateTask { message: String },
     ContinueTask { task_id: String, message: String },
     CancelTask { task_id: String },
+    /// 在隔离 worktree 里单独拉起调试预览窗口（不碰主工作区窗口）。
+    PreviewTask { task_id: String },
     GetDiff { task_id: String },
     MergeTask { task_id: String },
     DiscardTask { task_id: String },
@@ -296,6 +301,7 @@ mod tests {
             worktree: Some(".geese/workspaces/t1".to_string()),
             session_file: Some(".geese/sessions/s.jsonl".to_string()),
             pi_pid: Some(42),
+            preview_pid: None,
             changed_files: vec!["assets/scenes/default.scene.json".to_string()],
             diff: Some("diff --git ...".to_string()),
             verification: Some(Verification {
@@ -333,6 +339,9 @@ mod tests {
             ClientRequest::ContinueTask {
                 task_id: "t1".to_string(),
                 message: "再亮点".to_string(),
+            },
+            ClientRequest::PreviewTask {
+                task_id: "t1".to_string(),
             },
             ClientRequest::ConfirmDecision {
                 request_id: "req-1".to_string(),
