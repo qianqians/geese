@@ -73,6 +73,8 @@ pub enum Command {
     BuildHelp,
     /// `ai [参数...]`
     Ai(Vec<String>),
+    /// `validate [--json] [路径]`
+    Validate { json: bool, path: Option<String> },
     /// 无参数 / `help` / `--help` / `-h`
     Help,
 }
@@ -89,6 +91,8 @@ pub const USAGE: &str = "\
   reload        重启当前调试窗口（读 `.geese/dev.json` 记下的进程）
   build         构建工程需要的运行时/编辑器（`geese build [--release] [game|editors|all]`，见 `geese build --help`）
   ai [参数...]  在工程根下启动内置 AI Agent（无参进入交互式 TUI，带参数原样透传）
+  validate [--json] [路径]  静态校验场景/材质文件（JSON 语法、字段与引用）；省略路径校验全部
+  daemon [start|stop|status]  本工程的后台开发守护进程
   help          显示本用法
 
 环境变量：
@@ -164,8 +168,27 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             parse_build(rest)
         }
         "ai" => Ok(Command::Ai(rest.to_vec())),
+        "validate" => parse_validate(rest),
         other => Err(format!("未知子命令：{other}")),
     }
+}
+
+/// 解析 `validate` 的参数：`[--json] [路径]`。
+fn parse_validate(rest: &[String]) -> Result<Command, String> {
+    let mut json = false;
+    let mut path: Option<String> = None;
+    for arg in rest {
+        if arg == "--json" {
+            json = true;
+        } else if arg.starts_with('-') {
+            return Err(format!("`validate` 不认识参数：{arg}（可用：--json、[路径]）"));
+        } else if path.is_none() {
+            path = Some(arg.clone());
+        } else {
+            return Err(format!("`validate` 只接受一个路径参数：{arg}"));
+        }
+    }
+    Ok(Command::Validate { json, path })
 }
 
 /// 解析 `build` 的参数：`[--release] [game|editors|all]...`，缺省构建 `game`。
@@ -245,6 +268,26 @@ mod tests {
     fn unknown_subcommand_is_an_error() {
         assert!(parse(&args(&["bogus"])).is_err());
         assert!(parse(&args(&["scene", "x.scene.json"])).is_err(), "编辑器不收文件参数");
+    }
+
+    #[test]
+    fn validate_accepts_json_and_single_path() {
+        assert_eq!(
+            parse(&args(&["validate"])).unwrap(),
+            Command::Validate {
+                json: false,
+                path: None,
+            }
+        );
+        assert_eq!(
+            parse(&args(&["validate", "--json", "assets/scenes/a.scene.json"])).unwrap(),
+            Command::Validate {
+                json: true,
+                path: Some("assets/scenes/a.scene.json".to_string()),
+            }
+        );
+        assert!(parse(&args(&["validate", "--bogus"])).is_err());
+        assert!(parse(&args(&["validate", "a", "b"])).is_err());
     }
 
     #[test]

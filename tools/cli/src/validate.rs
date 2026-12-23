@@ -1,0 +1,557 @@
+//! `geese validate`：静态校验工程下的 `.scene.json` 与 `.material.json`。
+//!
+//! 规则从 `tools/cli/agent/src/geese-extension.ts` 的 `validateProjectAssets` 下沉到这里，
+//! 让 CI、daemon（后台完成任务的自验门槛）和 AI Agent 走同一套实现，避免两套校验分叉。
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+/// 一条校验问题。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ValidationIssue {
+    /// 相对工程根、以 `/` 分隔的路径。
+    pub file: String,
+    /// `error` 或 `warning`。
+    pub level: String,
+    pub message: String,
+}
+
+/// 校验报告；`ok` 仅在所有问题都不是 error 时为真。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ValidationReport {
+    pub ok: bool,
+    pub checked_files: Vec<String>,
+    pub issues: Vec<ValidationIssue>,
+}
+
+impl ValidationReport {
+    fn push(&mut self, file: &str, message: impl Into<String>) {
+        self.issues.push(ValidationIssue {
+            file: file.to_string(),
+            level: "error".to_string(),
+            message: message.into(),
+        });
+    }
+
+    fn finish(mut self) -> Self {
+        self.ok = self.issues.iter().all(|issue| issue.level != "error");
+        self
+    }
+}
+
+const VALID_OBJECT_TYPES: [&str; 4] = ["plane", "cube", "sphere", "cylinder"];
+const VALID_ALPHA_MODES: [&str; 3] = ["Opaque", "Mask", "Blend"];
+const MAX_WALK_DEPTH: usize = 8;
+
+/// 校验工程；`target` 给出时只校验那一个文件（相对工程根或绝对路径），省略则扫全部场景与材质。
+pub fn validate_project(root: &Path, target: Option<&str>) -> ValidationReport {
+    let mut report = ValidationReport {
+        ok: true,
+        checked_files: Vec::new(),
+        issues: Vec::new(),
+    };
+
+    let targets: Vec<PathBuf> = match target.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(target) => {
+            let full = if Path::new(target).is_absolute() {
+                PathBuf::from(target)
+            } else {
+                root.join(target)
+            };
+            if !full.exists() {
+                report.checked_files.push(target.to_string());
+                report.push(target, "文件不存在");
+                return report.finish();
+            }
+            vec![full]
+        }
+        None => {
+            let mut found = walk_files(
+                &root.join("assets/scenes"),
+                root,
+                &|name: &str| name.ends_with(".scene.json"),
+                0,
+            );
+            found.extend(walk_files(
+                &root.join("assets/materials"),
+                root,
+                &|name: &str| name.ends_with(".material.json"),
+                0,
+            ));
+            found
+        }
+    };
+
+    for full in targets {
+        let rel = to_posix_relative(root, &full);
+        report.checked_files.push(rel.clone());
+        if rel.ends_with(".material.json") {
+            validate_material(root, &full, &rel, &mut report);
+        } else {
+            validate_scene(root, &full, &rel, &mut report);
+        }
+    }
+
+    report.finish()
+}
+
+fn walk_files(
+    dir: &Path,
+    root: &Path,
+    predicate: &dyn Fn(&str) -> bool,
+    depth: usize,
+) -> Vec<PathBuf> {
+    let mut results = Vec::new();
+    if depth > MAX_WALK_DEPTH || !dir.is_dir() {
+        return results;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return results;
+    };
+    let mut entries: Vec<_> = entries.filter_map(Result::ok).collect();
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            results.extend(walk_files(&path, root, predicate, depth + 1));
+        } else if predicate(name) {
+            results.push(path);
+        }
+    }
+    results
+}
+
+fn to_posix_relative(root: &Path, full: &Path) -> String {
+    let rel = full.strip_prefix(root).unwrap_or(full);
+    rel.components()
+        .map(|part| part.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn is_vec_n(value: Option<&serde_json::Value>, n: usize) -> bool {
+    value
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.len() == n
+                && arr
+                    .iter()
+                    .all(|item| item.as_f64().map(|f| f.is_finite()).unwrap_or(false))
+        })
+        .unwrap_or(false)
+}
+
+fn has_class_definition(source: &str, class_name: &str) -> bool {
+    source.lines().any(|raw| {
+        let line = raw.trim_start();
+        let Some(rest) = line.strip_prefix("class ") else {
+            return false;
+        };
+        let name: String = rest
+            .trim_start()
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+        name == class_name
+    })
+}
+
+fn validate_script_bindings(
+    root: &Path,
+    rel_file: &str,
+    owner_label: &str,
+    scripts: Option<&serde_json::Value>,
+    report: &mut ValidationReport,
+) {
+    let Some(scripts) = scripts else { return };
+    let Some(entries) = scripts.as_array() else {
+        report.push(rel_file, format!("{owner_label}.script 必须是数组"));
+        return;
+    };
+    for (idx, entry) in entries.iter().enumerate() {
+        let label = format!("{owner_label}.script[{idx}]");
+        let Some(obj) = entry.as_object() else {
+            report.push(rel_file, format!("{label} 必须是对象"));
+            continue;
+        };
+        let script_path = obj.get("path").and_then(|v| v.as_str()).unwrap_or("");
+        if script_path.trim().is_empty() {
+            report.push(rel_file, format!("{label}.path 必须是非空字符串"));
+            continue;
+        }
+        let class_name = obj.get("class").and_then(|v| v.as_str()).unwrap_or("");
+        if class_name.trim().is_empty() {
+            report.push(rel_file, format!("{label}.class 必须是非空字符串"));
+            continue;
+        }
+        let resolved = if Path::new(script_path).is_absolute() {
+            PathBuf::from(script_path)
+        } else {
+            root.join(script_path)
+        };
+        if !resolved.is_file() {
+            report.push(
+                rel_file,
+                format!("{label} 引用的脚本文件不存在：{script_path}"),
+            );
+            continue;
+        }
+        if let Ok(source) = fs::read_to_string(&resolved) {
+            if !has_class_definition(&source, class_name.trim()) {
+                report.push(
+                    rel_file,
+                    format!(
+                        "{label} 在 {script_path} 中未找到类定义 `class {}`",
+                        class_name.trim()
+                    ),
+                );
+            }
+        }
+    }
+}
+
+fn validate_scene(root: &Path, full: &Path, rel_file: &str, report: &mut ValidationReport) {
+    let text = match fs::read_to_string(full) {
+        Ok(text) => text,
+        Err(err) => {
+            report.push(rel_file, format!("读取失败：{err}"));
+            return;
+        }
+    };
+    let data: serde_json::Value = match serde_json::from_str(&text) {
+        Ok(data) => data,
+        Err(err) => {
+            report.push(rel_file, format!("JSON 解析失败：{err}"));
+            return;
+        }
+    };
+    let Some(obj) = data.as_object() else {
+        report.push(rel_file, "场景根节点必须是 JSON 对象");
+        return;
+    };
+
+    let version_ok = obj
+        .get("version")
+        .and_then(|v| v.as_str())
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    if !version_ok {
+        report.push(rel_file, "缺少必填字符串字段 `version`");
+    }
+    let name_ok = obj
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    if !name_ok {
+        report.push(rel_file, "缺少必填字符串字段 `name`");
+    }
+
+    if let Some(objects) = obj.get("objects") {
+        match objects.as_array() {
+            None => report.push(rel_file, "`objects` 必须是数组"),
+            Some(objects) => {
+                for (idx, item) in objects.iter().enumerate() {
+                    let label = format!("objects[{idx}]");
+                    let Some(object) = item.as_object() else {
+                        report.push(rel_file, format!("{label} 必须是对象"));
+                        continue;
+                    };
+                    let object_type = object.get("object_type").and_then(|v| v.as_str());
+                    if !object_type
+                        .map(|t| VALID_OBJECT_TYPES.contains(&t))
+                        .unwrap_or(false)
+                    {
+                        let actual = object
+                            .get("object_type")
+                            .map(|v| v.to_string())
+                            .unwrap_or_else(|| "undefined".to_string());
+                        report.push(
+                            rel_file,
+                            format!(
+                                "{label}.object_type 无效（期望 plane/cube/sphere/cylinder，实际为 {actual}）"
+                            ),
+                        );
+                    }
+                    if !is_vec_n(object.get("position"), 3) {
+                        report.push(
+                            rel_file,
+                            format!("{label}.position 必须是长度为 3 的数值数组 [x, y, z]"),
+                        );
+                    }
+                    if object.get("scale").is_some() && !is_vec_n(object.get("scale"), 3) {
+                        report.push(
+                            rel_file,
+                            format!("{label}.scale 必须是长度为 3 的数值数组 [x, y, z]"),
+                        );
+                    }
+                    if object.get("color").is_some() && !is_vec_n(object.get("color"), 3) {
+                        report.push(
+                            rel_file,
+                            format!("{label}.color 必须是长度为 3 的数值数组 [r, g, b]"),
+                        );
+                    }
+                    validate_script_bindings(
+                        root,
+                        rel_file,
+                        &label,
+                        object.get("script"),
+                        report,
+                    );
+                }
+            }
+        }
+    }
+
+    if let Some(models) = obj.get("models") {
+        match models.as_array() {
+            None => report.push(rel_file, "`models` 必须是数组"),
+            Some(models) => {
+                let scene_dir = full.parent().unwrap_or(root);
+                for (idx, item) in models.iter().enumerate() {
+                    let label = format!("models[{idx}]");
+                    let Some(model) = item.as_object() else {
+                        report.push(rel_file, format!("{label} 必须是对象"));
+                        continue;
+                    };
+                    let id_ok = model
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .map(|s| !s.trim().is_empty())
+                        .unwrap_or(false);
+                    if !id_ok {
+                        report.push(rel_file, format!("{label}.id 必须是非空字符串"));
+                    }
+                    let model_path = model.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                    if model_path.trim().is_empty() {
+                        report.push(rel_file, format!("{label}.path 必须是非空字符串"));
+                    } else if !Path::new(model_path).is_absolute() {
+                        let from_root = root.join(model_path);
+                        let from_scene = scene_dir.join(model_path);
+                        if !from_root.exists() && !from_scene.exists() {
+                            report.push(
+                                rel_file,
+                                format!("{label}.path 引用的模型文件不存在：{model_path}"),
+                            );
+                        }
+                    } else if !Path::new(model_path).exists() {
+                        report.push(
+                            rel_file,
+                            format!("{label}.path 引用的模型文件不存在：{model_path}"),
+                        );
+                    }
+                    validate_script_bindings(root, rel_file, &label, model.get("script"), report);
+                }
+            }
+        }
+    }
+}
+
+fn validate_material(root: &Path, full: &Path, rel_file: &str, report: &mut ValidationReport) {
+    let text = match fs::read_to_string(full) {
+        Ok(text) => text,
+        Err(err) => {
+            report.push(rel_file, format!("读取失败：{err}"));
+            return;
+        }
+    };
+    let data: serde_json::Value = match serde_json::from_str(&text) {
+        Ok(data) => data,
+        Err(err) => {
+            report.push(rel_file, format!("JSON 解析失败：{err}"));
+            return;
+        }
+    };
+    let Some(obj) = data.as_object() else {
+        report.push(rel_file, "材质根节点必须是 JSON 对象");
+        return;
+    };
+    let name_ok = obj
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    if !name_ok {
+        report.push(rel_file, "缺少必填字符串字段 `name`");
+    }
+    if obj.get("base_color").is_some() && !is_vec_n(obj.get("base_color"), 4) {
+        report.push(
+            rel_file,
+            "`base_color` 必须是长度为 4 的数值数组 [r, g, b, a]",
+        );
+    }
+    if obj.get("emissive").is_some() && !is_vec_n(obj.get("emissive"), 3) {
+        report.push(rel_file, "`emissive` 必须是长度为 3 的数值数组 [r, g, b]");
+    }
+    if let Some(alpha) = obj.get("alpha") {
+        let mode = alpha.get("mode").and_then(|v| v.as_str());
+        if !mode.map(|m| VALID_ALPHA_MODES.contains(&m)).unwrap_or(false) {
+            report.push(rel_file, "`alpha.mode` 必须是 Opaque、Mask 或 Blend");
+        }
+    }
+    let _ = root;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp(tag: &str) -> PathBuf {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-artifacts")
+            .join(format!("geese-validate-{tag}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("config")).unwrap();
+        fs::create_dir_all(dir.join("assets/scenes")).unwrap();
+        fs::create_dir_all(dir.join("assets/materials")).unwrap();
+        fs::create_dir_all(dir.join("assets/models")).unwrap();
+        fs::create_dir_all(dir.join("scripts")).unwrap();
+        dir
+    }
+
+    fn base_scene() -> serde_json::Value {
+        serde_json::json!({
+            "version": "1.0",
+            "name": "demo",
+            "models": [{
+                "id": "box_1",
+                "path": "assets/models/box.glb",
+                "script": [{"path": "scripts/spin.py", "class": "Spin"}]
+            }],
+            "objects": [{
+                "object_type": "plane",
+                "position": [0.0, -1.0, 0.0],
+                "scale": [10.0, 1.0, 10.0],
+                "color": [0.35, 0.35, 0.38]
+            }]
+        })
+    }
+
+    fn write_base_project(root: &Path) {
+        fs::write(
+            root.join("assets/models/box.glb"),
+            "dummy",
+        )
+        .unwrap();
+        fs::write(
+            root.join("scripts/spin.py"),
+            "class Spin(behavior):\n    pass\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("assets/scenes/default.scene.json"),
+            serde_json::to_string_pretty(&base_scene()).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            root.join("assets/materials/default.material.json"),
+            r#"{"name":"default","base_color":[1,1,1,1],"alpha":{"mode":"Opaque"}}"#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn valid_project_passes() {
+        let root = tmp("ok");
+        write_base_project(&root);
+        let report = validate_project(&root, None);
+        assert!(report.ok, "{:?}", report.issues);
+        assert_eq!(report.checked_files.len(), 2);
+        assert!(report
+            .checked_files
+            .contains(&"assets/scenes/default.scene.json".to_string()));
+        assert!(report
+            .checked_files
+            .contains(&"assets/materials/default.material.json".to_string()));
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn scene_errors_are_reported_with_reference_rules() {
+        let root = tmp("scene-err");
+        write_base_project(&root);
+        let mut scene = base_scene();
+        scene["version"] = serde_json::json!("");
+        scene["objects"][0]["object_type"] = serde_json::json!("pyramid");
+        scene["objects"][0]["position"] = serde_json::json!([0, 1]);
+        scene["models"][0]["path"] = serde_json::json!("assets/models/missing.glb");
+        scene["models"][0]["script"][0]["class"] = serde_json::json!("Missing");
+        fs::write(
+            root.join("assets/scenes/default.scene.json"),
+            serde_json::to_string_pretty(&scene).unwrap(),
+        )
+        .unwrap();
+        let report = validate_project(&root, None);
+        assert!(!report.ok);
+        let joined: Vec<String> = report.issues.iter().map(|i| i.message.clone()).collect();
+        assert!(joined.iter().any(|m| m.contains("version")), "{joined:?}");
+        assert!(joined.iter().any(|m| m.contains("object_type")), "{joined:?}");
+        assert!(joined.iter().any(|m| m.contains("position")), "{joined:?}");
+        assert!(joined.iter().any(|m| m.contains("模型文件不存在")), "{joined:?}");
+        assert!(joined.iter().any(|m| m.contains("Missing")), "{joined:?}");
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn material_errors_and_invalid_json() {
+        let root = tmp("mat-err");
+        write_base_project(&root);
+        fs::write(
+            root.join("assets/materials/default.material.json"),
+            r#"{"name":"","base_color":[1,1,1],"emissive":"x","alpha":{"mode":"Solid"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("assets/materials/broken.material.json"),
+            "{ not json",
+        )
+        .unwrap();
+        let report = validate_project(&root, None);
+        assert!(!report.ok);
+        let joined: Vec<String> = report.issues.iter().map(|i| i.message.clone()).collect();
+        assert!(joined.iter().any(|m| m.contains("`name`")), "{joined:?}");
+        assert!(joined.iter().any(|m| m.contains("base_color")), "{joined:?}");
+        assert!(joined.iter().any(|m| m.contains("alpha.mode")), "{joined:?}");
+        assert!(joined.iter().any(|m| m.contains("JSON 解析失败")), "{joined:?}");
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn single_target_and_missing_target() {
+        let root = tmp("target");
+        write_base_project(&root);
+        let report = validate_project(&root, Some("assets/scenes/default.scene.json"));
+        assert!(report.ok);
+        assert_eq!(
+            report.checked_files,
+            vec!["assets/scenes/default.scene.json".to_string()]
+        );
+
+        let missing = validate_project(&root, Some("assets/scenes/nope.scene.json"));
+        assert!(!missing.ok);
+        assert!(missing.issues[0].message.contains("文件不存在"));
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn class_definition_detection_handles_arguments_and_indent() {
+        assert!(has_class_definition("class Spin(behavior):\n    pass", "Spin"));
+        assert!(has_class_definition("  class  Spin :\n", "Spin"));
+        assert!(!has_class_definition("class Spinner:\n", "Spin"));
+        assert!(!has_class_definition("# class Spin\n", "Spin"));
+    }
+}

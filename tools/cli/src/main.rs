@@ -4,17 +4,12 @@
 //! 不链接引擎；`geese build` 是显式调用 `cargo build` 构建运行时/编辑器，
 //! `run` / `reload` / 编辑器本身不会自动构建。
 
-mod binaries;
-mod build;
-mod cli;
-mod dev;
-mod project;
-
 use std::path::Path;
 use std::process::{Command as Process, Stdio};
 
-use cli::{Command, Editor};
-use project::CreateOutcome;
+use geese_cli::cli::{self, Command, Editor};
+use geese_cli::project::{self, CreateOutcome};
+use geese_cli::{binaries, build, dev, validate};
 
 fn main() {
     env_logger::init();
@@ -57,6 +52,7 @@ fn execute(command: Command) -> Result<i32, String> {
         Command::Build(options) => build(&cwd, &options),
         Command::BuildHelp => Ok(0),
         Command::Ai(args) => run_ai(&args, &cwd),
+        Command::Validate { json, path } => run_validate(&cwd, json, path),
         Command::Help => Ok(0),
     }
 }
@@ -121,8 +117,8 @@ fn create_proj(cwd: &Path) -> Result<i32, String> {
 
 fn open_editor(editor: Editor, cwd: &Path) -> Result<i32, String> {
     let root = project::require_root(cwd)?;
-    let binary = crate::binaries::Binary::Editor(editor);
-    let exe = crate::binaries::resolve(binary).map_err(|missing| missing.to_string())?;
+    let binary = binaries::Binary::Editor(editor);
+    let exe = binaries::resolve(binary).map_err(|missing| missing.to_string())?;
 
     println!("{}：{}（工作目录 {}）", editor.label(), exe.display(), root.display());
     let status = Process::new(&exe)
@@ -175,9 +171,34 @@ fn reload(cwd: &Path) -> Result<i32, String> {
     dev::run_foreground(&root, &launch)
 }
 
+fn run_validate(cwd: &Path, json: bool, path: Option<String>) -> Result<i32, String> {
+    let root = project::require_root(cwd)?;
+    let report = validate::validate_project(&root, path.as_deref());
+    if json {
+        let text = serde_json::to_string_pretty(&report)
+            .map_err(|e| format!("序列化校验报告失败：{e}"))?;
+        println!("{text}");
+    } else {
+        println!(
+            "校验结果：{}（共检查 {} 个文件）",
+            if report.ok { "通过" } else { "存在错误" },
+            report.checked_files.len()
+        );
+        for issue in &report.issues {
+            println!(
+                "- [{}] {}: {}",
+                issue.level.to_uppercase(),
+                issue.file,
+                issue.message
+            );
+        }
+    }
+    Ok(if report.ok { 0 } else { 1 })
+}
+
 fn run_ai(args: &[String], cwd: &Path) -> Result<i32, String> {
     let root = project::require_root(cwd)?;
-    let exe = crate::binaries::resolve(crate::binaries::Binary::Agent)
+    let exe = binaries::resolve(binaries::Binary::Agent)
         .map_err(|missing| missing.to_string())?;
 
     let mut command = Process::new(&exe);
