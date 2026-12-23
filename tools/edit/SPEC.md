@@ -48,8 +48,9 @@ references: [render-gpu-cache]
 `agent-panel` 是 egui 共享库组件，通过本机 TCP JSONL（协议类型在 `tools/agent_protocol`）连接每个工程一个的 `geese daemon`（见 `tools-cli`）：
 
 - 首次展开面板时读 `<工作目录>/.geese/daemon.json` 探测 daemon；不在线就用 `geese daemon start` 拉起（找不到 `geese` CLI 时报错提示先构建 `tools/cli`），完成 token 握手后订阅事件；非 git 工程显示「初始化 Git 仓库」按钮。
-- 面板提供历史任务列表（排队中/执行中/等待确认/验证中/待确认/已合并/已丢弃/失败）、聊天与流式文本、危险操作确认卡片（允许/拒绝）、diff 与改动文件、合并到当前分支/丢弃/继续对话调整/取消任务。
-- 三个编辑器都挂载了同一面板：`scene` 在工具栏「AI 助手」开关，`material` 在左侧「材质」标题行「AI 助手」开关，`animation` 在左侧「剪辑」标题行「AI 助手」开关；展开后在右侧显示可调宽度面板。面板内预览按钮与系统通知属二期。
+- 面板提供历史任务列表（排队中/执行中/等待确认/验证中/待确认/已合并/已丢弃/失败）、聊天与流式文本、危险操作确认卡片（允许/拒绝）、diff 与改动文件、合并到当前分支/丢弃/继续对话调整/取消任务；待确认任务可点「预览」在隔离 worktree 里单独起调试窗口（不顶掉主工作区窗口），并显示预览 pid。
+- 编辑器窗口不在前台时，任务进入待确认或失败会发系统通知（Windows PowerShell `NotifyIcon` 气泡 / macOS `osascript` / 其它 Unix `notify-send`，后台线程启动，失败静默忽略，不引入平台 crate）；手动取消不通知。
+- 三个编辑器都挂载了同一面板：`scene` 在工具栏「AI 助手」开关，`material` 在左侧「材质」标题行「AI 助手」开关，`animation` 在左侧「剪辑」标题行「AI 助手」开关；展开后在右侧显示可调宽度面板。
 
 ## 共用约定：上次打开的东西（`edit-prefs`）
 

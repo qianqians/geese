@@ -5,6 +5,7 @@
 //! 与 `geese daemon` 的连接/协议在 [`client`] 里，daemon 一侧的实现见 `tools/cli/src/daemon`。
 
 mod client;
+mod notify;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -44,6 +45,8 @@ pub struct AgentPanel {
     is_repo: Option<bool>,
     /// 顶部提示：`(文本, 是否错误)`。
     status: Option<(String, bool)>,
+    /// 上次看到各任务的状态（用于判断完成/失败迁移并触发系统通知）。
+    last_states: HashMap<String, TaskState>,
 }
 
 impl AgentPanel {
@@ -58,12 +61,14 @@ impl AgentPanel {
             diff: None,
             is_repo: None,
             status: None,
+            last_states: HashMap::new(),
         }
     }
 
     /// 画聊天面板（嵌入 SidePanel / 窗口内调用）。
     pub fn ui(&mut self, ui: &mut egui::Ui) {
-        self.poll_events();
+        let focused = ui.ctx().input(|input| input.focused);
+        self.poll_events(focused);
         if !self.client.is_connected() && !self.client.has_tried() {
             if let Err(error) = self.client.ensure_started() {
                 self.status = Some((error, true));
@@ -252,6 +257,11 @@ impl AgentPanel {
 
             ui.horizontal(|ui| match task.state {
                 TaskState::PendingReview => {
+                    if ui.button("预览").clicked() {
+                        requests.push(ClientRequest::PreviewTask {
+                            task_id: task.id.clone(),
+                        });
+                    }
                     if ui.button("合并到当前分支").clicked() {
                         requests.push(ClientRequest::MergeTask {
                             task_id: task.id.clone(),
@@ -272,6 +282,13 @@ impl AgentPanel {
                 }
                 _ => {}
             });
+            if let Some(pid) = task.preview_pid {
+                ui.label(
+                    RichText::new(format!("预览窗口运行中（pid {pid}）"))
+                        .small()
+                        .color(DIM),
+                );
+            }
 
             ui.add(
                 egui::TextEdit::multiline(&mut input)
@@ -339,22 +356,27 @@ impl AgentPanel {
         }
     }
 
-    fn poll_events(&mut self) {
+    fn poll_events(&mut self, focused: bool) {
         for event in self.client.poll() {
             match event {
-                ClientEvent::Event(event) => self.handle_event(event),
+                ClientEvent::Event(event) => self.handle_event(event, focused),
                 ClientEvent::Closed(message) => self.status = Some((message, true)),
             }
         }
     }
 
-    fn handle_event(&mut self, event: ServerEvent) {
+    fn handle_event(&mut self, event: ServerEvent, focused: bool) {
         match event {
             ServerEvent::HelloOk { .. } => {}
             ServerEvent::Error { message } => self.status = Some((message, true)),
             ServerEvent::Notice { message } => self.status = Some((message, false)),
             ServerEvent::Tasks { tasks } => {
                 self.tasks = tasks;
+                self.last_states = self
+                    .tasks
+                    .iter()
+                    .map(|task| (task.id.clone(), task.state))
+                    .collect();
                 if let Some(id) = &self.selected {
                     if !self.tasks.iter().any(|task| &task.id == id) {
                         self.selected = None;
@@ -362,6 +384,7 @@ impl AgentPanel {
                 }
             }
             ServerEvent::TaskUpdated { task } => {
+                let previous = self.last_states.insert(task.id.clone(), task.state);
                 self.streaming.remove(&task.id);
                 if let Some(existing) = self.tasks.iter_mut().find(|t| t.id == task.id) {
                     *existing = task.clone();
@@ -382,6 +405,11 @@ impl AgentPanel {
                             self.diff =
                                 Some((task.id.clone(), diff.clone(), task.changed_files.clone()));
                         }
+                    }
+                }
+                if !focused {
+                    if let Some((title, body)) = completion_notification(previous, &task) {
+                        notify::send(&title, &body);
                     }
                 }
             }
@@ -409,6 +437,36 @@ impl AgentPanel {
     }
 }
 
+/// 任务状态迁移到「待确认 / 失败」时生成系统通知内容；历史首次出现或状态未变不通知。
+fn completion_notification(
+    previous: Option<TaskState>,
+    task: &TaskRecord,
+) -> Option<(String, String)> {
+    if previous.is_none() || previous == Some(task.state) {
+        return None;
+    }
+    match task.state {
+        TaskState::PendingReview => Some((
+            "Geese 后台任务完成".to_string(),
+            format!("待确认：{}", task.title),
+        )),
+        TaskState::Failed => {
+            if task.error.as_deref() == Some("已取消") {
+                return None;
+            }
+            Some((
+                "Geese 后台任务失败".to_string(),
+                format!(
+                    "{}：{}",
+                    task.title,
+                    task.error.clone().unwrap_or_else(|| "未知错误".to_string())
+                ),
+            ))
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -425,6 +483,7 @@ mod tests {
             worktree: None,
             session_file: None,
             pi_pid: None,
+            preview_pid: None,
             changed_files: vec![],
             diff: None,
             verification: None,
@@ -440,20 +499,26 @@ mod tests {
     #[test]
     fn task_updates_upsert_select_and_track_diff() {
         let mut panel = AgentPanel::new(PathBuf::from("."));
-        panel.handle_event(ServerEvent::Tasks { tasks: vec![] });
+        panel.handle_event(ServerEvent::Tasks { tasks: vec![] }, true);
         let mut first = task("t1", TaskState::Queued);
-        panel.handle_event(ServerEvent::TaskUpdated {
-            task: first.clone(),
-        });
+        panel.handle_event(
+            ServerEvent::TaskUpdated {
+                task: first.clone(),
+            },
+            true,
+        );
         assert_eq!(panel.tasks.len(), 1);
         assert_eq!(panel.selected.as_deref(), Some("t1"));
 
         first.state = TaskState::PendingReview;
         first.diff = Some("diff --git a b".to_string());
         first.changed_files = vec!["assets/scenes/default.scene.json".to_string()];
-        panel.handle_event(ServerEvent::TaskUpdated {
-            task: first.clone(),
-        });
+        panel.handle_event(
+            ServerEvent::TaskUpdated {
+                task: first.clone(),
+            },
+            true,
+        );
         assert_eq!(panel.tasks.len(), 1, "同一任务更新不新增");
         assert_eq!(panel.tasks[0].state, TaskState::PendingReview);
         let (id, diff, files) = panel.diff.clone().unwrap();
@@ -465,24 +530,56 @@ mod tests {
     #[test]
     fn chat_delta_streams_until_task_update_and_git_status_tracked() {
         let mut panel = AgentPanel::new(PathBuf::from("."));
-        panel.handle_event(ServerEvent::GitStatus { is_repo: false });
+        panel.handle_event(ServerEvent::GitStatus { is_repo: false }, true);
         assert_eq!(panel.is_repo, Some(false));
-        panel.handle_event(ServerEvent::ChatDelta {
-            task_id: "t1".to_string(),
-            delta: "你".to_string(),
-        });
-        panel.handle_event(ServerEvent::ChatDelta {
-            task_id: "t1".to_string(),
-            delta: "好".to_string(),
-        });
+        panel.handle_event(
+            ServerEvent::ChatDelta {
+                task_id: "t1".to_string(),
+                delta: "你".to_string(),
+            },
+            true,
+        );
+        panel.handle_event(
+            ServerEvent::ChatDelta {
+                task_id: "t1".to_string(),
+                delta: "好".to_string(),
+            },
+            true,
+        );
         assert_eq!(panel.streaming.get("t1").map(String::as_str), Some("你好"));
-        panel.handle_event(ServerEvent::TaskUpdated {
-            task: task("t1", TaskState::Running),
-        });
+        panel.handle_event(
+            ServerEvent::TaskUpdated {
+                task: task("t1", TaskState::Running),
+            },
+            true,
+        );
         assert!(panel.streaming.get("t1").is_none());
-        panel.handle_event(ServerEvent::Error {
-            message: "出错了".to_string(),
-        });
+        panel.handle_event(
+            ServerEvent::Error {
+                message: "出错了".to_string(),
+            },
+            true,
+        );
         assert_eq!(panel.status, Some(("出错了".to_string(), true)));
     }
+    #[test]
+    fn completion_notification_only_on_review_or_failed_transitions() {
+        let mut t = task("t1", TaskState::PendingReview);
+        assert!(completion_notification(Some(TaskState::Verifying), &t).is_some());
+        assert!(completion_notification(None, &t).is_none(), "首次加载/新任务不通知");
+        assert!(
+            completion_notification(Some(TaskState::PendingReview), &t).is_none(),
+            "状态未变不重复通知"
+        );
+
+        t.state = TaskState::Failed;
+        t.error = Some("校验未通过".to_string());
+        assert!(completion_notification(Some(TaskState::Verifying), &t).is_some());
+        t.error = Some("已取消".to_string());
+        assert!(completion_notification(Some(TaskState::Running), &t).is_none(), "手动取消不通知");
+        t.state = TaskState::Running;
+        t.error = None;
+        assert!(completion_notification(Some(TaskState::Running), &t).is_none());
+    }
+
 }

@@ -7,6 +7,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
+use std::process::Child;
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 
@@ -64,6 +65,8 @@ pub struct Engine {
     queue: VecDeque<String>,
     active: Option<ActiveTask>,
     clients: HashMap<u64, Arc<Mutex<TcpStream>>>,
+    /// 各任务的隔离预览窗口（`preview_task` 拉起），合并/丢弃/续聊/关闭时清理。
+    previews: HashMap<String, Child>,
     input_tx: mpsc::Sender<CoreInput>,
 }
 
@@ -77,6 +80,10 @@ impl Engine {
             let mut changed = false;
             if task.pi_pid.is_some() {
                 task.pi_pid = None;
+                changed = true;
+            }
+            if task.preview_pid.is_some() {
+                task.preview_pid = None;
                 changed = true;
             }
             match task.state {
@@ -103,6 +110,7 @@ impl Engine {
             queue,
             active: None,
             clients: HashMap::new(),
+            previews: HashMap::new(),
             input_tx,
         }
     }
@@ -249,6 +257,103 @@ impl Engine {
             if let Some(mut process) = active.pi.take() {
                 process.kill();
             }
+        }
+    }
+
+    /// 结束某任务的隔离预览窗口并清掉任务记录里的 `preview_pid`。
+    fn stop_preview(&mut self, task_id: &str) {
+        let had_child = self
+            .previews
+            .remove(task_id)
+            .map(|mut child| {
+                let _ = child.kill();
+                let _ = child.wait();
+            })
+            .is_some();
+        let had_pid = self
+            .task_snapshot(task_id)
+            .map(|task| task.preview_pid.is_some())
+            .unwrap_or(false);
+        if had_child || had_pid {
+            if let Some(updated) = self.update_task(task_id, |task| {
+                task.preview_pid = None;
+            }) {
+                self.emit_task(updated);
+            }
+        }
+    }
+
+    fn handle_preview_task(&mut self, conn_id: u64, task_id: &str) {
+        let Some(task) = self.task_snapshot(task_id) else {
+            self.emit_error(conn_id, format!("任务不存在：{task_id}"));
+            return;
+        };
+        let Some(worktree_rel) = task.worktree.clone() else {
+            self.emit_error(conn_id, "该任务还没有隔离工作区，无法预览");
+            return;
+        };
+        let worktree = self.root.join(&worktree_rel);
+        if !worktree.is_dir() {
+            self.emit_error(conn_id, "隔离工作区不存在（可能已被清理），无法预览");
+            return;
+        }
+
+        // 已有存活预览窗口时直接提示（重复点击不叠加窗口）；已退出的先清掉。
+        let mut stale_exited = false;
+        if let Some(child) = self.previews.get_mut(task_id) {
+            match child.try_wait() {
+                Ok(None) => {
+                    let pid = child.id();
+                    self.notice(format!("预览窗口已在运行（pid {pid}，任务 {task_id}）"));
+                    return;
+                }
+                _ => stale_exited = true,
+            }
+        }
+        if stale_exited {
+            self.previews.remove(task_id);
+            if let Some(updated) = self.update_task(task_id, |task| {
+                task.preview_pid = None;
+            }) {
+                self.emit_task(updated);
+            }
+        }
+
+        let (program, args) = match verify::preview_command(&worktree, &self.config) {
+            Ok(command) => command,
+            Err(error) => {
+                self.emit_error(conn_id, format!("准备预览失败：{error}"));
+                return;
+            }
+        };
+        let mut command = std::process::Command::new(&program);
+        command
+            .args(&args)
+            .current_dir(&worktree)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            // 不要给后台拉起的预览进程弹一个多余的控制台黑框；窗口本身照常显示。
+            command.creation_flags(0x0800_0000);
+        }
+        match command.spawn() {
+            Ok(child) => {
+                let pid = child.id();
+                self.previews.insert(task_id.to_string(), child);
+                if let Some(updated) = self.update_task(task_id, |task| {
+                    task.preview_pid = Some(pid);
+                }) {
+                    self.emit_task(updated);
+                }
+                self.notice(format!("预览窗口已启动（pid {pid}，任务 {task_id}）"));
+            }
+            Err(error) => self.emit_error(
+                conn_id,
+                format!("启动预览窗口失败：{error}（程序 {}）", program.display()),
+            ),
         }
     }
 
@@ -422,6 +527,7 @@ impl Engine {
                 self.handle_continue_task(conn_id, &task_id, &message)
             }
             ClientRequest::CancelTask { task_id } => self.handle_cancel_task(conn_id, &task_id),
+            ClientRequest::PreviewTask { task_id } => self.handle_preview_task(conn_id, &task_id),
             ClientRequest::ConfirmDecision { request_id, allow } => {
                 self.handle_confirm_decision(conn_id, &request_id, allow)
             }
@@ -482,6 +588,7 @@ impl Engine {
             worktree: None,
             session_file: None,
             pi_pid: None,
+            preview_pid: None,
             changed_files: Vec::new(),
             diff: None,
             verification: None,
@@ -540,6 +647,8 @@ impl Engine {
             self.emit_error(conn_id, "隔离工作区不存在（可能已被清理），无法继续");
             return;
         }
+        // 继续调整会改动 worktree，先关掉旧的隔离预览窗口。
+        self.stop_preview(task_id);
         let session_dir = self.root.join(SESSIONS_DIR);
 
         let reuse = self
@@ -760,6 +869,7 @@ impl Engine {
                 if is_active {
                     self.stop_active();
                 }
+                self.stop_preview(task_id);
                 let worktree = task
                     .worktree
                     .as_ref()
@@ -817,6 +927,7 @@ impl Engine {
         if is_active {
             self.stop_active();
         }
+        self.stop_preview(task_id);
         if let Some(branch) = task.branch.clone() {
             let worktree = task
                 .worktree
@@ -1146,6 +1257,15 @@ impl Engine {
             }
             self.notice(format!("任务 {task_id} 验证未通过，已失败"));
             self.pump();
+        }
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        for (_, mut child) in self.previews.drain() {
+            let _ = child.kill();
+            let _ = child.wait();
         }
     }
 }
@@ -1588,6 +1708,7 @@ async function handlePrompt(message) {
             worktree: None,
             session_file: None,
             pi_pid: Some(999_999),
+            preview_pid: None,
             changed_files: vec![],
             diff: None,
             verification: None,
@@ -1679,6 +1800,77 @@ async function handlePrompt(message) {
             |t| t.id == id && t.state == TaskState::Discarded,
             Duration::from_secs(10),
         );
+        drop(tx);
+        drop(handle);
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn preview_task_opens_isolated_window_and_cleans_up() {
+        if !node_available() {
+            eprintln!("跳过：没有 node");
+            return;
+        }
+        let tag = "preview";
+        let root = setup_project(tag);
+        let config = test_config(tag);
+        let (tx, handle) = spawn_engine(&root, config);
+        tx.send(CoreInput::Request {
+            conn_id: 0,
+            request: ClientRequest::CreateTask {
+                message: "改场景".to_string(),
+            },
+        })
+        .unwrap();
+        let review = wait_task(
+            &root,
+            |t| t.state == TaskState::PendingReview,
+            Duration::from_secs(20),
+        );
+        let id = review.id.clone();
+        assert_eq!(review.preview_pid, None);
+
+        tx.send(CoreInput::Request {
+            conn_id: 0,
+            request: ClientRequest::PreviewTask { task_id: id.clone() },
+        })
+        .unwrap();
+        let task = wait_task(
+            &root,
+            |t| t.id == id && t.preview_pid.is_some(),
+            Duration::from_secs(10),
+        );
+        let pid = task.preview_pid.unwrap();
+        assert!(crate::dev::is_alive(pid), "预览进程应存活（pid {pid}）");
+
+        // 重复请求复用存活窗口，不叠第二个进程。
+        tx.send(CoreInput::Request {
+            conn_id: 0,
+            request: ClientRequest::PreviewTask { task_id: id.clone() },
+        })
+        .unwrap();
+        thread::sleep(Duration::from_millis(250));
+        let again = wait_task(&root, |t| t.id == id, Duration::from_secs(5));
+        assert_eq!(again.preview_pid, Some(pid));
+
+        // 丢弃任务：预览窗口应被结束、preview_pid 清空。
+        tx.send(CoreInput::Request {
+            conn_id: 0,
+            request: ClientRequest::DiscardTask { task_id: id.clone() },
+        })
+        .unwrap();
+        let discarded = wait_task(
+            &root,
+            |t| t.id == id && t.state == TaskState::Discarded,
+            Duration::from_secs(10),
+        );
+        assert_eq!(discarded.preview_pid, None);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && crate::dev::is_alive(pid) {
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!crate::dev::is_alive(pid), "丢弃任务后预览进程应退出");
+
         drop(tx);
         drop(handle);
         fs::remove_dir_all(&root).ok();

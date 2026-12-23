@@ -91,17 +91,16 @@ references: [tools-edit]
 
 每个工程一个本机常驻守护进程，把对话式开发任务排队交给 Pi 在隔离 git worktree 里执行，并把结果交回编辑器面板：
 
-- **生命周期**：`geese daemon start`（缺省）在工程不在线时以独立进程后台拉起 `geese daemon serve --workdir <工程根>`（Windows `DETACHED_PROCESS | CREATE_NO_WINDOW`），等 `daemon.json` 出现即返回；已在运行则复用。`stop` 先结束任务记录里的 `pi_pid`，再终止 daemon 并删除记录；`status` 只报告是否在运行。关闭编辑器不影响运行，只有 `stop` 才停。
+- **生命周期**：`geese daemon start`（缺省）在工程不在线时以独立进程后台拉起 `geese daemon serve --workdir <工程根>`（Windows `DETACHED_PROCESS | CREATE_NO_WINDOW`），等 `daemon.json` 出现即返回；已在运行则复用。`stop` 先结束任务记录里的 `pi_pid` 与 `preview_pid`，再终止 daemon 并删除记录；`status` 只报告是否在运行。关闭编辑器不影响运行，只有 `stop` 才停。
 - **发现与鉴权**：`<工程>/.geese/daemon.json` 记录 `{ pid, port, token, started_at }`；daemon 只监听 `127.0.0.1` 随机端口，连接第一条消息必须是带正确 token 的 `hello`，否则回 `error` 并断开。
-- **协议**：本机 TCP + LF 分隔 JSON（JSONL），类型与编解码在共享 crate `tools/agent_protocol`。请求：`hello/list_tasks/create_task/continue_task/cancel_task/get_diff/merge_task/discard_task/confirm_decision/init_git/ping`；事件：`hello_ok/tasks/task_updated/chat_delta/confirm_request/confirm_resolved/diff/git_status/error/notice`。
+- **协议**：本机 TCP + LF 分隔 JSON（JSONL），类型与编解码在共享 crate `tools/agent_protocol`。请求：`hello/list_tasks/create_task/continue_task/cancel_task/preview_task/get_diff/merge_task/discard_task/confirm_decision/init_git/ping`；事件：`hello_ok/tasks/task_updated/chat_delta/confirm_request/confirm_resolved/diff/git_status/error/notice`。
 - **任务与隔离**：任务记录落在 `<工程>/.geese/tasks/<id>.json`；同一工程一次只占一个执行槽位（有待确认任务时新任务排队）。启动任务基于当前 `HEAD` 建分支 `geese/<id>` 与 worktree `<工程>/.geese/workspaces/<id>`，主工作区不被触碰。非 git 工程先回 `git_status: false` 与错误，面板一键 `init_git`（`git init` + 首次提交，只补 `.gitignore` 缺失的 `.geese/`）。
 - **Pi 桥**：每个任务 spawn `geese-agent --mode rpc --session-dir <工程>/.geese/sessions [--session <file>]`，cwd 为 worktree、`GEESE_CLI_BIN` 指向当前 `geese`；daemon 解析 `message_update`/`message_end`/`tool_execution_*`/`extension_ui_request`/`agent_end`/`response` 事件写入任务对话与状态。`extension_ui_request(confirm)` 转 `confirm_request` 给面板并暂停任务，`confirm_decision` 回来后回 `extension_ui_response`。
 - **完成门槛**：`agent_end` 后在 worktree 里跑 `validate` 校验，并按 `geese run` 的规则在 worktree 里启动预览进程，存活到阈值（缺省 3s，`GEESE_DAEMON_PREVIEW_WAIT_MS` 可调）即算通过，随后结束预览进程；不碰主工作区调试窗口记录。失败把错误摘要回喂同一 Pi 会话修复（上限 `GEESE_DAEMON_MAX_REPAIR`，缺省 3 轮），仍失败置 `failed`。通过后 daemon 提交 worktree 剩余改动、记录 diff 与改动文件，置 `pending_review`。
 - **交付**：`merge_task` 要求主工作区仍在任务发起时的分支且工作区干净，`git merge --no-ff`；冲突时中止合并且不改主工作区，任务留在 `pending_review`；成功后删 worktree 与分支并置 `merged`。`discard_task` 删 worktree/分支并置 `discarded`。`continue_task` 复用同 worktree/分支与同一 Pi 会话（待确认期间保留子进程；daemon 重启后用 `--session` 重新拉起），追加 prompt 后重新走自验。
-- **重启恢复**：启动读任务记录；`queued` 继续排队；`running`/`verifying`/`waiting_confirm` 置 `failed(interrupted)` 可续聊恢复；`pending_review` 保持。
+- **隔离预览**：`preview_task` 在任务的隔离 worktree 里按 `geese run` 规则（与自验同一套解析，调试开关环境变量同样生效）单独拉起调试窗口，不碰主工作区 `.geese/dev.json` 或窗口；同一任务已有存活窗口时只提示不叠窗，已退出的重新拉起；合并/丢弃/续聊前结束该窗口并清空任务记录里的 `preview_pid`，`daemon stop` 与引擎析构也清理。
+- **重启恢复**：启动读任务记录；`queued` 继续排队；`running`/`verifying`/`waiting_confirm` 置 `failed(interrupted)` 可续聊恢复；`pending_review` 保持；旧 `pi_pid`/`preview_pid` 清空。
 - **调试开关**：`GEESE_DAEMON_PI_BIN` 可替换 Pi 后端（`.js/.mjs/.cjs` 用 `node <脚本>` 启动，便于无 bun 的测试环境用剧本化假 Pi 跑全流程）。
-
-面板内「预览」按钮与系统通知属二期，未实现。
 
 ## 内置 AI Agent（`tools/cli/agent`）
 
