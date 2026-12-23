@@ -6,6 +6,7 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
+use agent_panel::AgentPanel;
 use camera::{Camera, CameraMode};
 use cgmath::Point3;
 use edit_prefs::Prefs;
@@ -72,12 +73,16 @@ pub struct SceneApp {
     prompted_text: Option<String>,
     pub lights: Vec<Light>,
     pub ambient: [f32; 3],
+    /// 内嵌的 AI 后台开发聊天面板（首次展开时才连接/拉起 daemon）。
+    agent: AgentPanel,
+    show_agent: bool,
 }
 
 impl SceneApp {
     pub fn new(workdir: PathBuf) -> Self {
         let prefs = Prefs::load_in(&workdir, PREFS_APP);
         let aspect = 16.0 / 9.0;
+        let agent = AgentPanel::new(workdir.clone());
         Self {
             groups: models::scan_models(&workdir),
             doc: SceneDoc::blank(),
@@ -101,6 +106,8 @@ impl SceneApp {
             prefs,
             lights: default_lights(),
             ambient: [0.12, 0.12, 0.15],
+            agent,
+            show_agent: false,
             workdir,
         }
     }
@@ -421,6 +428,13 @@ impl SceneApp {
             .default_width(420.0)
             .width_range(240.0..=1000.0)
             .show(ctx, |ui| self.json_ui(ui));
+        if self.show_agent {
+            egui::SidePanel::right("scene_agent")
+                .resizable(true)
+                .default_width(360.0)
+                .width_range(280.0..=760.0)
+                .show(ctx, |ui| self.agent.ui(ui));
+        }
         egui::CentralPanel::default()
             .frame(egui::Frame::none())
             .show(ctx, |ui| self.preview_ui(ui));
@@ -445,6 +459,9 @@ impl SceneApp {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.button("保存").clicked() {
                     action = Some(Action::Save);
+                }
+                if ui.button("AI 助手").clicked() {
+                    self.show_agent = !self.show_agent;
                 }
                 if ui.button("打开…").clicked() {
                     action = Some(Action::Open);

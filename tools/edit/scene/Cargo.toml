@@ -28,3 +28,4 @@ camera = { path = "../../../crates/camera" }
 math = { path = "../../../crates/math" }
 scene = { path = "../../../crates/scene" }
 edit-prefs = { path = "../prefs" }
+agent-panel = { path = "../agent-panel" }

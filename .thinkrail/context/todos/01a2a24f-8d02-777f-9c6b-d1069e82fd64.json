@@ -1,0 +1,215 @@
+{
+  "version": 6,
+  "todos": [],
+  "groups": [
+    {
+      "id": "g_09c98fc12d49",
+      "title": "实现 Pi 后台对话开发工作流一期",
+      "todos": [
+        {
+          "id": "t_50d554713e07",
+          "title": "新建 tools/agent_protocol 协议 crate（任务/事件/请求类型 + 单测）",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-12-23T10:14:45.977Z",
+          "updatedAt": "2026-12-23T10:17:38.575Z",
+          "note": "serde JSONL 协议类型，daemon 与面板共用",
+          "summary": "新建 `tools/agent_protocol` crate，定义 daemon 与面板共用的 JSONL 协议类型：任务状态/记录、确认请求、`ClientRequest`、`ServerEvent`、`DaemonInfo` 与编解码函数，并带 6 个单测（往返、标签名、CRLF/空行、缺省字段兼容、标题摘要）。",
+          "verification": "cd tools/agent_protocol && cargo test → 6 passed",
+          "commitSubject": "新增 agent-protocol 协议 crate",
+          "artifacts": [
+            {
+              "kind": "commit",
+              "sha": "066ea3557d1ddf1e7e9014ba37c75d973ead7a4c",
+              "label": "新建 tools/agent_protocol 协议 crate（任务/事件/请求类型 + 单测）"
+            }
+          ]
+        },
+        {
+          "id": "t_d58313b01960",
+          "title": "在 geese CLI 实现 validate 子命令并单测校验规则",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-12-23T10:14:45.977Z",
+          "updatedAt": "2026-12-23T10:23:47.248Z",
+          "note": "承接 TS geese_validate_scene 规则：scene/material 结构与引用",
+          "summary": "在 `tools/cli` 新增 `validate.rs` 并接入 `geese validate [--json] [路径]`：规则从 TS 的 `validateProjectAssets` 下沉（scene 的 version/name/objects/models/script 与引用、material 的 name/base_color/emissive/alpha.mode、Python 类定义），支持单文件或全量校验，输出 JSON/文本，errors 时退出码 1。同时把 CLI 拆出 `lib.rs` 供测试直接调用。",
+          "verification": "cd tools/cli && cargo test → 37 passed（含 validate 5 项 + cli 解析）",
+          "commitSubject": "geese CLI 新增 validate 子命令",
+          "artifacts": [
+            {
+              "kind": "commit",
+              "sha": "81fafa7d422d51b0387aadf04bfdaecd84225e19",
+              "label": "在 geese CLI 实现 validate 子命令并单测校验规则"
+            }
+          ]
+        },
+        {
+          "id": "t_8c61e26969a5",
+          "title": "在 goose CLI 实现 daemon 子命令与核心（队列/持久化/git worktree/合并丢弃/TCP 服务）",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-12-23T10:14:45.977Z",
+          "updatedAt": "2026-12-23T10:34:18.882Z",
+          "note": "每工程一个守护进程，.geese/daemon.json 发现，TCP JSONL+token",
+          "summary": "在 `tools/cli` 实现 `geese daemon [start|stop|status]` 与内部 `serve --workdir`：`daemon.json` 发现/鉴权、每工程一个独立守护进程、TCP JSONL 服务端与握手、任务队列与持久化 `.geese/tasks/<id>.json`、git 仓库判定与一键初始化、worktree 隔离/提交/diff/合并（冲突中止不改主工作区）/丢弃、重启恢复（running/verifying/waiting_confirm → failed(interrupted)，queued 继续）。`is_repo` 判定要求工程根自身是仓库（避免把上级仓库当工程仓库）。",
+          "verification": "cd tools/cli && cargo test → 48 passed（含 daemon mod/info/task 持久化、git worktree/合并/冲突、假 Pi RPC 全流程 4 项引擎测试）",
+          "commitSubject": "实现 geese daemon 守护进程与任务隔离",
+          "artifacts": [
+            {
+              "kind": "change",
+              "path": "tools/cli/src/daemon/engine.rs"
+            },
+            {
+              "kind": "change",
+              "path": "tools/cli/src/daemon/git.rs"
+            },
+            {
+              "kind": "change",
+              "path": "tools/cli/src/daemon/mod.rs"
+            },
+            {
+              "kind": "change",
+              "path": "tools/cli/src/daemon/pi.rs"
+            },
+            {
+              "kind": "change",
+              "path": "tools/cli/src/daemon/verify.rs"
+            }
+          ]
+        },
+        {
+          "id": "t_7ec2496e6c8f",
+          "title": "实现 daemon 的 Pi RPC 桥、危险操作确认、verifying 自验与恢复",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-12-23T10:14:45.977Z",
+          "updatedAt": "2026-12-23T10:34:16.896Z",
+          "note": "spawn geese-agent --mode rpc；extension_ui_request→面板；validate+预览就绪",
+          "summary": "daemon 的 Pi RPC 桥与自验链路完成：每任务 spawn `geese-agent --mode rpc --session-dir .geese/sessions`（cwd=worktree，注入 GEESE_CLI_BIN），解析 `message_update/message_end/tool_execution_*/extension_ui_request/agent_end/response` 并落到任务对话与状态；confirm 请求阻断任务等待面板 `ConfirmDecision` 再回 `extension_ui_response`；`agent_end` 后跑 validate + 隔离工作区预览就绪检查，失败自动回喂修复至上限，通过后 daemon 自动提交 worktree 改动、记录 diff 并进入 pending_review；支持同任务续聊复用会话/`--session` 重新拉起，以及守护进程重启恢复。",
+          "verification": "cd tools/cli && cargo test daemon::engine -- --test-threads=1 → 4 passed（happy path 合并、确认+修复循环、验证失败后继续修复、重启恢复）",
+          "commitSubject": "实现 daemon 的 Pi RPC 桥与自验门槛"
+        },
+        {
+          "id": "t_8cb590cbdc17",
+          "title": "更新 geese-agent 扩展：危险操作规则 R1–R9 与 validate 调用下沉",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-12-23T10:14:45.977Z",
+          "updatedAt": "2026-12-23T10:35:10.315Z",
+          "note": "tool_call 钩子规则表 + 单测",
+          "summary": "在 `geese-extension.ts` 加入 `tool_call` 危险操作闸门：规则 R1–R9（路径越界/越权外联直接拒绝；删除、构建/依赖、进程控制、白名单外命令需 `ctx.ui.confirm` 确认；只读白名单、Geese 专属工具、工作区内文件工具放行），导出 `classifyToolCall`/`classifyBashCommand`；`geese_validate_scene` 改为优先调用 `geese validate --json`、CLI 不可用才回退本地实现。测试文件补充规则正反样本与钩子确认/拒绝用例。注意：本机没有 bun/tsc，TS 测试与 geese-agent 二进制未能重新构建运行。",
+          "verification": "not verified（环境无 bun/tsc，无法运行 bun test 或重新编译 geese-agent；Rust 侧 daemon 用假 Pi RPC 覆盖了同等流程）",
+          "commitSubject": "geese-agent 加入危险操作确认规则并下沉 validate 调用"
+        },
+        {
+          "id": "t_096265448ade",
+          "title": "新建 tools/edit/agent-panel 聊天面板与 daemon 客户端，并挂载到 scene 编辑器",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-12-23T10:14:45.977Z",
+          "updatedAt": "2026-12-23T10:38:06.286Z",
+          "note": "egui 0.29；任务列表、确认卡片、diff、合并/丢弃/续聊、git init",
+          "summary": "新建 `tools/edit/agent-panel` 共享库 crate（daemon 客户端发现/拉起/握手/轮询 + egui 0.29 聊天面板）：历史任务列表、聊天流式显示、危险操作允许/拒绝卡片、diff 查看、合并/丢弃/继续对话调整/取消/初始化 git；并在 `tools/edit/scene` 工具栏加入「AI 助手」开关挂载面板。面板带 2 个状态处理单测，scene 编辑器编译通过。",
+          "verification": "- cd tools/edit/agent-panel && cargo test → 2 passed\n- cd tools/edit/scene && cargo build → success",
+          "commitSubject": "新增 agent-panel 聊天面板并挂载到场景编辑器"
+        },
+        {
+          "id": "t_aeefb8c17a7e",
+          "title": "用假 Pi RPC 剧本补齐 daemon 全流程单测与文档/规范同步",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-12-23T10:14:45.977Z",
+          "updatedAt": "2026-12-23T10:41:29.090Z",
+          "note": "daemon 状态机/确认/自验/重启恢复测试；更新 tools/cli/SPEC.md、tools/edit/SPEC.md",
+          "summary": "补齐 daemon 全流程测试与规范同步：新增 TCP 服务端 token 鉴权/握手/Ping/InitGit 测试与「拒绝确认不改文件」引擎测试；更新 `tools/cli/SPEC.md`（validate、daemon 契约、危险操作闸门、validate 下沉）与 `tools/edit/SPEC.md`（agent-panel 组件与 scene 挂载/二期范围）。未验证项：本机无 bun/tsc，`geese-extension.ts` 改动与新增 bun 测试未运行、`geese-agent.exe` 未重新编译（需在有 bun 环境执行 `cd tools/cli/agent && bun install && bun run build`）。",
+          "verification": "- cd tools/cli && cargo test → 54 passed\n- cd tools/edit/agent-panel && cargo test → 2 passed\n- cd tools/agent_protocol && cargo test → 6 passed\n- cd tools/edit/scene && cargo build → success\n- cd tools/cli && cargo build → success\n- TS 测试与 geese-agent 重编译 → not verified（无 bun/tsc）",
+          "commitSubject": "补齐 daemon 测试并同步工具链规范文档",
+          "artifacts": [
+            {
+              "kind": "change",
+              "path": "tools/cli/SPEC.md"
+            },
+            {
+              "kind": "change",
+              "path": "tools/edit/SPEC.md"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "g_5985abf675e5",
+      "title": "二期：材质与动画编辑器接入 AI 面板",
+      "todos": [
+        {
+          "id": "t_f0c6e2de7d58",
+          "title": "材质编辑器接入 agent-panel（工具栏开关 + 右侧面板）",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-12-23T11:17:28.841Z",
+          "updatedAt": "2026-12-23T11:18:32.480Z",
+          "note": "material-editor 挂 AgentPanel，默认折叠，按钮「AI 助手」切换",
+          "summary": "材质编辑器新增 `agent-panel` 依赖与 `AgentPanel` 状态，在左侧「材质」标题行加入「AI 助手」小按钮切换右侧可调宽度的聊天面板（默认折叠，首次展开才连接/拉起 daemon）。",
+          "verification": "cd tools/edit/material && cargo build → 随后在步骤 3 统一验证（本步修改与动画一起构建）",
+          "commitSubject": "材质编辑器接入 AI 后台开发面板",
+          "artifacts": [
+            {
+              "kind": "change",
+              "path": "tools/edit/animation/Cargo.toml"
+            },
+            {
+              "kind": "change",
+              "path": "tools/edit/animation/src/app.rs"
+            },
+            {
+              "kind": "change",
+              "path": "tools/edit/material/Cargo.toml"
+            },
+            {
+              "kind": "change",
+              "path": "tools/edit/material/src/app.rs"
+            }
+          ]
+        },
+        {
+          "id": "t_eda12b3f1d62",
+          "title": "动画预览编辑器接入 agent-panel",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-12-23T11:17:28.843Z",
+          "updatedAt": "2026-12-23T11:17:40.112Z",
+          "note": "animation-preview 挂 AgentPanel，左侧「AI 助手」切换，右侧面板显示",
+          "summary": "动画预览编辑器新增 `agent-panel` 依赖与状态，在左侧「剪辑」标题行加入「AI 助手」按钮，展开时在右侧显示可调宽度的聊天面板（默认折叠）。",
+          "verification": "cd tools/edit/animation && cargo build → 在编译验证步骤统一报告",
+          "commitSubject": "动画预览编辑器接入 AI 后台开发面板"
+        },
+        {
+          "id": "t_5228affb4791",
+          "title": "编译并验证材质/动画编辑器接入结果",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-12-23T11:17:28.844Z",
+          "updatedAt": "2026-12-23T11:21:03.957Z",
+          "note": "cargo build material & animation；cargo test agent-panel 回归",
+          "summary": "材质编辑器与动画预览编辑器均编译通过；`agent-panel` 回归测试通过。编译告警只来自既有 `render`/`camera` crate，没有来自本次接入代码。",
+          "verification": "- cd tools/edit/material && cargo build → success\n- cd tools/edit/animation && cargo build → success\n- cd tools/edit/agent-panel && cargo test → 2 passed",
+          "commitSubject": "验证材质与动画编辑器接入构建"
+        },
+        {
+          "id": "t_f1110b92e39a",
+          "title": "更新 tools/edit/SPEC.md 的接入范围说明",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-12-23T11:17:28.845Z",
+          "updatedAt": "2026-12-23T11:21:03.959Z",
+          "note": "三个编辑器均已挂载；面板内预览按钮与系统通知仍未做",
+          "summary": "更新 `tools/edit/SPEC.md` 的 AI 面板接入范围：三个编辑器都通过「AI 助手」开关挂载同一面板（scene 工具栏、material 左侧材质标题、animation 左侧剪辑标题），右侧可调宽度；面板内预览按钮与系统通知仍属二期。",
+          "verification": "not verified（纯文档改动）",
+          "commitSubject": "更新编辑器规范中的 AI 面板接入范围"
+        }
+      ]
+    }
+  ],
+  "summary": "## Summary\n\n按已确认的设计落地「Pi 后台对话式开发工作流」一、二期（材质/动画编辑器接入）：开发者在编辑器聊天面板下需求，本机每工程一个 Rust 守护进程（`geese daemon`）把任务排队，交给 Pi（`geese-agent --mode rpc`）在隔离 git worktree 后台开发，经过 `geese validate` + 预览进程就绪自验后，把 diff 交回面板确认，可合并、丢弃或续聊调整。主工作区在确认合并前完全不被触碰。三个编辑器（scene / material / animation）现在都挂载了同一聊天面板。\n\n## Changes\n\n- 新增协议 crate `tools/agent_protocol`（JSONL 类型 + 编解码）。\n- `tools/cli` 新增 `validate` 子命令（校验规则从 TS agent 下沉到 Rust，agent 工具改为优先调用 CLI），以及 `daemon [start|stop|status]` / 内部 `serve --workdir`：daemon.json 发现与 token 鉴权、TCP JSONL 服务端、任务队列与 `.geese/tasks/<id>.json` 持久化、git worktree 隔离/合并/冲突中止/丢弃、Pi RPC 桥与事件翻译、confirm 请求阻断等待面板决定、自验（校验 + worktree 预览存活阈值）与自动修复轮次、续聊复用会话（重启用 `--session`）、重启恢复（running/verifying/waiting_confirm → failed(interrupted)，queued 继续）。\n- 验证通过后 daemon 会把 worktree 中未提交改动自动提交到隔离分支（Pi 已提交则 no-op），diff 相对发起时 HEAD 计算。\n- `geese-agent` 扩展新增 `tool_call` 危险操作闸门（规则 R1–R9：越界路径/越权外联直接拒绝，删除/构建/进程控制/白名单外命令走 `ctx.ui.confirm`，只读白名单与专属/工作区内工具放行），并补充 bun 测试用例；测试发现并修复了 `taskkill /F` 被误判为越界路径的问题。`geese-agent.exe` 已用 bun 重新编译。\n- 新增共享面板 crate `tools/edit/agent-panel`（daemon 客户端发现/拉起/握手/轮询 + egui 0.29 聊天面板）：历史任务列表、聊天流式显示、确认卡片、diff、合并/丢弃/续聊/取消、初始化 git。\n- 面板挂载范围：`scene` 工具栏「AI 助手」开关、`material` 左侧「材质」标题行「AI 助手」开关、`animation` 左侧「剪辑」标题行「AI 助手」开关，展开后在右侧显示可调宽度面板。\n- 同步更新 `tools/cli/SPEC.md` 与 `tools/edit/SPEC.md`。\n- 剩余二期项（未做）：面板内「预览」按钮、编辑器不在前台时的系统通知。\n- 环境：通过 npm 全局安装 bun 1.5.0；`bun install` 生成的 `bun.lock` 已删除以保持仓库沿用 `package-lock.json`。\n\n## Testing\n\n- `cd tools/agent_protocol && cargo test` → 6 passed\n- `cd tools/cli && cargo test` → 54 passed（含 validate 规则、git worktree/合并/冲突、假 Pi RPC 全流程：happy path 合并、确认+修复循环、拒绝确认、验证失败续聊修复、重启恢复、TCP 鉴权/InitGit）\n- `cd tools/edit/agent-panel && cargo test` → 2 passed\n- `cd tools/edit/scene && cargo build` → success\n- `cd tools/edit/material && cargo build` → success\n- `cd tools/edit/animation && cargo build` → success\n- `cd tools/cli && cargo build` → success\n- `cd tools/cli/agent && bun test` → 9 passed（62 expect）\n- `cd tools/cli/agent && bun run build` → success（`dist/geese-agent.exe` 更新为约 173 MB）\n- `geese-agent.exe --mode rpc` 冒烟：`get_state` 返回 success，`--session-dir` 生效且 stderr 为空"
+}

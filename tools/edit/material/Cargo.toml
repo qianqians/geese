@@ -25,3 +25,4 @@ render = { path = "../../../crates/render" }
 material = { path = "../../../crates/material" }
 camera = { path = "../../../crates/camera" }
 edit-prefs = { path = "../prefs" }
+agent-panel = { path = "../agent-panel" }

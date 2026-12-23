@@ -9,7 +9,7 @@ use std::process::{Command as Process, Stdio};
 
 use geese_cli::cli::{self, Command, Editor};
 use geese_cli::project::{self, CreateOutcome};
-use geese_cli::{binaries, build, dev, validate};
+use geese_cli::{binaries, build, daemon, dev, validate};
 
 fn main() {
     env_logger::init();
@@ -53,6 +53,8 @@ fn execute(command: Command) -> Result<i32, String> {
         Command::BuildHelp => Ok(0),
         Command::Ai(args) => run_ai(&args, &cwd),
         Command::Validate { json, path } => run_validate(&cwd, json, path),
+        Command::Daemon(action) => daemon::run(&cwd, action),
+        Command::DaemonServe(dir) => daemon::serve(&dir),
         Command::Help => Ok(0),
     }
 }

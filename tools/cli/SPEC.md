@@ -23,6 +23,8 @@ references: [tools-edit]
 | `geese reload` | 杀掉 `.geese/dev.json` 记录的调试窗口，再按记录的 argv 前台重拉 | 记录损坏时当作没有记录 |
 | `geese build [--release] [game\|editors\|all]` | 在各自 crate 目录里 `cargo build`（见「`build` 子命令」）；某步失败立即停止并返回 cargo 的退出码 | 找不到仓库根 / 目录 / 工程 Cargo 入口 |
 | `geese ai [参数...]` | 把工程根作为工作目录前台启动内置 `geese-agent`（无参进入交互式 TUI，带参数原样透传），退出码跟随子进程 | 不在工程内 / 找不到二进制 |
+| `geese validate [--json] [路径]` | 静态校验工程下 `.scene.json` / `.material.json`（JSON 语法、核心字段、引用与 Python 类定义）；省略路径校验全部；有 error 退出码 1 | 不在工程内 / 参数错误 |
+| `geese daemon [start\|stop\|status]` | 管理本工程的后台开发守护进程（见「守护进程」）；缺省 `start` | 不在工程内 / 启动超时 |
 | `geese help` / 无参数 | 打印用法，码 0 | — |
 
 参数错误（未知子命令、多余参数）→ 用法 + 码 2。`run` 不接受参数：不再区分 `run scene`。
@@ -81,14 +83,35 @@ references: [tools-edit]
 
 启动 `geese ai` 时会把 `GEESE_CLI_BIN` 环境变量指向当前 `geese` 可执行文件，并将所在目录前置到 `PATH`，供 Agent 内部专属工具直接调用 `geese reload`。
 
+## `validate` 子命令
+
+`geese validate [--json] [路径]` 校验工程下的 `.scene.json` 与 `.material.json`：JSON 语法、核心字段（scene 的 `version`/`name`/`objects`/`models`，material 的 `name`/`base_color`/`emissive`/`alpha.mode`）、模型文件与 Python behavior 脚本存在性及 `class <Class>` 定义。省略路径时扫 `assets/scenes` 与 `assets/materials`（跳过隐藏目录与符号链接，深度上限 8）；给路径时只校验该文件。`--json` 输出 `{ ok, checked_files, issues: [{ file, level, message }] }`；存在 error 时退出码 1。agent 的 `geese_validate_scene` 优先调本子命令，CLI 不可用时回退内置实现。
+
+## 守护进程（`daemon`）
+
+每个工程一个本机常驻守护进程，把对话式开发任务排队交给 Pi 在隔离 git worktree 里执行，并把结果交回编辑器面板：
+
+- **生命周期**：`geese daemon start`（缺省）在工程不在线时以独立进程后台拉起 `geese daemon serve --workdir <工程根>`（Windows `DETACHED_PROCESS | CREATE_NO_WINDOW`），等 `daemon.json` 出现即返回；已在运行则复用。`stop` 先结束任务记录里的 `pi_pid`，再终止 daemon 并删除记录；`status` 只报告是否在运行。关闭编辑器不影响运行，只有 `stop` 才停。
+- **发现与鉴权**：`<工程>/.geese/daemon.json` 记录 `{ pid, port, token, started_at }`；daemon 只监听 `127.0.0.1` 随机端口，连接第一条消息必须是带正确 token 的 `hello`，否则回 `error` 并断开。
+- **协议**：本机 TCP + LF 分隔 JSON（JSONL），类型与编解码在共享 crate `tools/agent_protocol`。请求：`hello/list_tasks/create_task/continue_task/cancel_task/get_diff/merge_task/discard_task/confirm_decision/init_git/ping`；事件：`hello_ok/tasks/task_updated/chat_delta/confirm_request/confirm_resolved/diff/git_status/error/notice`。
+- **任务与隔离**：任务记录落在 `<工程>/.geese/tasks/<id>.json`；同一工程一次只占一个执行槽位（有待确认任务时新任务排队）。启动任务基于当前 `HEAD` 建分支 `geese/<id>` 与 worktree `<工程>/.geese/workspaces/<id>`，主工作区不被触碰。非 git 工程先回 `git_status: false` 与错误，面板一键 `init_git`（`git init` + 首次提交，只补 `.gitignore` 缺失的 `.geese/`）。
+- **Pi 桥**：每个任务 spawn `geese-agent --mode rpc --session-dir <工程>/.geese/sessions [--session <file>]`，cwd 为 worktree、`GEESE_CLI_BIN` 指向当前 `geese`；daemon 解析 `message_update`/`message_end`/`tool_execution_*`/`extension_ui_request`/`agent_end`/`response` 事件写入任务对话与状态。`extension_ui_request(confirm)` 转 `confirm_request` 给面板并暂停任务，`confirm_decision` 回来后回 `extension_ui_response`。
+- **完成门槛**：`agent_end` 后在 worktree 里跑 `validate` 校验，并按 `geese run` 的规则在 worktree 里启动预览进程，存活到阈值（缺省 3s，`GEESE_DAEMON_PREVIEW_WAIT_MS` 可调）即算通过，随后结束预览进程；不碰主工作区调试窗口记录。失败把错误摘要回喂同一 Pi 会话修复（上限 `GEESE_DAEMON_MAX_REPAIR`，缺省 3 轮），仍失败置 `failed`。通过后 daemon 提交 worktree 剩余改动、记录 diff 与改动文件，置 `pending_review`。
+- **交付**：`merge_task` 要求主工作区仍在任务发起时的分支且工作区干净，`git merge --no-ff`；冲突时中止合并且不改主工作区，任务留在 `pending_review`；成功后删 worktree 与分支并置 `merged`。`discard_task` 删 worktree/分支并置 `discarded`。`continue_task` 复用同 worktree/分支与同一 Pi 会话（待确认期间保留子进程；daemon 重启后用 `--session` 重新拉起），追加 prompt 后重新走自验。
+- **重启恢复**：启动读任务记录；`queued` 继续排队；`running`/`verifying`/`waiting_confirm` 置 `failed(interrupted)` 可续聊恢复；`pending_review` 保持。
+- **调试开关**：`GEESE_DAEMON_PI_BIN` 可替换 Pi 后端（`.js/.mjs/.cjs` 用 `node <脚本>` 启动，便于无 bun 的测试环境用剧本化假 Pi 跑全流程）。
+
+面板内「预览」按钮与系统通知属二期，未实现。
+
 ## 内置 AI Agent（`tools/cli/agent`）
 
 `tools/cli/agent` 是基于 `@mariozechner/pi-coding-agent` 的 TypeScript 工程，使用 `bun build --compile` 打包为单文件二进制 `geese-agent`：
 - **系统提示词扩展**：自动注入 Geese 工程结构规范、`.scene.json` 场景格式与坐标系（右手系 Y 朝上）、`.material.json` 材质字段、Python `behavior` 脚本生命周期与错误非零退出策略。
 - **内置专属工具**：
   - `geese_project_info`：汇总工程配置、各类资产列表以及 `.geese/dev.json` 调试窗口运行状态。
-  - `geese_validate_scene`：静态校验 `.scene.json` 与 `.material.json` 结构及引用的模型/脚本是否存在。
+  - `geese_validate_scene`：静态校验 `.scene.json` 与 `.material.json` 结构及引用的模型/脚本是否存在；优先调用 `geese validate --json`，不可用时回退内置实现。
   - `geese_reload`：后台触发 `geese reload` 并轮询 `.geese/dev.json` 确认新 PID 后立即返回，不阻塞 Agent 对话。
+- **危险操作闸门**：`tool_call` 钩子按规则 R1–R9 判定——越界路径/写入 `.git` 或 `.geese`、提权与 `git push`/改 remote/网络命令直接拒绝；删除/破坏、构建/依赖、进程控制、白名单之外的 bash 命令通过 `ctx.ui.confirm` 请求确认（RPC 模式下走 `extension_ui_request`，由 daemon 转面板）；只读白名单命令、Geese 专属工具、worktree 内文件工具放行。每个决定只对当次调用生效。
 
 进程存活与终止走系统命令（Windows `tasklist` / `taskkill /T /F`，类 Unix `kill -0` / `-TERM` / `-KILL`），不为这点功能引入平台 crate。
 

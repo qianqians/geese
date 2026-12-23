@@ -32,6 +32,7 @@ references: [render-gpu-cache]
 | `material/` | `material-editor` | 编辑工作目录下的 `assets/materials/*.material.json`，球体实时预览 |
 | `scene/` | `edit-scene`（bin `scene`） | 编辑工作目录下的 `assets/scenes/*.scene.json`：左栏拖模型、中间预览、右栏改 JSON |
 | `animation/` | `animation-preview` | 加载 glTF/GLB，播放/拖动它的骨骼动画剪辑，看蒙皮网格 |
+| `agent-panel/` | `agent-panel`（lib） | 共用 AI 后台开发聊天面板：连接本机 `geese daemon`，展示任务/确认卡片/diff 并触发合并、丢弃、续聊 |
 
 ## 工作目录（`--workdir`）
 
@@ -41,6 +42,14 @@ references: [render-gpu-cache]
 - 工作目录在本次运行内**不可切换**，换目录就是重启带另一个参数（UI 里没有切换入口）。
 - 工具的**运行数据全部落在工作目录内**，不写 `%APPDATA%` 或任何用户级配置目录：记录在 `<工作目录>/.data/<app>.json`。
 - 创建 `.data` 时顺手保证 `<工作目录>/.gitignore` 含 `.data/`——工作目录很可能本身就是 git 仓库。文件不存在则创建，已存在则**只在缺失时追加一行，从不覆盖**原有忽略规则。
+
+## AI 后台开发面板（`agent-panel`）
+
+`agent-panel` 是 egui 共享库组件，通过本机 TCP JSONL（协议类型在 `tools/agent_protocol`）连接每个工程一个的 `geese daemon`（见 `tools-cli`）：
+
+- 首次展开面板时读 `<工作目录>/.geese/daemon.json` 探测 daemon；不在线就用 `geese daemon start` 拉起（找不到 `geese` CLI 时报错提示先构建 `tools/cli`），完成 token 握手后订阅事件；非 git 工程显示「初始化 Git 仓库」按钮。
+- 面板提供历史任务列表（排队中/执行中/等待确认/验证中/待确认/已合并/已丢弃/失败）、聊天与流式文本、危险操作确认卡片（允许/拒绝）、diff 与改动文件、合并到当前分支/丢弃/继续对话调整/取消任务。
+- 三个编辑器都挂载了同一面板：`scene` 在工具栏「AI 助手」开关，`material` 在左侧「材质」标题行「AI 助手」开关，`animation` 在左侧「剪辑」标题行「AI 助手」开关；展开后在右侧显示可调宽度面板。面板内预览按钮与系统通知属二期。
 
 ## 共用约定：上次打开的东西（`edit-prefs`）
 

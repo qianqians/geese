@@ -2,6 +2,16 @@
 //!
 //! 纯逻辑，不碰文件系统与进程，便于单测。
 
+use std::path::PathBuf;
+
+/// `daemon` 子命令的动作。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DaemonAction {
+    Start,
+    Stop,
+    Status,
+}
+
 /// 可用的编辑器工具。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Editor {
@@ -75,6 +85,10 @@ pub enum Command {
     Ai(Vec<String>),
     /// `validate [--json] [路径]`
     Validate { json: bool, path: Option<String> },
+    /// `daemon [start|stop|status]`
+    Daemon(DaemonAction),
+    /// 内部：`daemon serve --workdir <目录>`（由 `start` 拉起 / 手动调试）
+    DaemonServe(PathBuf),
     /// 无参数 / `help` / `--help` / `-h`
     Help,
 }
@@ -169,7 +183,36 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         }
         "ai" => Ok(Command::Ai(rest.to_vec())),
         "validate" => parse_validate(rest),
+        "daemon" => parse_daemon(rest),
         other => Err(format!("未知子命令：{other}")),
+    }
+}
+
+/// 解析 `daemon` 的参数：`[start|stop|status]`，或内部命令 `serve --workdir <目录>`。
+fn parse_daemon(rest: &[String]) -> Result<Command, String> {
+    let action = |name: &str, args: &[String], action: DaemonAction| -> Result<Command, String> {
+        if args.is_empty() {
+            Ok(Command::Daemon(action))
+        } else {
+            Err(format!("`daemon {name}` 不接受参数：{}", args.join(" ")))
+        }
+    };
+    match rest.first().map(String::as_str) {
+        None => Ok(Command::Daemon(DaemonAction::Start)),
+        Some("start") => action("start", &rest[1..], DaemonAction::Start),
+        Some("stop") => action("stop", &rest[1..], DaemonAction::Stop),
+        Some("status") => action("status", &rest[1..], DaemonAction::Status),
+        Some("serve") => {
+            let tail = &rest[1..];
+            if tail.len() == 2 && tail[0] == "--workdir" {
+                Ok(Command::DaemonServe(PathBuf::from(&tail[1])))
+            } else {
+                Err("`daemon serve` 用法：geese daemon serve --workdir <工程根>".to_string())
+            }
+        }
+        Some(other) => Err(format!(
+            "未知的 daemon 子命令：{other}（可用：start / stop / status）"
+        )),
     }
 }
 
@@ -288,6 +331,33 @@ mod tests {
         );
         assert!(parse(&args(&["validate", "--bogus"])).is_err());
         assert!(parse(&args(&["validate", "a", "b"])).is_err());
+    }
+
+    #[test]
+    fn daemon_subcommands_parse_and_reject_extra() {
+        assert_eq!(
+            parse(&args(&["daemon"])).unwrap(),
+            Command::Daemon(DaemonAction::Start)
+        );
+        assert_eq!(
+            parse(&args(&["daemon", "start"])).unwrap(),
+            Command::Daemon(DaemonAction::Start)
+        );
+        assert_eq!(
+            parse(&args(&["daemon", "stop"])).unwrap(),
+            Command::Daemon(DaemonAction::Stop)
+        );
+        assert_eq!(
+            parse(&args(&["daemon", "status"])).unwrap(),
+            Command::Daemon(DaemonAction::Status)
+        );
+        assert_eq!(
+            parse(&args(&["daemon", "serve", "--workdir", "C:/proj"])).unwrap(),
+            Command::DaemonServe(PathBuf::from("C:/proj"))
+        );
+        assert!(parse(&args(&["daemon", "bogus"])).is_err());
+        assert!(parse(&args(&["daemon", "stop", "now"])).is_err());
+        assert!(parse(&args(&["daemon", "serve"])).is_err());
     }
 
     #[test]

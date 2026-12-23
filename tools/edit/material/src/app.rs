@@ -9,6 +9,7 @@
 
 use std::path::PathBuf;
 
+use agent_panel::AgentPanel;
 use camera::{Camera, CameraMode};
 use cgmath::Point3;
 use edit_prefs::Prefs;
@@ -36,6 +37,9 @@ pub struct EditorApp {
     prefs: Prefs,
     pub lights: Vec<Light>,
     pub ambient: [f32; 3],
+    /// 内嵌的 AI 后台开发聊天面板（首次展开时才连接/拉起 daemon）。
+    agent: AgentPanel,
+    show_agent: bool,
 }
 
 impl EditorApp {
@@ -56,6 +60,7 @@ impl EditorApp {
             1.0,
         );
 
+        let agent = AgentPanel::new(workdir.clone());
         let mut app = Self {
             store: None,
             workdir,
@@ -71,6 +76,8 @@ impl EditorApp {
                 Light::point([-2.0, 0.5, 1.5], [1.0, 0.7, 0.5], 6.0, 20.0),
             ],
             ambient: [0.08, 0.08, 0.1],
+            agent,
+            show_agent: false,
         };
         app.open_project();
         app
@@ -127,7 +134,14 @@ impl EditorApp {
             egui::SidePanel::left("materials")
                 .default_width(220.0)
                 .show(ctx, |ui| {
-                    ui.heading("材质");
+                    ui.horizontal(|ui| {
+                        ui.heading("材质");
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("AI 助手").clicked() {
+                                app.show_agent = !app.show_agent;
+                            }
+                        });
+                    });
                     ui.label(
                         egui::RichText::new(app.workdir.display().to_string())
                             .weak()
@@ -193,6 +207,13 @@ impl EditorApp {
                         }
                     }
                 });
+            if app.show_agent {
+                egui::SidePanel::right("material_agent")
+                    .resizable(true)
+                    .default_width(360.0)
+                    .width_range(280.0..=760.0)
+                    .show(ctx, |ui| app.agent.ui(ui));
+            }
             self.dirty |= params_changed;
         }
 

@@ -8,6 +8,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use agent_panel::AgentPanel;
 use camera::{Camera, CameraMode};
 use cgmath::Point3;
 use edit_prefs::Prefs;
@@ -55,11 +56,15 @@ pub struct PreviewApp {
     last_frame: Instant,
     pub lights: Vec<Light>,
     pub ambient: [f32; 3],
+    /// 内嵌的 AI 后台开发聊天面板（首次展开时才连接/拉起 daemon）。
+    agent: AgentPanel,
+    show_agent: bool,
 }
 
 impl PreviewApp {
     pub fn new(workdir: PathBuf) -> Self {
         let prefs = Prefs::load_in(&workdir, PREFS_APP);
+        let agent = AgentPanel::new(workdir.clone());
 
         Self {
             model: None,
@@ -90,6 +95,8 @@ impl PreviewApp {
                 Light::point([-2.0, 0.5, 1.5], [1.0, 0.7, 0.5], 6.0, 20.0),
             ],
             ambient: [0.12, 0.12, 0.15],
+            agent,
+            show_agent: false,
         }
     }
 
@@ -193,6 +200,13 @@ impl PreviewApp {
             egui::SidePanel::left("preview_left")
                 .default_width(260.0)
                 .show(ctx, |ui| app.side_panel(ui, &mut actions));
+            if app.show_agent {
+                egui::SidePanel::right("animation_agent")
+                    .resizable(true)
+                    .default_width(360.0)
+                    .width_range(280.0..=760.0)
+                    .show(ctx, |ui| app.agent.ui(ui));
+            }
             // 中央不画背景，让 main.rs 渲染的 3D 画面透出来。
             egui::CentralPanel::default()
                 .frame(egui::Frame::none())
@@ -483,7 +497,14 @@ impl PreviewApp {
     }
 
     fn side_panel(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
-        ui.heading("剪辑");
+        ui.horizontal(|ui| {
+            ui.heading("剪辑");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("AI 助手").clicked() {
+                    self.show_agent = !self.show_agent;
+                }
+            });
+        });
         ui.add_space(4.0);
         self.clip_section(ui, actions);
 

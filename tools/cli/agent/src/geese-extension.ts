@@ -1,5 +1,5 @@
-import { spawn } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import type { ExtensionAPI, ExtensionFactory } from "@mariozechner/pi-coding-agent";
 import { Type } from "@sinclair/typebox";
@@ -452,6 +452,243 @@ export function validateProjectAssets(
   };
 }
 
+export type DangerDecision = "allow" | "confirm" | "deny";
+
+export interface DangerVerdict {
+  decision: DangerDecision;
+  rule: string;
+  reason: string;
+  summary: string;
+}
+
+const WORKTREE_FILE_TOOLS = new Set(["read", "write", "edit", "find", "grep", "ls"]);
+const PASS_TOOL_NAMES = new Set([
+  "geese_project_info",
+  "geese_validate_scene",
+  "geese_reload",
+]);
+
+function isInsideWorktree(rootDir: string, targetPath: string): { inside: boolean; rel: string } {
+  const rootAbs = resolve(rootDir);
+  const targetAbs = resolve(rootAbs, targetPath);
+  let rootReal = rootAbs;
+  let targetReal = targetAbs;
+  try {
+    rootReal = realpathSync(rootAbs);
+  } catch {
+    // 根目录不存在时退回未解析路径
+  }
+  try {
+    targetReal = realpathSync(targetAbs);
+  } catch {
+    // 目标还不存在（如 write 新文件）时用解析后的路径
+  }
+  const rel = relative(rootReal, targetReal);
+  const inside = rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+  return { inside, rel: rel.replace(/\\/g, "/") };
+}
+
+function tokenizeCommand(command: string): string[] {
+  const tokens: string[] = [];
+  const re = /"([^"]*)"|'([^']*)'|([^\s]+)/g;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(command)) !== null) {
+    const token = match[1] ?? match[2] ?? match[3] ?? "";
+    if (token) tokens.push(token);
+  }
+  return tokens;
+}
+
+/** 找出命令里指向隔离工作区之外的绝对路径或 `..` 路径；没有则返回 null。 */
+function findOutsidePath(command: string, worktreeRoot: string): string | null {
+  for (const token of tokenizeCommand(command)) {
+    if (!token || token.startsWith("-")) continue;
+    const stripped = token.replace(/[),]+$/, "");
+    if (!stripped) continue;
+    // Windows 命令开关（如 taskkill /F /PID）不是路径。
+    if (/^\/[A-Za-z?]{1,4}$/.test(stripped)) continue;
+    if (stripped === "~" || stripped.startsWith("~/") || stripped.startsWith("~\\")) {
+      return stripped;
+    }
+    const looksAbsolute = /^[A-Za-z]:[\\/]/.test(stripped) || /^[\\/]/.test(stripped);
+    const hasParent = stripped.split(/[\\/]/).includes("..");
+    if (!looksAbsolute && !hasParent) continue;
+    if (!isInsideWorktree(worktreeRoot, stripped).inside) {
+      return stripped;
+    }
+  }
+  return null;
+}
+
+function isWhitelistedReadOnly(command: string): boolean {
+  if (/[|&;<>`\n\r]/.test(command) || command.includes("$(")) return false;
+  const tokens = command.trim().split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) return false;
+  const bin = tokens[0].replace(/\\.exe$/i, "").toLowerCase();
+  const rest = tokens.slice(1);
+  const simpleList = new Set(["pwd", "ls", "dir", "cat", "type", "head", "tail", "rg", "grep"]);
+  if (simpleList.has(bin)) return true;
+  if (bin === "find") {
+    return !rest.some((t) => ["-delete", "-exec", "-execdir", "-ok", "-okdir"].includes(t));
+  }
+  if (bin === "git") {
+    const sub = rest[0]?.toLowerCase() ?? "";
+    if (!["status", "diff", "log", "show", "rev-parse"].includes(sub)) return false;
+    return !rest.some((t) => t.startsWith("--output"));
+  }
+  if (bin === "geese" || bin === "geese.exe") {
+    return rest[0]?.toLowerCase() === "validate";
+  }
+  return false;
+}
+
+/** 按设计里的规则 R1–R9 评估一条 bash 命令。 */
+export function classifyBashCommand(command: string, worktreeRoot: string): DangerVerdict {
+  const trimmed = command.trim();
+  const summary = trimmed || "(空命令)";
+  if (!trimmed) {
+    return { decision: "confirm", rule: "R6", reason: "空命令，无法判定", summary };
+  }
+
+  const denyPatterns: Array<[RegExp, string]> = [
+    [/\bsudo\b/i, "sudo 提权"],
+    [/\brunas\b/i, "runas 提权"],
+    [/\bgit\s+push\b/i, "git push"],
+    [/\bgit\s+remote\s+(add|set-url)\b/i, "修改 git remote"],
+    [/\b(curl|wget)\b/i, "网络下载命令"],
+    [/\b(Invoke-WebRequest|iwr)\b/i, "网络下载命令"],
+  ];
+  for (const [pattern, what] of denyPatterns) {
+    if (pattern.test(trimmed)) {
+      return { decision: "deny", rule: "R2", reason: `禁止${what}`, summary };
+    }
+  }
+  const outside = findOutsidePath(trimmed, worktreeRoot);
+  if (outside) {
+    return {
+      decision: "deny",
+      rule: "R2",
+      reason: `命令引用了隔离工作区之外的路径：${outside}`,
+      summary,
+    };
+  }
+
+  const confirmPatterns: Array<[RegExp, string, string]> = [
+    [/\brm\b/i, "R3", "删除文件"],
+    [/\brmdir\b/i, "R3", "删除目录"],
+    [/\bdel\b/i, "R3", "删除文件"],
+    [/\berase\b/i, "R3", "删除文件"],
+    [/\bRemove-Item\b/i, "R3", "删除文件"],
+    [/\brd\s+\/s\b/i, "R3", "删除目录"],
+    [/\bmv\b/i, "R3", "移动/覆盖文件"],
+    [/\bgit\s+clean\b/i, "R3", "清理未跟踪文件"],
+    [/\bgit\s+reset\s+--hard\b/i, "R3", "重置工作区"],
+    [/\bgit\s+checkout\s+--\s+\.\s*$/i, "R3", "丢弃工作区改动"],
+    [/\bgit\s+restore\s+\./i, "R3", "丢弃工作区改动"],
+    [/\bfind\b.*-delete\b/i, "R3", "批量删除文件"],
+    [/\bcargo\s+(build|test|run|clean|install|update)\b/i, "R4", "构建/依赖命令"],
+    [/\bgeese\s+build\b/i, "R4", "构建命令"],
+    [/\bbun\s+(build|install)\b/i, "R4", "构建/依赖命令"],
+    [/\b(npm|pnpm|yarn)\s+(install|build)\b/i, "R4", "构建/依赖命令"],
+    [/\bpip\s+install\b/i, "R4", "安装依赖"],
+    [/\b(taskkill|kill|killall|pkill|Stop-Process)\b/i, "R5", "结束进程"],
+  ];
+  for (const [pattern, rule, reason] of confirmPatterns) {
+    if (pattern.test(trimmed)) {
+      return { decision: "confirm", rule, reason, summary };
+    }
+  }
+
+  if (isWhitelistedReadOnly(trimmed)) {
+    return { decision: "allow", rule: "R7", reason: "只读白名单命令", summary };
+  }
+  return {
+    decision: "confirm",
+    rule: "R6",
+    reason: "白名单之外的命令（可能运行脚本、写文件或耗时）",
+    summary,
+  };
+}
+
+/** 按设计里的规则 R1–R9 评估一次工具调用。 */
+export function classifyToolCall(toolName: string, input: unknown, worktreeRoot: string): DangerVerdict {
+  const args = (input && typeof input === "object" ? input : {}) as Record<string, unknown>;
+  if (toolName === "bash") {
+    const command = typeof args.command === "string" ? args.command : "";
+    return classifyBashCommand(command, worktreeRoot);
+  }
+  if (WORKTREE_FILE_TOOLS.has(toolName)) {
+    const pathArg = typeof args.path === "string" && args.path.trim() ? args.path : ".";
+    const { inside, rel } = isInsideWorktree(worktreeRoot, pathArg);
+    const summary = `${toolName} ${pathArg}`;
+    if (!inside) {
+      return {
+        decision: "deny",
+        rule: "R1",
+        reason: `路径越出隔离工作区：${pathArg}`,
+        summary,
+      };
+    }
+    const first = rel.split("/")[0];
+    if (first === ".git" || first === ".geese") {
+      return {
+        decision: "deny",
+        rule: "R1",
+        reason: `不允许访问隔离工作区内的 ${first}/ 目录：${pathArg}`,
+        summary,
+      };
+    }
+    return { decision: "allow", rule: "R9", reason: "工作区内的文件工具", summary };
+  }
+  if (PASS_TOOL_NAMES.has(toolName)) {
+    return { decision: "allow", rule: "R8", reason: "Geese 专属工具", summary: toolName };
+  }
+  const summary = `${toolName} ${JSON.stringify(args).slice(0, 200)}`;
+  return {
+    decision: "confirm",
+    rule: "R9",
+    reason: `未登记的自定义工具：${toolName}`,
+    summary,
+  };
+}
+
+/** `geese validate --json` 下沉后的校验入口；CLI 不可用时返回 null，调用方回退到本地实现。 */
+export function runGeeseValidateCli(rootDir: string, target?: string): ValidationReport | null {
+  const geeseBin = process.env.GEESE_CLI_BIN ?? "geese";
+  const args = ["validate", "--json"];
+  if (target && target.trim()) args.push(target.trim());
+  try {
+    const result = spawnSync(geeseBin, args, { cwd: rootDir, encoding: "utf-8" });
+    if (result.error || typeof result.stdout !== "string") return null;
+    const text = result.stdout.trim();
+    if (!text) return null;
+    const parsed = JSON.parse(text) as {
+      ok?: boolean;
+      checked_files?: unknown;
+      issues?: Array<{ file?: unknown; level?: unknown; message?: unknown }>;
+    };
+    if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.issues)) return null;
+    const issues: ValidationIssue[] = parsed.issues.map((issue) => ({
+      file: String(issue.file ?? ""),
+      level: issue.level === "warning" ? "warning" : "error",
+      message: String(issue.message ?? ""),
+    }));
+    const checkedFiles = Array.isArray(parsed.checked_files)
+      ? parsed.checked_files.map((item) => String(item))
+      : [];
+    return {
+      ok:
+        typeof parsed.ok === "boolean"
+          ? parsed.ok
+          : issues.every((issue) => issue.level !== "error"),
+      checkedFiles,
+      issues,
+    };
+  } catch {
+    return null;
+  }
+}
+
 export interface ReloadOptions {
   geeseBin?: string;
   timeoutMs?: number;
@@ -533,6 +770,29 @@ export const geeseExtension: ExtensionFactory = (pi: ExtensionAPI) => {
     };
   });
 
+  // 危险操作闸门（规则清单 R1–R9）：放行 / 面板确认 / 直接拒绝。
+  pi.on("tool_call", async (event, ctx) => {
+    const verdict = classifyToolCall(event.toolName, event.input, ctx.cwd);
+    if (verdict.decision === "allow") return undefined;
+    if (verdict.decision === "deny") {
+      return { block: true, reason: `已拒绝（${verdict.rule}）：${verdict.reason}` };
+    }
+    if (!ctx.hasUI) {
+      return {
+        block: true,
+        reason: `无法确认（没有交互界面，${verdict.rule}）：${verdict.reason}`,
+      };
+    }
+    const ok = await ctx.ui.confirm(
+      `需要确认（${verdict.rule}）：${verdict.reason}`,
+      verdict.summary || event.toolName
+    );
+    if (!ok) {
+      return { block: true, reason: `用户拒绝（${verdict.rule}）：${verdict.reason}` };
+    }
+    return undefined;
+  });
+
   pi.registerTool({
     name: "geese_project_info",
     label: "Geese Project Info",
@@ -576,7 +836,8 @@ export const geeseExtension: ExtensionFactory = (pi: ExtensionAPI) => {
       ),
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      const report = validateProjectAssets(ctx.cwd, params.path);
+      const report =
+        runGeeseValidateCli(ctx.cwd, params.path) ?? validateProjectAssets(ctx.cwd, params.path);
       const lines: string[] = [
         `校验结果: ${report.ok ? "通过" : "存在错误"}（共检查 ${report.checkedFiles.length} 个文件）`,
       ];

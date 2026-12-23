@@ -4,6 +4,7 @@
 pub mod binaries;
 pub mod build;
 pub mod cli;
+pub mod daemon;
 pub mod dev;
 pub mod project;
 pub mod validate;
