@@ -4,6 +4,7 @@
 //! 两个入口共享。Android 入口通过 `android_main` 符号由 NativeActivity 调用。
 
 pub mod script_host;
+pub mod hot_reload;
 
 #[cfg(feature = "python-runtime")]
 pub mod python_runtime;
@@ -17,7 +18,7 @@ pub mod ios;
 #[cfg(target_arch = "wasm32")]
 pub mod wasm;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -117,6 +118,13 @@ pub struct GameState {
     /// 场景物件的 Python behavior 脚本宿主（feature `behaviors`）。
     #[cfg(feature = "behaviors")]
     pub behaviors: crate::behaviors::BehaviorHost,
+
+    /// 工程根（热重载时按它重新读材质/场景/脚本）。
+    project_dir: PathBuf,
+    /// 当前场景文件（相对工程根；用于判断场景热重载是否命中当前场景）。
+    scene_file: String,
+    /// 工程 `assets/` 的文件监听（仅 `GEESE_WATCH=1` 时创建）。
+    watcher: Option<crate::hot_reload::ProjectWatcher>,
 }
 
 impl GameState {
@@ -305,6 +313,26 @@ impl GameState {
         let hdr_texture = create_hdr_texture(&device, surface_format, size.width, size.height);
         let hdr_view = hdr_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
+        // ── 文件监听（`GEESE_WATCH=1`，由 `geese run --watch` 传入）──
+        let project_root = PathBuf::from(project_dir);
+        let watcher = if crate::hot_reload::watch_enabled_from_env() {
+            match crate::hot_reload::ProjectWatcher::start(&project_root) {
+                Ok(watcher) => {
+                    log::info!(
+                        "[hot-reload] 已启用文件监听：{}",
+                        project_root.join("assets").display()
+                    );
+                    Some(watcher)
+                }
+                Err(err) => {
+                    log::warn!("[hot-reload] 启用文件监听失败：{err}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         Ok(Self {
             window,
             surface,
@@ -329,6 +357,9 @@ impl GameState {
             frame_index: 0,
             #[cfg(feature = "behaviors")]
             behaviors: crate::behaviors::BehaviorHost::new(Path::new(project_dir)),
+            project_dir: project_root,
+            scene_file: scene_file.to_string(),
+            watcher,
         })
     }
 
@@ -379,6 +410,24 @@ impl GameState {
         if let Some(scene) = self.physics.scene_mut(self.physics_scene_id) {
             scene.step(dt);
         }
+    }
+
+    /// 轮询文件监听并返回本次变更批次（未启用监听时为空中性值）。
+    pub fn poll_hot_reload(&mut self) -> crate::hot_reload::HotReloadBatch {
+        let Some(watcher) = self.watcher.as_mut() else {
+            return crate::hot_reload::HotReloadBatch::default();
+        };
+        let batch = watcher.poll(&self.scene_file);
+        if !batch.changed.is_empty() {
+            log::info!(
+                "[hot-reload] 检测到变更：{}（材质={}，场景={}，脚本={}）",
+                batch.changed.join(", "),
+                batch.materials,
+                batch.scene,
+                batch.scripts
+            );
+        }
+        batch
     }
 
     pub fn render(&mut self) -> Result<(), wgpu::SurfaceError> {
@@ -575,6 +624,9 @@ pub fn run_event_loop(
                 let now = Instant::now();
                 let dt = (now - state.last_frame).as_secs_f32().min(0.1);
                 state.last_frame = now;
+
+                // 文件监听（`geese run --watch`）：本步只分类/记录，重载动作下一步接入。
+                let _ = state.poll_hot_reload();
 
                 // 摄像机输入——路由到当前模式
                 const MOVE_SPEED: f32 = 5.0;

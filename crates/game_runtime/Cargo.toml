@@ -38,7 +38,7 @@ camera = { path = "../camera" }
 physics = { path = "../physics", features = ["scene-builder"] }
 gameplay_physics = { path = "../gameplay_physics" }
 input = { path = "../input" }
-asset = { path = "../asset" }
+asset = { path = "../asset", features = ["hot-reload"] }
 math = { path = "../math" }
 config = { path = "../config" }
 avatar = { path = "../avatar" }
