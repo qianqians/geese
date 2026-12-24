@@ -59,7 +59,7 @@ references: [tools-cli, tools-edit]
 ## 热重载（`geese run --watch`）
 
 - 开启方式：环境变量 `GEESE_WATCH` 为 `1`/`true`/`yes`/`on`（`geese run --watch` 给子进程设置）；未开启时不创建 watcher。
-- 监听范围：`<项目>/assets/` 递归（`asset::hot_reload::HotReloadManager`，扩展名 json/py/png/jpg/jpeg/gltf/glb）；着色器 `.wesl` 仍由 `render::shader` 自己的 watcher 处理（generation 变更 → 重建 pipeline）。
+- 监听范围：`<项目>/assets/` 与 `<项目>/scripts/`（存在时）递归，外加场景里声明的脚本所在目录（`ProjectWatcher::start_with_dirs`）；扩展名 json/py/png/jpg/jpeg/gltf/glb；着色器 `.wesl` 仍由 `render::shader` 自己的 watcher 处理（generation 变更 → 重建 pipeline）。
 - 变更分类与动作：
   - `.material.json` / 贴图 → 从**基准材质库**（glTF + 内置兜底，不含补丁）重建材质库（重新应用 `.material.json` 与贴图槽），重建 `SceneRenderer`，并清空 `WgpuSceneRenderer` 的资源缓存（贴图句柄可能复用旧下标）；不动场景节点/物理/脚本。
   - 当前场景文件 / `.gltf`/`.glb` / `.prefab.json` → 整场景重载（重新读场景与材质，物理世界重建，**相机/窗口状态保留**）；场景重载后强制重建全部 behavior 脚本。

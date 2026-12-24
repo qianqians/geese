@@ -151,6 +151,38 @@ fn build_project_materials(
     Ok((library, report, textures))
 }
 
+/// 场景里声明的脚本可能不在 `scripts/` 下：收集它们所在的目录给文件监听。
+fn scene_script_dirs(project_root: &Path, scene: &Scene) -> Vec<PathBuf> {
+    script_dirs_for_paths(
+        project_root,
+        scene
+            .objects
+            .iter()
+            .flat_map(|object| object.scripts.iter().map(|script| script.path.as_str())),
+    )
+}
+
+fn script_dirs_for_paths<'a>(
+    project_root: &Path,
+    paths: impl Iterator<Item = &'a str>,
+) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for path in paths {
+        let declared = PathBuf::from(path);
+        let abs = if declared.is_absolute() {
+            declared
+        } else {
+            project_root.join(declared)
+        };
+        if let Some(parent) = abs.parent() {
+            if parent.is_dir() && !dirs.iter().any(|dir| dir == parent) {
+                dirs.push(parent.to_path_buf());
+            }
+        }
+    }
+    dirs
+}
+
 /// 一次完整场景加载的结果（初始加载与热重载共用）。
 struct LoadedProjectScene {
     scene: Scene,
@@ -354,7 +386,8 @@ impl GameState {
 
         // ── 文件监听（`GEESE_WATCH=1`，由 `geese run --watch` 传入）──
         let watcher = if crate::hot_reload::watch_enabled_from_env() {
-            match crate::hot_reload::ProjectWatcher::start(&project_root) {
+            let extra_dirs = scene_script_dirs(&project_root, &scene);
+            match crate::hot_reload::ProjectWatcher::start_with_dirs(&project_root, &extra_dirs) {
                 Ok(watcher) => {
                     log::info!(
                         "[hot-reload] 已启用文件监听：{}",
@@ -984,6 +1017,19 @@ mod tests {
         manifest
             .save_if_changed(&asset::cooked::manifest_path(project))
             .unwrap();
+    }
+
+    #[test]
+    fn script_dirs_collects_existing_declared_parents() {
+        let project = temp_project("script_dirs");
+        fs::create_dir_all(project.join("logic/ui")).unwrap();
+        let dirs = script_dirs_for_paths(
+            &project,
+            ["logic/ui/hud.py", "missing/dir/none.py"].into_iter(),
+        );
+        assert_eq!(dirs.len(), 1, "只收集存在的目录：{dirs:?}");
+        assert_eq!(dirs[0], project.join("logic/ui"));
+        fs::remove_dir_all(&project).ok();
     }
 
     #[test]

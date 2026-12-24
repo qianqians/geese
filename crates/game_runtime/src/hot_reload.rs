@@ -62,18 +62,38 @@ pub struct ProjectWatcher {
 }
 
 impl ProjectWatcher {
-    /// 开始监听 `<project_root>/assets`（递归）。
+    /// 开始监听 `<project_root>/assets` 与 `<project_root>/scripts`（递归）。
     ///
     /// 扩展名按路径后缀过滤：`.material.json` / `.scene.json` 的扩展名是 `json`。
+    /// 场景里引用的脚本在 `scripts/` 下（不在 `assets/` 里），所以脚本目录也要监听。
     pub fn start(project_root: &Path) -> Result<Self, String> {
+        Self::start_with_dirs(project_root, &[])
+    }
+
+    /// 同 [`Self::start`]，并额外监听 `extra_dirs`（例如场景里声明的其它脚本目录）。
+    /// 不存在的目录会被忽略。
+    pub fn start_with_dirs(
+        project_root: &Path,
+        extra_dirs: &[PathBuf],
+    ) -> Result<Self, String> {
         let assets = project_root.join("assets");
         if !assets.is_dir() {
             return Err(format!("找不到 assets 目录：{}", assets.display()));
         }
+        let mut dirs = vec![assets];
+        let scripts = project_root.join("scripts");
+        if scripts.is_dir() {
+            dirs.push(scripts);
+        }
+        for dir in extra_dirs {
+            if dir.is_dir() && !dirs.contains(dir) {
+                dirs.push(dir.clone());
+            }
+        }
         let mut manager = HotReloadManager::new();
         manager
             .enable(
-                &[assets],
+                &dirs,
                 &["json", "py", "png", "jpg", "jpeg", "gltf", "glb"],
             )
             .map_err(|error| format!("启动文件监听失败：{error}"))?;
@@ -214,6 +234,35 @@ mod tests {
         ]);
         assert!(batch.materials && batch.scripts && batch.scene, "{batch:?}");
         assert_eq!(batch.changed.len(), 3);
+    }
+
+    #[test]
+    fn project_watcher_reports_script_change_outside_assets() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-artifacts")
+            .join("hot_reload_watcher_scripts");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("assets")).unwrap();
+        std::fs::create_dir_all(root.join("scripts")).unwrap();
+
+        let mut watcher = ProjectWatcher::start(&root).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        std::fs::write(root.join("scripts/spin.py"), "x = 1").unwrap();
+
+        let mut batch = HotReloadBatch::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            batch = watcher.poll("assets/scenes/default.scene.json");
+            if !batch.changed.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        assert!(!batch.changed.is_empty(), "scripts/ 下的 .py 变更也应被监听到");
+        assert!(batch.scripts, "{batch:?}");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
