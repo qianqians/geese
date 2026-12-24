@@ -122,6 +122,34 @@ impl TextureSlots {
         }
     }
 
+    /// 取某个槽位的可变声明。
+    pub fn get_mut(&mut self, slot: TextureSlot) -> Option<&mut TextureSlotDefinition> {
+        match slot {
+            TextureSlot::BaseColor => self.base_color.as_mut(),
+            TextureSlot::MetallicRoughness => self.metallic_roughness.as_mut(),
+            TextureSlot::Normal => self.normal.as_mut(),
+            TextureSlot::Occlusion => self.occlusion.as_mut(),
+            TextureSlot::Emissive => self.emissive.as_mut(),
+        }
+    }
+
+    /// 写入/清空某个槽位的声明，返回被替换的旧值。
+    pub fn set(
+        &mut self,
+        slot: TextureSlot,
+        def: Option<TextureSlotDefinition>,
+    ) -> Option<TextureSlotDefinition> {
+        match slot {
+            TextureSlot::BaseColor => std::mem::replace(&mut self.base_color, def),
+            TextureSlot::MetallicRoughness => {
+                std::mem::replace(&mut self.metallic_roughness, def)
+            }
+            TextureSlot::Normal => std::mem::replace(&mut self.normal, def),
+            TextureSlot::Occlusion => std::mem::replace(&mut self.occlusion, def),
+            TextureSlot::Emissive => std::mem::replace(&mut self.emissive, def),
+        }
+    }
+
     /// 固定顺序遍历所有已声明的槽位。
     pub fn iter(&self) -> impl Iterator<Item = (TextureSlot, &TextureSlotDefinition)> {
         TextureSlot::ALL

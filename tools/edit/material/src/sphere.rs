@@ -100,7 +100,7 @@ mod tests {
     #[test]
     fn sphere_normals_are_unit_length() {
         let mesh = generate_uv_sphere(8, 4);
-        for v in &mesh.vertices {
+        for v in mesh.vertices.iter() {
             let n = v.normal;
             let len = (n.x * n.x + n.y * n.y + n.z * n.z).sqrt();
             assert!((len - 1.0).abs() < 1e-4, "normal not unit length: {n:?}");

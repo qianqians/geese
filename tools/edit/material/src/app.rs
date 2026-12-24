@@ -7,14 +7,17 @@
 //! `<工作目录>/assets/materials/` 读写，记录写 `<工作目录>/.data/material-editor.json`。
 //! 项目在运行期间不可切换，因此没有「选择项目」入口。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use agent_panel::AgentPanel;
 use camera::{Camera, CameraMode};
 use cgmath::Point3;
 use edit_prefs::Prefs;
 use egui::Color32;
-use material::{AlphaMode, Material};
+use material::{
+    AlphaMode, ColorSpace, Material, MaterialLibrary, TextureSlot, TextureSlotDefinition,
+    TextureSlots,
+};
 use render::Light;
 
 use crate::material_store::{LoadedMaterial, MaterialStore};
@@ -32,6 +35,10 @@ pub struct EditorApp {
     selected: usize,
     dirty: bool,
     status: String,
+    /// 预览材质库：材质 0 = 当前编辑材质，textures = 从贴图槽加载的纹理。
+    /// 标量参数每帧从 `store` 同步；贴图只在选中/槽位变化时重载（不每帧解码）。
+    preview_library: MaterialLibrary,
+    preview_dirty: bool,
     new_name: String,
     camera: Camera,
     prefs: Prefs,
@@ -67,6 +74,8 @@ impl EditorApp {
             selected: 0,
             dirty: false,
             status: String::new(),
+            preview_library: MaterialLibrary::default(),
+            preview_dirty: true,
             new_name: String::new(),
             camera,
             prefs,
@@ -101,6 +110,7 @@ impl EditorApp {
                     .unwrap_or(0);
                 self.store = Some(store);
                 self.dirty = false;
+                self.preview_dirty = true;
                 self.status.clear();
                 self.sync_prefs();
             }
@@ -190,14 +200,25 @@ impl EditorApp {
             // ── 右：参数面板 ──
             let idx = app.selected;
             let has_store = app.store.is_some();
+            let workdir = app.workdir.clone();
             let mut params_changed = false;
+            let mut textures_changed = false;
             egui::SidePanel::right("params")
                 .default_width(300.0)
                 .show(ctx, |ui| {
                     ui.heading("参数");
                     ui.add_space(4.0);
-                    match app.store.as_mut().and_then(|store| store.material_mut(idx)) {
-                        Some(m) => params_changed |= params_ui(ui, m),
+                    match app
+                        .store
+                        .as_mut()
+                        .and_then(|store| store.material_and_textures_mut(idx))
+                    {
+                        Some((m, textures)) => {
+                            let (changed, tex_changed) =
+                                params_ui(ui, m, textures, &workdir);
+                            params_changed |= changed;
+                            textures_changed |= tex_changed;
+                        }
                         None => {
                             if has_store {
                                 ui.label("没有选中材质");
@@ -214,7 +235,10 @@ impl EditorApp {
                     .width_range(280.0..=760.0)
                     .show(ctx, |ui| app.agent.ui(ui));
             }
-            self.dirty |= params_changed;
+            self.dirty |= params_changed || textures_changed;
+            if textures_changed {
+                self.preview_dirty = true;
+            }
         }
 
         if let Some(index) = clicked_material {
@@ -222,17 +246,56 @@ impl EditorApp {
                 self.selected = index;
                 self.status.clear();
                 self.sync_prefs();
+                self.preview_dirty = true;
             }
         }
     }
 
-    /// 当前选中材质（供预览渲染）。
-    pub fn preview_material(&self) -> Material {
-        self.store
+    /// 渲染前调用：同步当前材质的标量参数；选中/槽位变化时重载预览贴图。
+    pub fn sync_preview(&mut self) {
+        if self.preview_dirty || self.preview_library.materials.is_empty() {
+            self.reload_preview_library();
+            self.preview_dirty = false;
+        }
+        if let Some(loaded) = self
+            .store
             .as_ref()
             .and_then(|store| store.materials().get(self.selected))
-            .map(|loaded| loaded.material.clone())
-            .unwrap_or_default()
+        {
+            if let Some(dst) = self.preview_library.materials.get_mut(0) {
+                // 标量跟着编辑器走，纹理句柄保留预览库里的绑定。
+                let mut next = loaded.material.clone();
+                for slot in TextureSlot::ALL {
+                    next.set_texture_slot(slot, dst.texture_slot(slot));
+                }
+                *dst = next;
+            }
+        }
+    }
+
+    /// 预览材质库（供主循环渲染球体）。
+    pub fn preview_library(&self) -> &MaterialLibrary {
+        &self.preview_library
+    }
+
+    fn reload_preview_library(&mut self) {
+        let mut library = MaterialLibrary::default();
+        let Some(loaded) = self
+            .store
+            .as_ref()
+            .and_then(|store| store.materials().get(self.selected))
+        else {
+            self.preview_library = library;
+            return;
+        };
+        library.insert(loaded.material.clone());
+        let asset = crate::material_store::to_asset(&loaded.material, &loaded.textures);
+        let report =
+            material::apply_material_textures(&mut library, &[asset], &self.workdir);
+        if report.failed > 0 {
+            self.status = format!("贴图槽加载失败 {} 个（详见日志）", report.failed);
+        }
+        self.preview_library = library;
     }
 
     pub fn view_projection(&self) -> [[f32; 4]; 4] {
@@ -276,9 +339,11 @@ impl EditorApp {
         store.push(LoadedMaterial {
             file_name: format!("{name}.material.json"),
             material,
+            textures: TextureSlots::default(),
         });
         self.selected = store.materials().len() - 1;
         self.dirty = true;
+        self.preview_dirty = true;
         self.new_name.clear();
         self.status = format!("已创建 {name}（未保存）");
     }
@@ -293,7 +358,7 @@ impl EditorApp {
         let result = store
             .materials()
             .get(idx)
-            .map(|loaded| store.save(&loaded.material));
+            .map(|loaded| store.save(&loaded.material, &loaded.textures));
 
         match result {
             Some(Ok(())) => {
@@ -311,9 +376,15 @@ impl EditorApp {
     }
 }
 
-/// 渲染右侧参数面板；返回是否有参数发生变化。
-fn params_ui(ui: &mut egui::Ui, m: &mut Material) -> bool {
+/// 渲染右侧参数面板；返回（标量是否变化，贴图槽是否变化）。
+fn params_ui(
+    ui: &mut egui::Ui,
+    m: &mut Material,
+    textures: &mut TextureSlots,
+    workdir: &Path,
+) -> (bool, bool) {
     let mut changed = false;
+    let mut textures_changed = false;
 
     ui.label("基础颜色（线性 RGBA）");
     let mut srgb = Color32::from_rgba_unmultiplied(
@@ -376,6 +447,12 @@ fn params_ui(ui: &mut egui::Ui, m: &mut Material) -> bool {
     changed |= ui.checkbox(&mut m.double_sided, "双面渲染").changed();
 
     ui.separator();
+    ui.label("贴图槽位");
+    for slot in TextureSlot::ALL {
+        textures_changed |= texture_slot_ui(ui, textures, slot, workdir);
+    }
+
+    ui.separator();
     if ui.button("恢复默认").clicked() {
         let name = m.name.clone();
         *m = Material::default();
@@ -383,7 +460,97 @@ fn params_ui(ui: &mut egui::Ui, m: &mut Material) -> bool {
         changed = true;
     }
 
+    (changed, textures_changed)
+}
+
+/// 单个贴图槽位行：显示当前路径 + “选择…”/“清空”按钮 + 色彩空间标注。
+/// 返回该槽位是否被改动。
+fn texture_slot_ui(
+    ui: &mut egui::Ui,
+    textures: &mut TextureSlots,
+    slot: TextureSlot,
+    workdir: &Path,
+) -> bool {
+    let mut changed = false;
+    let label = texture_slot_label(slot);
+
+    ui.horizontal(|ui| {
+        if let Some(def) = textures.get(slot) {
+            ui.label(format!("{label}："));
+            ui.label(egui::RichText::new(&def.path).monospace().small());
+            let cs = match def.effective_color_space(slot) {
+                ColorSpace::Srgb => "sRGB",
+                ColorSpace::Linear => "线性",
+            };
+            ui.label(egui::RichText::new(format!("({cs})")).weak().small());
+        } else {
+            ui.label(format!("{label}："));
+            ui.label(egui::RichText::new("未设置").weak());
+        }
+    });
+    ui.horizontal(|ui| {
+        if ui.small_button("选择…").clicked() {
+            if let Some(picked) = pick_texture_file(workdir) {
+                let path = relative_texture_path(workdir, &picked);
+                match textures.get_mut(slot) {
+                    Some(def) => {
+                        if def.path != path {
+                            def.path = path;
+                            changed = true;
+                        }
+                    }
+                    None => {
+                        textures.set(
+                            slot,
+                            Some(TextureSlotDefinition {
+                                path,
+                                color_space: None,
+                                sampler: None,
+                                scale: None,
+                                strength: None,
+                            }),
+                        );
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if textures.get(slot).is_some() && ui.small_button("清空").clicked() {
+            textures.set(slot, None);
+            changed = true;
+        }
+    });
+    ui.add_space(2.0);
     changed
+}
+
+fn texture_slot_label(slot: TextureSlot) -> &'static str {
+    match slot {
+        TextureSlot::BaseColor => "基础颜色",
+        TextureSlot::MetallicRoughness => "金属度/粗糙度",
+        TextureSlot::Normal => "法线",
+        TextureSlot::Occlusion => "AO",
+        TextureSlot::Emissive => "自发光",
+    }
+}
+
+fn pick_texture_file(workdir: &Path) -> Option<PathBuf> {
+    let textures_dir = workdir.join("assets/textures");
+    let start = if textures_dir.is_dir() {
+        textures_dir
+    } else {
+        workdir.to_path_buf()
+    };
+    rfd::FileDialog::new()
+        .add_filter("纹理", &["png", "jpg", "jpeg"])
+        .set_directory(start)
+        .pick_file()
+}
+
+/// 工程内的绝对路径存成相对工程根（`/` 分隔），工程外保持绝对路径。
+fn relative_texture_path(workdir: &Path, picked: &Path) -> String {
+    let path = picked.strip_prefix(workdir).unwrap_or(picked);
+    path.to_string_lossy().replace('\\', "/")
 }
 
 fn alpha_mode_label(mode: AlphaMode) -> &'static str {
@@ -436,5 +603,18 @@ mod tests {
     fn srgb_mid_gray() {
         // 线性 0.5 对应 sRGB 约 0.735
         assert!((linear_to_srgb(0.5) - 0.735).abs() < 0.005);
+    }
+
+    #[test]
+    fn relative_texture_path_inside_and_outside_workdir() {
+        let workdir = Path::new("D:/proj");
+        assert_eq!(
+            relative_texture_path(workdir, Path::new("D:/proj/assets/textures/a.png")),
+            "assets/textures/a.png"
+        );
+        assert_eq!(
+            relative_texture_path(workdir, Path::new("D:/other/b.png")),
+            "D:/other/b.png"
+        );
     }
 }

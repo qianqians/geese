@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use app::EditorApp;
-use material::{Material, MaterialLibrary};
+use material::Material;
 use render::{ModelMesh, RenderObject, SceneRenderer, WgpuSceneRenderer, WgpuSceneRendererDescriptor};
 use winit::{
     dpi::LogicalSize,
@@ -244,8 +244,8 @@ impl EditorState {
         // ── 2. 预览相机输入（指针不在 UI 上时）──
         self.handle_preview_input();
 
-        // ── 3. 预览材质库（每帧重建，只含当前材质）──
-        let material_library = self.build_preview_library();
+        // ── 3. 预览材质库：同步标量；选中/贴图槽变化时重载贴图 ──
+        self.app.sync_preview();
 
         // ── 4. 渲染球体到 surface ──
         let output = self.surface.get_current_texture()?;
@@ -267,11 +267,16 @@ impl EditorState {
         self.renderer
             .update_lights(&self.queue, self.app.ambient, &self.app.lights);
 
-        let render_queue = self
-            .scene_renderer
-            .build_queue(&material_library, std::iter::once(&self.sphere_object));
-        self.renderer
-            .prepare(&self.device, &self.queue, &material_library, &render_queue);
+        let render_queue = self.scene_renderer.build_queue(
+            self.app.preview_library(),
+            std::iter::once(&self.sphere_object),
+        );
+        self.renderer.prepare(
+            &self.device,
+            &self.queue,
+            self.app.preview_library(),
+            &render_queue,
+        );
         self.renderer
             .render(&self.device, &mut encoder, &surface_view, Some(&self.depth_view));
 
@@ -333,12 +338,6 @@ impl EditorState {
         output.present();
 
         Ok(())
-    }
-
-    fn build_preview_library(&self) -> MaterialLibrary {
-        let mut library = MaterialLibrary::default();
-        library.insert(self.app.preview_material());
-        library
     }
 
     fn handle_preview_input(&mut self) {

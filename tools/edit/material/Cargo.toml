@@ -22,7 +22,8 @@ egui-winit = "0.29"
 egui-wgpu = "0.29"
 
 render = { path = "../../../crates/render" }
-material = { path = "../../../crates/material" }
+material = { path = "../../../crates/material", features = ["texture-loading"] }
 camera = { path = "../../../crates/camera" }
+rfd = "0.15"
 edit-prefs = { path = "../prefs" }
 agent-panel = { path = "../agent-panel" }

@@ -811,7 +811,7 @@ pub struct RenderQueues<'a> {
 - **热重载**：当前改完 JSON 需要重启（文件监听需要 `notify` 或周期性 stat）；
 - **接入 `asset` crate**：现在按路径直接读取，未走 `AssetCache`/`.meta`/依赖扫描。
 
-#### 目标格式（含贴图，未实现）
+#### v2 格式（贴图槽位已实现：`version: 2` + `textures`，v1 仍可读）
 
 ```json
 {
