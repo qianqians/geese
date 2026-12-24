@@ -31,6 +31,8 @@
 pub mod asset;
 pub mod model;
 pub mod shader_graph;
+#[cfg(feature = "texture-loading")]
+pub mod texture_loader;
 
 pub use asset::{
     append_missing_builtins, apply_material_assets, builtin_materials, default_material,
@@ -43,6 +45,8 @@ pub use asset::{
 };
 pub use model::{
     AlphaMode, ColorSpace, FilterMode, Material, MaterialHandle, MaterialLibrary, Sampler, Texture,
-    TextureFormat, TextureHandle, TextureSlot, WrapMode,
+    TextureFormat, TextureHandle, TextureMip, TextureSlot, WrapMode,
 };
+#[cfg(feature = "texture-loading")]
+pub use texture_loader::{apply_material_textures, MaterialTextureReport};
 pub use shader_graph::{ShaderGraph, ShaderGraphNode, ShaderNode};

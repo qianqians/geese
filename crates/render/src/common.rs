@@ -3,7 +3,9 @@ use std::collections::HashMap;
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
 
-use crate::{FilterMode, Material, MaterialLibrary, Texture, TextureFormat, Vertex, WrapMode};
+use crate::{
+    ColorSpace, FilterMode, Material, MaterialLibrary, Texture, TextureFormat, Vertex, WrapMode,
+};
 
 /// GPU uniform 中关节矩阵的上限。当前设为 32 以减小 ObjectUniform 体积（~2 KB）。
 /// 若后续需要支持更多骨骼，可增大此值或改用独立的 storage buffer。
@@ -623,37 +625,54 @@ pub fn upload_texture(
     queue: &wgpu::Queue,
     texture: &Texture,
 ) -> wgpu::Texture {
-    let pixels = to_rgba8(texture);
-    create_rgba_texture(
-        device,
+    // 色彩空间决定上传格式：sRGB 纹理必须用 `Rgba8UnormSrgb`，否则采样时不会做线性化。
+    let format = match texture.color_space {
+        ColorSpace::Srgb => wgpu::TextureFormat::Rgba8UnormSrgb,
+        ColorSpace::Linear => wgpu::TextureFormat::Rgba8Unorm,
+    };
+    let mip_level_count = 1 + texture.mips.len() as u32;
+
+    // LayerMajor 顺序：单层的 mip0, mip1, ... 依次拼接。
+    let mut data = to_rgba8(texture.format, &texture.pixels);
+    for mip in &texture.mips {
+        data.extend_from_slice(&to_rgba8(texture.format, &mip.pixels));
+    }
+
+    device.create_texture_with_data(
         queue,
-        texture.name.as_deref().unwrap_or("scene texture"),
-        texture.width,
-        texture.height,
-        &pixels,
+        &wgpu::TextureDescriptor {
+            label: texture.name.as_deref().or(Some("scene texture")),
+            size: wgpu::Extent3d {
+                width: texture.width,
+                height: texture.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        },
+        wgpu::util::TextureDataOrder::LayerMajor,
+        &data,
     )
 }
 
-fn to_rgba8(texture: &Texture) -> Vec<u8> {
-    match texture.format {
-        TextureFormat::R8 => texture
-            .pixels
-            .iter()
-            .flat_map(|r| [*r, *r, *r, 255])
-            .collect(),
-        TextureFormat::R8G8 => texture
-            .pixels
+fn to_rgba8(format: TextureFormat, pixels: &[u8]) -> Vec<u8> {
+    match format {
+        TextureFormat::R8 => pixels.iter().flat_map(|r| [*r, *r, *r, 255]).collect(),
+        TextureFormat::R8G8 => pixels
             .chunks_exact(2)
             .flat_map(|px| [px[0], px[1], 0, 255])
             .collect(),
-        TextureFormat::R8G8B8 => texture
-            .pixels
+        TextureFormat::R8G8B8 => pixels
             .chunks_exact(3)
             .flat_map(|px| [px[0], px[1], px[2], 255])
             .collect(),
-        TextureFormat::R8G8B8A8 => texture.pixels.clone(),
+        TextureFormat::R8G8B8A8 => pixels.to_vec(),
         _ => {
-            log::error!("Unsupported texture format: {:?}", texture.format);
+            log::error!("Unsupported texture format: {format:?}");
             Vec::new()
         }
     }

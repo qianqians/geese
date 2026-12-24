@@ -3,15 +3,15 @@
 //! 只做数据映射（glTF 的 PBR 参数/贴图槽位 → 材质数据），不涉及 GPU。
 
 use material::{
-    AlphaMode, FilterMode, Material, MaterialLibrary, Sampler, Texture, TextureFormat,
-    TextureHandle, WrapMode,
+    AlphaMode, ColorSpace, FilterMode, Material, MaterialLibrary, Sampler, Texture, TextureFormat,
+    TextureHandle, TextureSlot, WrapMode,
 };
 
 pub fn load_material_library(
     document: &gltf::Document,
     images: &[gltf::image::Data],
 ) -> MaterialLibrary {
-    let textures = document
+    let textures: Vec<Texture> = document
         .textures()
         .map(|texture| {
             let source = texture.source();
@@ -23,6 +23,9 @@ pub fn load_material_library(
                 height: image.height,
                 format: convert_texture_format(image.format),
                 pixels: image.pixels.clone(),
+                mips: Vec::new(),
+                // 先标线性，下面按材质槽位回填（base_color/emissive → sRGB）。
+                color_space: ColorSpace::Linear,
                 sampler: convert_sampler(texture.sampler()),
             }
         })
@@ -72,6 +75,19 @@ pub fn load_material_library(
 
     if materials.is_empty() {
         materials.push(Material::default());
+    }
+
+    // glTF 规定：baseColorTexture / emissiveTexture 是 sRGB，其余（法线/粗糙度/AO）线性。
+    // 同一张贴图被多个槽位共用时按槽位顺序后写者胜（罕见，按实际引用为准）。
+    let mut textures = textures;
+    for material in &materials {
+        for slot in TextureSlot::ALL {
+            if let Some(handle) = material.texture_slot(slot) {
+                if let Some(texture) = textures.get_mut(handle.0) {
+                    texture.color_space = slot.default_color_space();
+                }
+            }
+        }
     }
 
     MaterialLibrary {

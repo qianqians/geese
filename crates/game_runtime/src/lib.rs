@@ -249,7 +249,19 @@ impl GameState {
         // 2) 项目 .material.json 按名字打补丁：只覆盖声明的变量，其余继承 glTF。
         let report = match material_asset::load_project_material_assets(Path::new(project_dir)) {
             Ok(assets) => {
-                material_asset::apply_material_assets(&mut scene.materials, &assets)
+                let report = material_asset::apply_material_assets(&mut scene.materials, &assets);
+                // 3) v2 贴图槽位：优先读 `.geese/cooked` 的 .gtex，否则回退源图并生成 mip。
+                let textures = material::apply_material_textures(
+                    &mut scene.materials,
+                    &assets,
+                    Path::new(project_dir),
+                );
+                log::info!(
+                    "[material] 贴图槽位：加载 {} 个，失败 {} 个",
+                    textures.loaded,
+                    textures.failed
+                );
+                report
             }
             Err(err) => {
                 log::warn!("[material] 项目材质补丁加载失败: {err}");

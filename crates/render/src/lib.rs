@@ -47,8 +47,8 @@ pub use wgpu_ibl_baker::{WgpuIblBaker, BakedIblTextures, IblBakeError};
 pub use light::{encode_light, GpuLight, Light, LightStorage, MAX_LIGHTS};
 pub use lod::{camera_distance, extract_translation, select_lod};
 pub use material::{
-    AlphaMode, FilterMode, Material, MaterialHandle, MaterialLibrary, Sampler, Texture,
-    TextureFormat, TextureHandle, WrapMode,
+    AlphaMode, ColorSpace, FilterMode, Material, MaterialHandle, MaterialLibrary, Sampler, Texture,
+    TextureFormat, TextureHandle, TextureMip, TextureSlot, WrapMode,
 };
 pub use mesh::{LodLevel, MeshFlags, MeshId, MeshVertices, ModelMesh, SkinHandle, Vertex};
 pub use particle::{GpuParticle, ParticleEmitter, ParticleSimUniform};

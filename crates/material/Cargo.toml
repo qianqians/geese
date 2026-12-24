@@ -7,3 +7,14 @@ edition = "2024"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 log = "0.4"
+# 仅 `texture-loading` feature 需要：读取 `.gtex` 产物 / 解码源图并生成 mip（不涉及 GPU）。
+asset = { path = "../asset", version = "0.1.0", features = ["cooking"], optional = true }
+
+[features]
+default = []
+# 从 `.material.json` 的贴图槽位加载纹理（cooked 产物优先，回退源图）。
+# 开启后会把 `asset`（含 `image` 解码）拉进构建；不需要纹理加载的消费方保持关闭。
+texture-loading = ["dep:asset"]
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }

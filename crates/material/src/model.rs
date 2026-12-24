@@ -156,13 +156,26 @@ pub enum AlphaMode {
     Blend,
 }
 
+/// 除 base mip 之外的额外 mip level（像素布局与 [`Texture::format`] 一致）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TextureMip {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Texture {
     pub name: Option<String>,
     pub width: u32,
     pub height: u32,
     pub format: TextureFormat,
+    /// base mip level 像素。
     pub pixels: Vec<u8>,
+    /// 额外 mip level（第 2 级起，不含 `pixels` 所在的 base level）；空 = 单级。
+    pub mips: Vec<TextureMip>,
+    /// 色彩空间：上传时 `Srgb` → `Rgba8UnormSrgb`，`Linear` → `Rgba8Unorm`。
+    pub color_space: ColorSpace,
     pub sampler: Sampler,
 }
 
@@ -282,6 +295,8 @@ mod tests {
             height: 1,
             format: TextureFormat::R8G8B8A8,
             pixels: vec![255, 255, 255, 255],
+            mips: Vec::new(),
+            color_space: ColorSpace::Linear,
             sampler: Sampler::default(),
         }
     }
