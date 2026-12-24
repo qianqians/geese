@@ -31,6 +31,9 @@ pub struct DevState {
     pub kind: String,
     /// 启动时间（Unix 秒），仅用于显示。
     pub started_at: u64,
+    /// 是否开启了资产热重载（`geese run --watch`）；旧记录缺这个字段时按 false。
+    #[serde(default)]
+    pub watch: bool,
 }
 
 /// 要启动的东西：程序 + 参数（工作目录恒为工程根）。
@@ -39,6 +42,8 @@ pub struct Launch {
     pub program: PathBuf,
     pub args: Vec<String>,
     pub kind: &'static str,
+    /// 是否开启资产热重载（启动时通过 `GEESE_WATCH=1` 传给子进程）。
+    pub watch: bool,
 }
 
 impl Launch {
@@ -51,18 +56,18 @@ impl Launch {
 }
 
 /// 按工程配置决定跑什么：Python 游戏 → `cargo run`；否则 → `geese_game <工程> <场景>`。
-pub fn plan(root: &Path, config: &ProjectConfig) -> Result<Launch, String> {
+pub fn plan(root: &Path, config: &ProjectConfig, watch: bool) -> Result<Launch, String> {
     if config.is_python_game() {
-        return plan_python(root);
+        return plan_python(root, watch);
     }
     let game = binaries::resolve(Binary::Game).map_err(|missing| missing.to_string())?;
-    Ok(plan_scene(root, config, game.as_path()))
+    Ok(plan_scene(root, config, game.as_path(), watch))
 }
 
 /// Python 工程：在工程根 `cargo run`。
 ///
 /// 只有当工程自带 Cargo 入口时才成立——`create proj` 建的 `empty` 工程没有，走场景预览。
-pub fn plan_python(root: &Path) -> Result<Launch, String> {
+pub fn plan_python(root: &Path, watch: bool) -> Result<Launch, String> {
     if !root.join("Cargo.toml").is_file() {
         return Err(format!(
             "工程声明了 Python 游戏（config/project.toml 里 [game].type = \"python\"），但 {} 下没有 Cargo.toml；\
@@ -74,11 +79,17 @@ pub fn plan_python(root: &Path) -> Result<Launch, String> {
         program: PathBuf::from("cargo"),
         args: vec!["run".to_string()],
         kind: "python",
+        watch,
     })
 }
 
 /// 场景预览：`<geese_game> <工程根> <配置里的场景>`。
-pub fn plan_scene(root: &Path, config: &ProjectConfig, game_exe: &Path) -> Launch {
+pub fn plan_scene(
+    root: &Path,
+    config: &ProjectConfig,
+    game_exe: &Path,
+    watch: bool,
+) -> Launch {
     Launch {
         program: game_exe.to_path_buf(),
         args: vec![
@@ -86,6 +97,7 @@ pub fn plan_scene(root: &Path, config: &ProjectConfig, game_exe: &Path) -> Launc
             config.scene(),
         ],
         kind: "scene",
+        watch,
     }
 }
 
@@ -96,6 +108,7 @@ pub fn launch_from_state(state: &DevState) -> Option<Launch> {
         program: PathBuf::from(program),
         args: rest.to_vec(),
         kind: if state.kind == "python" { "python" } else { "scene" },
+        watch: state.watch,
     })
 }
 
@@ -189,6 +202,9 @@ pub fn run_foreground(root: &Path, launch: &Launch) -> Result<i32, String> {
     if let Some(path) = python_enhanced_path() {
         command.env("PATH", path);
     }
+    if launch.watch {
+        command.env("GEESE_WATCH", "1");
+    }
 
     let mut child = command
         .spawn()
@@ -201,6 +217,7 @@ pub fn run_foreground(root: &Path, launch: &Launch) -> Result<i32, String> {
         argv: launch.argv(),
         kind: launch.kind.to_string(),
         started_at: unix_now(),
+        watch: launch.watch,
     };
     if let Err(error) = write_state(root, &state) {
         log::warn!("写调试窗口记录失败（{error}），`reload` 将找不到这个窗口");
@@ -359,6 +376,7 @@ mod tests {
             argv: vec!["/bin/geese_game".into(), "proj".into(), "s.json".into()],
             kind: "scene".into(),
             started_at: 1_700_000_000,
+            watch: true,
         };
         write_state(&root, &state).unwrap();
         assert_eq!(read_state(&root), Some(state.clone()));
@@ -389,6 +407,7 @@ mod tests {
             argv: vec!["a".into()],
             kind: "scene".into(),
             started_at: 1,
+            watch: false,
         };
         let new_state = DevState {
             pid: 222,
@@ -423,8 +442,9 @@ mod tests {
     fn scene_plan_passes_project_and_configured_scene() {
         let root = tmp("plan-scene");
         let cfg = config("[project]\nname = \"p\"\nscene = \"assets/scenes/a.scene.json\"\n");
-        let launch = plan_scene(&root, &cfg, Path::new("/bin/geese_game"));
+        let launch = plan_scene(&root, &cfg, Path::new("/bin/geese_game"), false);
         assert_eq!(launch.kind, "scene");
+        assert!(!launch.watch);
         assert_eq!(launch.program, PathBuf::from("/bin/geese_game"));
         assert_eq!(
             launch.args,
@@ -434,8 +454,9 @@ mod tests {
 
         // 没配场景时用默认场景
         let default_cfg = config("[project]\nname = \"p\"\n");
-        let launch = plan_scene(&root, &default_cfg, Path::new("/bin/geese_game"));
+        let launch = plan_scene(&root, &default_cfg, Path::new("/bin/geese_game"), true);
         assert_eq!(launch.args[1], crate::project::DEFAULT_SCENE);
+        assert!(launch.watch, "--watch 要跟着 Launch 走");
         fs::remove_dir_all(&root).ok();
     }
 
@@ -443,12 +464,13 @@ mod tests {
     fn python_plan_needs_cargo_entry() {
         let root = tmp("plan-python");
         let cfg = config("[project]\nname = \"p\"\n\n[game]\ntype = \"python\"\n");
-        let err = plan_python(&root).unwrap_err();
+        let err = plan_python(&root, false).unwrap_err();
         assert!(err.contains("Cargo.toml"), "{err}");
 
         fs::write(root.join("Cargo.toml"), "[package]\nname = \"p\"\n").unwrap();
-        let launch = plan_python(&root).unwrap();
+        let launch = plan_python(&root, true).unwrap();
         assert_eq!(launch.kind, "python");
+        assert!(launch.watch);
         assert_eq!(launch.program, PathBuf::from("cargo"));
         assert_eq!(launch.args, vec!["run".to_string()]);
         assert!(cfg.is_python_game());
@@ -463,11 +485,13 @@ mod tests {
             argv: vec!["C:/g/geese_game.exe".into(), "proj".into(), "s.json".into()],
             kind: "python".into(),
             started_at: 0,
+            watch: true,
         };
         let launch = launch_from_state(&state).unwrap();
         assert_eq!(launch.program, PathBuf::from("C:/g/geese_game.exe"));
         assert_eq!(launch.args, vec!["proj".to_string(), "s.json".to_string()]);
         assert_eq!(launch.kind, "python", "kind 要跟着记录走");
+        assert!(launch.watch, "watch 要跟着记录走");
 
         let empty = DevState { argv: vec![], ..state };
         assert!(launch_from_state(&empty).is_none());

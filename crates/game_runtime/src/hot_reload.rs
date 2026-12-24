@@ -215,4 +215,33 @@ mod tests {
         assert!(batch.materials && batch.scripts && batch.scene, "{batch:?}");
         assert_eq!(batch.changed.len(), 3);
     }
+
+    #[test]
+    fn project_watcher_reports_material_change() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-artifacts")
+            .join("hot_reload_watcher");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("assets/materials")).unwrap();
+
+        let mut watcher = ProjectWatcher::start(&root).unwrap();
+        // 给 notify 一点就绪时间再写文件
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        std::fs::write(root.join("assets/materials/default.material.json"), "{}").unwrap();
+
+        let mut batch = HotReloadBatch::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            batch = watcher.poll("assets/scenes/default.scene.json");
+            if !batch.changed.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        assert!(!batch.changed.is_empty(), "watcher 应报告变更");
+        assert!(batch.materials, "材质文件变化应归为 materials：{batch:?}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

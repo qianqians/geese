@@ -51,7 +51,7 @@ fn execute(command: Command) -> Result<i32, String> {
     match command {
         Command::CreateProj => create_proj(&cwd),
         Command::OpenEditor(editor) => open_editor(editor, &cwd),
-        Command::Run => run(&cwd),
+        Command::Run { watch } => run(&cwd, watch),
         Command::Reload => reload(&cwd),
         Command::Build(options) => build(&cwd, &options),
         Command::BuildHelp => Ok(0),
@@ -140,10 +140,10 @@ fn open_editor(editor: Editor, cwd: &Path) -> Result<i32, String> {
     Ok(status.code().unwrap_or(0))
 }
 
-fn run(cwd: &Path) -> Result<i32, String> {
+fn run(cwd: &Path, watch: bool) -> Result<i32, String> {
     let root = project::require_root(cwd)?;
     let config = project::load(&root)?;
-    let launch = dev::plan(&root, &config)?;
+    let launch = dev::plan(&root, &config, watch)?;
     println!("拉起调试窗口：{}（{}）", launch.program.display(), launch.kind);
     dev::run_foreground(&root, &launch)
 }
@@ -164,14 +164,14 @@ fn reload(cwd: &Path) -> Result<i32, String> {
                 Some(launch) => launch,
                 None => {
                     let config = project::load(&root)?;
-                    dev::plan(&root, &config)?
+                    dev::plan(&root, &config, false)?
                 }
             }
         }
         None => {
             println!("没有调试窗口记录，按 `geese run` 处理");
             let config = project::load(&root)?;
-            dev::plan(&root, &config)?
+            dev::plan(&root, &config, false)?
         }
     };
 

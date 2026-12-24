@@ -119,12 +119,98 @@ pub struct GameState {
     #[cfg(feature = "behaviors")]
     pub behaviors: crate::behaviors::BehaviorHost,
 
+    /// 场景的基准材质库（glTF + 内置兜底，不含 `.material.json` 补丁/贴图）。
+    /// 材质热重载时从这里重建，避免旧贴图/旧补丁累加。
+    base_materials: material::MaterialLibrary,
     /// 工程根（热重载时按它重新读材质/场景/脚本）。
     project_dir: PathBuf,
     /// 当前场景文件（相对工程根；用于判断场景热重载是否命中当前场景）。
     scene_file: String,
     /// 工程 `assets/` 的文件监听（仅 `GEESE_WATCH=1` 时创建）。
     watcher: Option<crate::hot_reload::ProjectWatcher>,
+}
+
+/// 从基准材质库（glTF + 内置兜底）重新应用项目 `.material.json` 补丁与 v2 贴图槽。
+///
+/// 返回重建后的完整材质库与两份报告；初始加载与材质热重载共用同一条路径。
+fn build_project_materials(
+    base: &material::MaterialLibrary,
+    project_root: &Path,
+) -> Result<
+    (
+        material::MaterialLibrary,
+        material_asset::MaterialOverrideReport,
+        material::MaterialTextureReport,
+    ),
+    Box<dyn std::error::Error>,
+> {
+    let assets = material_asset::load_project_material_assets(project_root)?;
+    let mut library = base.clone();
+    let report = material_asset::apply_material_assets(&mut library, &assets);
+    let textures = material::apply_material_textures(&mut library, &assets, project_root);
+    Ok((library, report, textures))
+}
+
+/// 一次完整场景加载的结果（初始加载与热重载共用）。
+struct LoadedProjectScene {
+    scene: Scene,
+    /// glTF + 内置兜底的基准材质库（不含 `.material.json` 补丁/贴图）。
+    base_materials: material::MaterialLibrary,
+    scene_renderer: SceneRenderer,
+}
+
+fn load_project_scene(
+    project_root: &Path,
+    scene_file: &str,
+) -> Result<LoadedProjectScene, Box<dyn std::error::Error>> {
+    let scene_path = project_root.join(scene_file);
+    let mut scene =
+        scene::loader::load_scene_from_file(&scene_path.to_string_lossy(), 1000, 8)?;
+    log::info!(
+        "Loaded scene: {} objects, {} nodes",
+        scene.objects().len(),
+        scene.nodes.len()
+    );
+
+    // ── 材质：glTF 参数优先 → 内置兜底（基准库） → .material.json 增量覆盖 → 贴图槽 ──
+    let appended = match material_asset::append_missing_builtins(&mut scene.materials) {
+        Ok(count) => count,
+        Err(err) => {
+            log::warn!("[material] 内置默认材质加载失败: {err}");
+            0
+        }
+    };
+    // 基准库：材质热重载从这里重建，避免旧补丁/旧贴图累加。
+    let base_materials = scene.materials.clone();
+
+    let (materials, report, textures) = match build_project_materials(&base_materials, project_root) {
+        Ok(result) => result,
+        Err(err) => {
+            log::warn!("[material] 项目材质补丁加载失败: {err}");
+            (
+                base_materials.clone(),
+                material_asset::MaterialOverrideReport::default(),
+                material::MaterialTextureReport::default(),
+            )
+        }
+    };
+    scene.materials = materials;
+    log::info!(
+        "[material] 场景材质 {} 个；内置兜底追加 {} 个；.material.json 覆盖 {} 个、新增 {} 个；贴图加载 {} 个，失败 {} 个",
+        scene.materials.materials.len(),
+        appended,
+        report.patched,
+        report.added,
+        textures.loaded,
+        textures.failed
+    );
+
+    let scene_renderer = SceneRenderer::new(material_asset::default_material(&scene.materials));
+    Ok(LoadedProjectScene {
+        scene,
+        base_materials,
+        scene_renderer,
+    })
 }
 
 impl GameState {
@@ -232,60 +318,13 @@ impl GameState {
         };
         let renderer = WgpuSceneRenderer::new(&device, &queue, renderer_desc);
 
-        // ── 场景加载 ──
-        let scene_path = Path::new(project_dir).join(scene_file);
-        let mut scene = scene::loader::load_scene_from_file(
-            &scene_path.to_string_lossy(),
-            1000,
-            8,
-        )?;
-        log::info!(
-            "Loaded scene: {} objects, {} nodes",
-            scene.objects().len(),
-            scene.nodes.len()
-        );
-
-        // ── 材质：glTF 参数优先 → .material.json 增量覆盖 → 内置兜底 ──
-        // 1) 只补齐场景库里没有的内置默认材质，不覆盖模型自带的材质。
-        let appended = match material_asset::append_missing_builtins(&mut scene.materials) {
-            Ok(count) => count,
-            Err(err) => {
-                log::warn!("[material] 内置默认材质加载失败: {err}");
-                0
-            }
-        };
-        // 2) 项目 .material.json 按名字打补丁：只覆盖声明的变量，其余继承 glTF。
-        let report = match material_asset::load_project_material_assets(Path::new(project_dir)) {
-            Ok(assets) => {
-                let report = material_asset::apply_material_assets(&mut scene.materials, &assets);
-                // 3) v2 贴图槽位：优先读 `.geese/cooked` 的 .gtex，否则回退源图并生成 mip。
-                let textures = material::apply_material_textures(
-                    &mut scene.materials,
-                    &assets,
-                    Path::new(project_dir),
-                );
-                log::info!(
-                    "[material] 贴图槽位：加载 {} 个，失败 {} 个",
-                    textures.loaded,
-                    textures.failed
-                );
-                report
-            }
-            Err(err) => {
-                log::warn!("[material] 项目材质补丁加载失败: {err}");
-                material_asset::MaterialOverrideReport::default()
-            }
-        };
-        log::info!(
-            "[material] 场景材质 {} 个；内置兜底追加 {} 个；.material.json 覆盖 {} 个、新增 {} 个",
-            scene.materials.materials.len(),
-            appended,
-            report.patched,
-            report.added
-        );
-
-        let scene_renderer =
-            SceneRenderer::new(material_asset::default_material(&scene.materials));
+        // ── 场景加载 + 材质补丁/贴图 + 基准材质库 ──
+        let project_root = PathBuf::from(project_dir);
+        let LoadedProjectScene {
+            scene,
+            base_materials,
+            scene_renderer,
+        } = load_project_scene(&project_root, scene_file)?;
 
         // ── 物理 ──
         let mut physics = PhysicsWorld::new();
@@ -314,7 +353,6 @@ impl GameState {
         let hdr_view = hdr_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
         // ── 文件监听（`GEESE_WATCH=1`，由 `geese run --watch` 传入）──
-        let project_root = PathBuf::from(project_dir);
         let watcher = if crate::hot_reload::watch_enabled_from_env() {
             match crate::hot_reload::ProjectWatcher::start(&project_root) {
                 Ok(watcher) => {
@@ -342,6 +380,7 @@ impl GameState {
             renderer,
             scene_renderer,
             scene,
+            base_materials,
             physics,
             physics_scene_id,
             camera,
@@ -412,22 +451,83 @@ impl GameState {
         }
     }
 
-    /// 轮询文件监听并返回本次变更批次（未启用监听时为空中性值）。
-    pub fn poll_hot_reload(&mut self) -> crate::hot_reload::HotReloadBatch {
+    /// 轮询文件监听并应用热重载；返回是否需要强制重建 behavior 脚本。
+    ///
+    /// - 当前场景/模型/prefab 变化 → 重载整场景（保留相机状态，重建物理世界）；
+    /// - 材质/贴图变化 → 从基准材质库重建材质库并清空渲染资源缓存；
+    /// - `.py` 变化 → 返回 `true`，由事件循环重新实例化脚本。
+    pub fn poll_hot_reload(&mut self) -> bool {
         let Some(watcher) = self.watcher.as_mut() else {
-            return crate::hot_reload::HotReloadBatch::default();
+            return false;
         };
         let batch = watcher.poll(&self.scene_file);
-        if !batch.changed.is_empty() {
-            log::info!(
-                "[hot-reload] 检测到变更：{}（材质={}，场景={}，脚本={}）",
-                batch.changed.join(", "),
-                batch.materials,
-                batch.scene,
-                batch.scripts
-            );
+        if batch.is_empty() {
+            return false;
         }
-        batch
+        log::info!(
+            "[hot-reload] 检测到变更：{}（材质={}，场景={}，脚本={}）",
+            batch.changed.join(", "),
+            batch.materials,
+            batch.scene,
+            batch.scripts
+        );
+        if batch.scene {
+            return self.reload_scene();
+        }
+        if batch.materials {
+            self.reload_materials();
+        }
+        batch.scripts
+    }
+
+    /// 材质热重载：从基准材质库（glTF + 内置）重新应用 `.material.json` 补丁与贴图槽。
+    fn reload_materials(&mut self) {
+        match build_project_materials(&self.base_materials, &self.project_dir) {
+            Ok((library, report, textures)) => {
+                self.scene.materials = library;
+                self.scene_renderer =
+                    SceneRenderer::new(material_asset::default_material(&self.scene.materials));
+                // 贴图句柄可能复用旧下标：整表清空，下一帧按新材质重新上传。
+                self.renderer.clear_resource_cache();
+                log::info!(
+                    "[hot-reload] 材质已重载：覆盖 {} 个、新增 {} 个；贴图加载 {} 个，失败 {} 个",
+                    report.patched,
+                    report.added,
+                    textures.loaded,
+                    textures.failed
+                );
+            }
+            Err(err) => {
+                log::error!("[hot-reload] 材质重载失败（保留旧材质）：{err}");
+            }
+        }
+    }
+
+    /// 场景热重载：重新从磁盘加载当前场景与材质；相机状态保留，失败保留旧场景。
+    ///
+    /// 返回 `true` 表示场景已替换（调用方需要重建 behavior 脚本）。
+    fn reload_scene(&mut self) -> bool {
+        match load_project_scene(&self.project_dir, &self.scene_file) {
+            Ok(loaded) => {
+                self.scene = loaded.scene;
+                self.base_materials = loaded.base_materials;
+                self.scene_renderer = loaded.scene_renderer;
+                // 物理世界跟随新场景重建（相机/窗口状态不动）。
+                self.physics = PhysicsWorld::new();
+                self.physics_scene_id = self.physics.create_scene(PhyVec3::new(0.0, -9.81, 0.0));
+                self.renderer.clear_resource_cache();
+                log::info!(
+                    "[hot-reload] 场景已重载：{} 个对象，{} 个节点（相机状态保留）",
+                    self.scene.objects().len(),
+                    self.scene.nodes.len()
+                );
+                true
+            }
+            Err(err) => {
+                log::error!("[hot-reload] 场景重载失败（保留旧场景）：{err}");
+                false
+            }
+        }
     }
 
     pub fn render(&mut self) -> Result<(), wgpu::SurfaceError> {
@@ -625,8 +725,10 @@ pub fn run_event_loop(
                 let dt = (now - state.last_frame).as_secs_f32().min(0.1);
                 state.last_frame = now;
 
-                // 文件监听（`geese run --watch`）：本步只分类/记录，重载动作下一步接入。
-                let _ = state.poll_hot_reload();
+                // 文件监听（`geese run --watch`）：材质/场景立即重载；脚本改动需要重建 behavior。
+                let scripts_dirty = state.poll_hot_reload();
+                #[cfg(not(feature = "behaviors"))]
+                let _ = scripts_dirty;
 
                 // 摄像机输入——路由到当前模式
                 const MOVE_SPEED: f32 = 5.0;
@@ -663,7 +765,11 @@ pub fn run_event_loop(
                 {
                     let GameState { behaviors, scene, .. } = &mut state;
                     let outcome = pyo3::Python::with_gil(|py| -> pyo3::PyResult<bool> {
-                        behaviors.sync(py, scene)?;
+                        if scripts_dirty {
+                            behaviors.reload(py, scene)?;
+                        } else {
+                            behaviors.sync(py, scene)?;
+                        }
                         if behaviors.is_empty() {
                             return Ok(false);
                         }
@@ -826,4 +932,113 @@ pub extern "C" fn run_game_rust(
         .to_str().expect("title is not valid UTF-8");
 
     launch_python_game(project_path, module_name, class_name, title, width as u32, height as u32);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn temp_project(tag: &str) -> PathBuf {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-artifacts")
+            .join(format!("game_runtime_hot_reload_{tag}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("assets/materials")).unwrap();
+        fs::create_dir_all(dir.join("assets/textures")).unwrap();
+        dir
+    }
+
+    fn write_cooked_texture(project: &Path, source_rel: &str, out_rel: &str, pixels: Vec<u8>) {
+        use asset::cooked::{
+            CookEntry, CookKind, CookManifest, CookedTexture, GtexFormat, MipLevel, encode_gtex,
+            MANIFEST_VERSION,
+        };
+        // 源文件内容只用于哈希；cooked 清单命中且哈希一致时不会解码源图。
+        let source_bytes = b"fake-source-image";
+        fs::write(project.join(source_rel), source_bytes).unwrap();
+        let gtex = CookedTexture {
+            width: 1,
+            height: 1,
+            format: GtexFormat::Rgba8UnormSrgb,
+            mips: vec![MipLevel {
+                width: 1,
+                height: 1,
+                data: pixels,
+            }],
+        };
+        let out_path = project.join(out_rel);
+        fs::create_dir_all(out_path.parent().unwrap()).unwrap();
+        fs::write(&out_path, encode_gtex(&gtex)).unwrap();
+        let manifest = CookManifest {
+            version: MANIFEST_VERSION,
+            entries: vec![CookEntry {
+                source: source_rel.to_string(),
+                kind: CookKind::Texture,
+                source_hash: asset::cook::content_hash(source_bytes),
+                settings_hash: "s".to_string(),
+                outputs: vec![out_rel.to_string()],
+            }],
+        };
+        manifest
+            .save_if_changed(&asset::cooked::manifest_path(project))
+            .unwrap();
+    }
+
+    #[test]
+    fn material_rebuild_applies_patch_and_restores_base_when_slot_removed() {
+        let project = temp_project("materials");
+        let base = material_asset::builtin_materials().unwrap();
+
+        let texture_json = r#"{
+            "version": 2, "name": "default",
+            "roughness": 0.77,
+            "textures": { "base_color": { "path": "assets/textures/a.png", "color_space": "srgb" } }
+        }"#;
+        fs::write(
+            project.join("assets/materials/default.material.json"),
+            texture_json,
+        )
+        .unwrap();
+        write_cooked_texture(
+            &project,
+            "assets/textures/a.png",
+            ".geese/cooked/assets/textures/a.gtex",
+            vec![9, 8, 7, 255],
+        );
+
+        let (library, report, textures) = build_project_materials(&base, &project).unwrap();
+        assert_eq!(report.patched, 1);
+        assert_eq!(
+            textures,
+            material::MaterialTextureReport {
+                loaded: 1,
+                failed: 0
+            }
+        );
+        let default = material_asset::default_material(&library);
+        assert_eq!(default.roughness_factor, 0.77);
+        let handle = default.base_color_texture.expect("贴图槽应绑定句柄");
+        assert_eq!(
+            library.texture(handle).unwrap().pixels,
+            vec![9, 8, 7, 255]
+        );
+
+        // 删掉贴图槽再重建：从基准库起步 → 句柄回到 None，不留旧贴图
+        let plain_json = r#"{ "version": 2, "name": "default", "roughness": 0.2 }"#;
+        fs::write(
+            project.join("assets/materials/default.material.json"),
+            plain_json,
+        )
+        .unwrap();
+        let (library2, _, textures2) = build_project_materials(&base, &project).unwrap();
+        let default2 = material_asset::default_material(&library2);
+        assert_eq!(default2.roughness_factor, 0.2);
+        assert_eq!(default2.base_color_texture, None);
+        assert!(library2.textures.is_empty(), "重建后不应残留旧纹理");
+        assert_eq!(textures2.loaded, 0);
+
+        fs::remove_dir_all(&project).ok();
+    }
 }

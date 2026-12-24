@@ -86,8 +86,8 @@ pub enum Command {
     CreateProj,
     /// `scene` / `material` / `animation`
     OpenEditor(Editor),
-    /// `run`
-    Run,
+    /// `run [--watch]`
+    Run { watch: bool },
     /// `reload`
     Reload,
     /// `build [--release] [game|editors|cook|all]`
@@ -118,7 +118,7 @@ pub const USAGE: &str = "\
   scene         打开场景编辑器（工程根作为工作目录）
   material      打开材质编辑器
   animation     打开动画预览
-  run           拉起调试窗口：有 Python 游戏就跑游戏，否则预览工程场景（前台，Ctrl+C 结束）
+  run [--watch] 拉起调试窗口：有 Python 游戏就跑游戏，否则预览工程场景（前台，Ctrl+C 结束；--watch 开启资产热重载）
   reload        重启当前调试窗口（读 `.geese/dev.json` 记下的进程）
   build         构建工程需要的运行时/编辑器/烘焙工具（`geese build [--release] [game|editors|cook|all]`，见 `geese build --help`）
   cook [--force] [--check] [路径...]  烘焙资产到 .geese/cooked（内容哈希增量；--check 只检查不改盘）
@@ -194,15 +194,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         "scene" => reject_extra("scene").map(|()| Command::OpenEditor(Editor::Scene)),
         "material" => reject_extra("material").map(|()| Command::OpenEditor(Editor::Material)),
         "animation" => reject_extra("animation").map(|()| Command::OpenEditor(Editor::Animation)),
-        "run" => {
-            if let Some(extra) = rest.first() {
-                Err(format!(
-                    "`run` 不接受参数：{extra}（`run` 直接按工程配置启动，不再区分 scene）"
-                ))
-            } else {
-                Ok(Command::Run)
-            }
-        }
+        "run" => parse_run(rest),
         "reload" => reject_extra("reload").map(|()| Command::Reload),
         "build" => {
             if rest
@@ -255,6 +247,22 @@ fn parse_daemon(rest: &[String]) -> Result<Command, String> {
             "未知的 daemon 子命令：{other}（可用：start / stop / status）"
         )),
     }
+}
+
+/// 解析 `run` 的参数：`[--watch]`。
+fn parse_run(rest: &[String]) -> Result<Command, String> {
+    let mut watch = false;
+    for arg in rest {
+        match arg.as_str() {
+            "--watch" => watch = true,
+            other => {
+                return Err(format!(
+                    "`run` 不认识参数：{other}（可用：--watch；`run` 直接按工程配置启动）"
+                ));
+            }
+        }
+    }
+    Ok(Command::Run { watch })
 }
 
 /// 解析 `cook` 的参数：`[--force] [--check] [路径...]`。
@@ -368,10 +376,17 @@ mod tests {
     }
 
     #[test]
-    fn run_takes_no_arguments() {
-        assert_eq!(parse(&args(&["run"])).unwrap(), Command::Run);
+    fn run_takes_only_optional_watch() {
+        assert_eq!(
+            parse(&args(&["run"])).unwrap(),
+            Command::Run { watch: false }
+        );
+        assert_eq!(
+            parse(&args(&["run", "--watch"])).unwrap(),
+            Command::Run { watch: true }
+        );
         let err = parse(&args(&["run", "scene"])).unwrap_err();
-        assert!(err.contains("不接受参数"), "提示要说清 run 不再收 scene：{err}");
+        assert!(err.contains("不认识参数"), "提示要说清 run 只收 --watch：{err}");
     }
 
     #[test]

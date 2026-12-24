@@ -56,9 +56,19 @@ references: [tools-cli, tools-edit]
 - 代价：`geese_game` 链接 `python3XX.dll`，运行需要 python 的安装目录在 `PATH` 上；`geese` CLI 启动调试窗口时会先把 `python -c "import sys;print(sys.base_prefix)"` 前置到子进程 `PATH`（见 `tools-cli`）。
 - `extension-module` 模式不会自动初始化解释器，场景预览入口显式调 `pyo3::prepare_freethreaded_python()`。
 
+## 热重载（`geese run --watch`）
+
+- 开启方式：环境变量 `GEESE_WATCH` 为 `1`/`true`/`yes`/`on`（`geese run --watch` 给子进程设置）；未开启时不创建 watcher。
+- 监听范围：`<项目>/assets/` 递归（`asset::hot_reload::HotReloadManager`，扩展名 json/py/png/jpg/jpeg/gltf/glb）；着色器 `.wesl` 仍由 `render::shader` 自己的 watcher 处理（generation 变更 → 重建 pipeline）。
+- 变更分类与动作：
+  - `.material.json` / 贴图 → 从**基准材质库**（glTF + 内置兜底，不含补丁）重建材质库（重新应用 `.material.json` 与贴图槽），重建 `SceneRenderer`，并清空 `WgpuSceneRenderer` 的资源缓存（贴图句柄可能复用旧下标）；不动场景节点/物理/脚本。
+  - 当前场景文件 / `.gltf`/`.glb` / `.prefab.json` → 整场景重载（重新读场景与材质，物理世界重建，**相机/窗口状态保留**）；场景重载后强制重建全部 behavior 脚本。
+  - `.py` → `BehaviorHost::reload`：旧实例 `end()` → 清空模块缓存（重新读源码）→ 按当前场景重新实例化并 `start()`。
+- 失败策略：重载失败保留上一版场景/材质并写 `log::error!`，不退出窗口；`geese reload` 仍是重启进程的兵底手段。
+
 ## 推迟
 
 - Prefab 实例 / 嵌套 prefab 节点绑脚本。
 - 脚本之间通信、事件总线、跨对象查询（第一版只给自己的变换）。
 - 编辑器预览（`tools/edit/scene`）跑脚本；它只把 `script` 字段原样保留。
-- 脚本热重载（`geese reload` 重启窗口即可）。
+- 场景热重载保留运行时实体状态（当前重建场景/物理，只保留相机）。

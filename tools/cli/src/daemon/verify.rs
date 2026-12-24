@@ -23,7 +23,7 @@ pub fn preview_command(
         PreviewMode::Command { program, args } => Ok((program.clone(), args.clone())),
         PreviewMode::Auto => {
             let project_config = project::load(worktree)?;
-            let launch = dev::plan(worktree, &project_config)?;
+            let launch = dev::plan(worktree, &project_config, false)?;
             Ok((launch.program, launch.args))
         }
     }

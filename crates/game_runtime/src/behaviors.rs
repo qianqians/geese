@@ -187,6 +187,15 @@ impl BehaviorHost {
         }
     }
 
+    /// 强制重建（热重载）：`end()` 旧实例 → 清空模块缓存（重新读盘上的 `.py` 源码）
+    /// → 按当前场景重新 `sync()`（实例化并 `start()`）。
+    pub fn reload(&mut self, py: Python<'_>, scene: &Scene) -> PyResult<()> {
+        self.end(py)?;
+        self.modules.clear();
+        self.signature = 0;
+        self.sync(py, scene)
+    }
+
     /// 场景的脚本集合变了就重建：先 `end()` 旧的，再实例化 + `start()` 新的。
     ///
     /// 场景里没有脚本时什么也不做（`signature` 会记住空集合）。

@@ -19,7 +19,7 @@ references: [tools-edit]
 | --- | --- | --- |
 | `geese create proj` | 当前目录建最小工程。当前目录**或任一上级**已有 `config/project.toml` → 打印工程路径、码 0、什么都不改；目录非空 → 报错码 1 | 目录非空 |
 | `geese scene` / `material` / `animation` | 把工程根作为 `--workdir` 前台启动对应编辑器，退出码跟随编辑器 | 不在工程内 / 找不到二进制 |
-| `geese run` | 前台拉起调试窗口并透传 stdio，退出码跟随子进程 | 见下 |
+| `geese run [--watch]` | 前台拉起调试窗口并透传 stdio，退出码跟随子进程；`--watch` 给子进程设 `GEESE_WATCH=1`（运行时监听 `assets/` 做材质/场景/脚本热重载，不重启进程） | 见下 |
 | `geese reload` | 杀掉 `.geese/dev.json` 记录的调试窗口，再按记录的 argv 前台重拉 | 记录损坏时当作没有记录 |
 | `geese build [--release] [game\|editors\|cook\|all]` | 在各自 crate 目录里 `cargo build`（见「`build` 子命令」）；某步失败立即停止并返回 cargo 的退出码 | 找不到仓库根 / 目录 / 工程 Cargo 入口 |
 | `geese cook [--force] [--check] [路径...]` | 把工程根作为 `--workdir` 前台拉起 `geese-cook`（`crates/asset` 的 `geese-cook` 二进制，`--features cooking`）：烘焙 `assets/` 下纹理与模型到 `.geese/cooked/`，按内容哈希增量，退出码跟随它；`--help` 打印 cook 用法 | 不在工程内 / 找不到二进制 |
@@ -71,8 +71,10 @@ references: [tools-edit]
 
 ```json
 { "pid": 1234, "cwd": "<启动时的工作目录>", "argv": ["<程序>", "…参数"],
-  "kind": "scene | python", "started_at": 1763000000 }
+  "kind": "scene | python", "started_at": 1763000000, "watch": false }
 ```
+
+- `watch` 是启动时是否传了 `--watch`；`reload` 按记录重放（旧记录缺该字段时按 false）。
 
 - `reload` 只认这份记录，因此能和 `run` 在不同终端里配合；记录缺失/损坏 → 打印一句「没有记录」并按 `run` 重新规划，而不是失败。
 - **退出时只删除 pid 与自己子进程相同的记录**，且删除方式是「先改名挪开、核对内容」——`reload` 杀掉旧进程后会立刻写新记录，直接 `读-比较-删除` 有窗口把新记录删掉（已用单测钉住）。
