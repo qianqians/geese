@@ -113,6 +113,26 @@ pub fn plan(
                     ));
                 }
             }
+            BuildTarget::Cook => {
+                let repo = repo.ok_or_else(|| {
+                    "找不到引擎仓库根（向上寻找 tools/edit 目录）；`geese build cook` 需要从引擎仓库里构建的 geese，或在仓库目录内运行".to_string()
+                })?;
+                let mut args = vec!["build".to_string()];
+                if options.release {
+                    args.push("--release".to_string());
+                }
+                args.extend([
+                    "--bin".to_string(),
+                    "geese-cook".to_string(),
+                    "--features".to_string(),
+                    "cooking".to_string(),
+                ]);
+                steps.push(BuildStep {
+                    label: "geese-cook".to_string(),
+                    args,
+                    dir: existing_dir(&repo.join("crates").join("asset"))?,
+                });
+            }
         }
     }
     Ok(steps)
@@ -155,6 +175,7 @@ mod tests {
         let repo = root.join("repo");
         for dir in [
             "crates/game_runtime",
+            "crates/asset",
             "tools/edit",
             "tools/edit/scene",
             "tools/edit/material",
@@ -247,6 +268,27 @@ mod tests {
         for step in &steps {
             assert_eq!(step.args, vec!["build".to_string(), "--release".to_string()]);
         }
+    }
+
+    #[test]
+    fn cook_builds_geese_cook_binary_in_asset_dir() {
+        let root = workspace("cook");
+        let repo = fake_repo(&root);
+
+        let steps = plan(&root, Some(&repo), &opts(true, &[BuildTarget::Cook])).unwrap();
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].dir, repo.join("crates/asset"));
+        assert_eq!(
+            steps[0].args,
+            vec![
+                "build".to_string(),
+                "--release".to_string(),
+                "--bin".to_string(),
+                "geese-cook".to_string(),
+                "--features".to_string(),
+                "cooking".to_string(),
+            ]
+        );
     }
 
     #[test]

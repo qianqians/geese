@@ -24,6 +24,10 @@ fn main() {
             print!("{}", cli::BUILD_USAGE);
             0
         }
+        Ok(Command::CookHelp) => {
+            print!("{}", cli::COOK_USAGE);
+            0
+        }
         Err(message) => {
             eprintln!("{message}\n");
             eprint!("{}", cli::USAGE);
@@ -51,6 +55,8 @@ fn execute(command: Command) -> Result<i32, String> {
         Command::Reload => reload(&cwd),
         Command::Build(options) => build(&cwd, &options),
         Command::BuildHelp => Ok(0),
+        Command::Cook(options) => run_cook(&cwd, &options),
+        Command::CookHelp => Ok(0),
         Command::Ai(args) => run_ai(&args, &cwd),
         Command::Validate { json, path } => run_validate(&cwd, json, path),
         Command::Daemon(action) => daemon::run(&cwd, action),
@@ -171,6 +177,33 @@ fn reload(cwd: &Path) -> Result<i32, String> {
 
     println!("重新拉起：{}（{}）", launch.program.display(), launch.kind);
     dev::run_foreground(&root, &launch)
+}
+
+/// `geese cook`：定位工程并前台拉起 `geese-cook`，退出码跟随它。
+fn run_cook(cwd: &Path, options: &cli::CookOptions) -> Result<i32, String> {
+    let root = project::require_root(cwd)?;
+    let exe = binaries::resolve(binaries::Binary::Cook)
+        .map_err(|missing| missing.to_string())?;
+
+    let mut command = Process::new(&exe);
+    command.arg("--workdir").arg(&root);
+    if options.force {
+        command.arg("--force");
+    }
+    if options.check {
+        command.arg("--check");
+    }
+    for path in &options.paths {
+        command.arg(path);
+    }
+
+    let status = command
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status()
+        .map_err(|e| format!("启动 {} 失败：{e}", exe.display()))?;
+    Ok(status.code().unwrap_or(1))
 }
 
 fn run_validate(cwd: &Path, json: bool, path: Option<String>) -> Result<i32, String> {

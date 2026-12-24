@@ -55,6 +55,8 @@ pub enum BuildTarget {
     Game,
     /// 三个编辑器工具：scene / material-editor / animation-preview。
     Editors,
+    /// 资产烘焙工具 `geese-cook`（`crates/asset`，`cooking` feature）。
+    Cook,
 }
 
 /// `build` 命令的参数。
@@ -64,6 +66,17 @@ pub struct BuildOptions {
     pub release: bool,
     /// 要构建的目标（至少一个）。
     pub targets: Vec<BuildTarget>,
+}
+
+/// `cook` 命令的参数。
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct CookOptions {
+    /// 忽略清单与产物，全部重新烘焙。
+    pub force: bool,
+    /// 只检查、不写盘；有过期条目退出码非零。
+    pub check: bool,
+    /// 可选路径过滤（相对工程根）；空 = 全部。
+    pub paths: Vec<String>,
 }
 
 /// 一条待执行的命令。
@@ -77,10 +90,14 @@ pub enum Command {
     Run,
     /// `reload`
     Reload,
-    /// `build [--release] [game|editors|all]`
+    /// `build [--release] [game|editors|cook|all]`
     Build(BuildOptions),
     /// `build --help`
     BuildHelp,
+    /// `cook [--force] [--check] [路径...]`
+    Cook(CookOptions),
+    /// `cook --help`
+    CookHelp,
     /// `ai [参数...]`
     Ai(Vec<String>),
     /// `validate [--json] [路径]`
@@ -103,7 +120,8 @@ pub const USAGE: &str = "\
   animation     打开动画预览
   run           拉起调试窗口：有 Python 游戏就跑游戏，否则预览工程场景（前台，Ctrl+C 结束）
   reload        重启当前调试窗口（读 `.geese/dev.json` 记下的进程）
-  build         构建工程需要的运行时/编辑器（`geese build [--release] [game|editors|all]`，见 `geese build --help`）
+  build         构建工程需要的运行时/编辑器/烘焙工具（`geese build [--release] [game|editors|cook|all]`，见 `geese build --help`）
+  cook [--force] [--check] [路径...]  烘焙资产到 .geese/cooked（内容哈希增量；--check 只检查不改盘）
   ai [参数...]  在工程根下启动内置 AI Agent（无参进入交互式 TUI，带参数原样透传）
   validate [--json] [路径]  静态校验场景/材质文件（JSON 语法、字段与引用）；省略路径校验全部
   daemon [start|stop|status]  本工程的后台开发守护进程
@@ -120,14 +138,28 @@ pub const BUILD_USAGE: &str = "\
 目标（缺省 game）：
   game      构建引擎运行时 geese_game；Python 游戏工程改为构建工程自己的 Cargo 入口
   editors   构建三个编辑器工具：scene / material-editor / animation-preview
-  all       game + editors
+  cook      构建资产烘焙工具 geese-cook（在 crates/asset 加 --features cooking）
+  all       game + editors + cook
 
 选项：
   --release  release 构建（默认 debug）
   help       显示本用法
 
 每个目标在各自 crate 目录里运行 `cargo build`，因此 `tools/.cargo/config.toml` 的静态 CRT
-等按目录查找的配置照常生效。`geese run` / 编辑器本身不会自动构建，先跑 `geese build`。
+等按目录查找的配置照常生效。`geese run` / 编辑器 / `geese cook` 本身不会自动构建，先跑 `geese build`。
+";
+
+/// `cook` 子命令的用法（`geese cook --help`）。
+pub const COOK_USAGE: &str = "\
+用法：geese cook [选项] [路径...]
+
+烘焙工程 assets/ 下的纹理（.png/.jpg/.jpeg）与模型（.gltf/.glb）到 .geese/cooked/，
+并维护 cook.manifest.json（按内容哈希跳过未变资产）。
+
+选项：
+  --force   忽略清单与产物，全部重新烘焙
+  --check   只检查是否有过期/缺失的产物，不写任何文件；有过期时退出码 1
+  路径...   可选：只处理这些路径（相对工程根），例如 assets/textures
 ";
 
 /// 解析失败：`message` 面向用户，调用方补上用法并以参数错误（码 2）退出。
@@ -182,6 +214,15 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             parse_build(rest)
         }
         "ai" => Ok(Command::Ai(rest.to_vec())),
+        "cook" => {
+            if rest
+                .iter()
+                .any(|arg| matches!(arg.as_str(), "help" | "--help" | "-h"))
+            {
+                return Ok(Command::CookHelp);
+            }
+            parse_cook(rest)
+        }
         "validate" => parse_validate(rest),
         "daemon" => parse_daemon(rest),
         other => Err(format!("未知子命令：{other}")),
@@ -214,6 +255,30 @@ fn parse_daemon(rest: &[String]) -> Result<Command, String> {
             "未知的 daemon 子命令：{other}（可用：start / stop / status）"
         )),
     }
+}
+
+/// 解析 `cook` 的参数：`[--force] [--check] [路径...]`。
+fn parse_cook(rest: &[String]) -> Result<Command, String> {
+    let mut force = false;
+    let mut check = false;
+    let mut paths = Vec::new();
+    for arg in rest {
+        match arg.as_str() {
+            "--force" => force = true,
+            "--check" => check = true,
+            other if other.starts_with('-') => {
+                return Err(format!(
+                    "`cook` 不认识参数：{other}（可用：--force、--check、[路径...]）"
+                ));
+            }
+            other => paths.push(other.to_string()),
+        }
+    }
+    Ok(Command::Cook(CookOptions {
+        force,
+        check,
+        paths,
+    }))
 }
 
 /// 解析 `validate` 的参数：`[--json] [路径]`。
@@ -249,13 +314,15 @@ fn parse_build(rest: &[String]) -> Result<Command, String> {
             "--release" => release = true,
             "game" => add(BuildTarget::Game),
             "editors" => add(BuildTarget::Editors),
+            "cook" => add(BuildTarget::Cook),
             "all" => {
                 add(BuildTarget::Game);
                 add(BuildTarget::Editors);
+                add(BuildTarget::Cook);
             }
             other => {
                 return Err(format!(
-                    "`build` 不认识参数：{other}（可用目标：game / editors / all；选项：--release）"
+                    "`build` 不认识参数：{other}（可用目标：game / editors / cook / all；选项：--release）"
                 ));
             }
         }
@@ -384,9 +451,9 @@ mod tests {
             parse(&args(&["build", "all", "game"])).unwrap(),
             Command::Build(BuildOptions {
                 release: false,
-                targets: vec![BuildTarget::Game, BuildTarget::Editors],
+                targets: vec![BuildTarget::Game, BuildTarget::Editors, BuildTarget::Cook],
             }),
-            "all 展开为 game + editors，重复目标只出现一次"
+            "all 展开为 game + editors + cook，重复目标只出现一次"
         );
         assert_eq!(
             parse(&args(&["build", "game", "editors"])).unwrap(),
@@ -403,6 +470,26 @@ mod tests {
         assert!(err.contains("--watch"), "{err}");
         assert_eq!(parse(&args(&["build", "--help"])).unwrap(), Command::BuildHelp);
         assert_eq!(parse(&args(&["build", "help"])).unwrap(), Command::BuildHelp);
+    }
+
+    #[test]
+    fn cook_parses_flags_paths_and_help() {
+        assert_eq!(
+            parse(&args(&["cook"])).unwrap(),
+            Command::Cook(CookOptions::default())
+        );
+        assert_eq!(
+            parse(&args(&["cook", "--force", "--check", "assets/textures"])).unwrap(),
+            Command::Cook(CookOptions {
+                force: true,
+                check: true,
+                paths: vec!["assets/textures".to_string()],
+            })
+        );
+        assert_eq!(parse(&args(&["cook", "--help"])).unwrap(), Command::CookHelp);
+        assert_eq!(parse(&args(&["cook", "help"])).unwrap(), Command::CookHelp);
+        assert!(parse(&args(&["cook", "--bogus"])).is_err());
+        assert!(parse(&args(&["build", "cook"])).is_ok());
     }
 
     #[test]

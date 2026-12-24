@@ -16,6 +16,8 @@ pub enum Binary {
     Game,
     /// 内置 Geese AI Agent `geese-agent`（`tools/cli/agent`）。
     Agent,
+    /// 资产烘焙工具 `geese-cook`（`crates/asset`，`cooking` feature）。
+    Cook,
 }
 
 impl Binary {
@@ -25,6 +27,7 @@ impl Binary {
             Binary::Editor(editor) => editor.binary(),
             Binary::Game => "geese_game",
             Binary::Agent => "geese-agent",
+            Binary::Cook => "geese-cook",
         };
         format!("{stem}{}", std::env::consts::EXE_SUFFIX)
     }
@@ -37,6 +40,9 @@ impl Binary {
             }
             Binary::Game => "cd crates/game_runtime && cargo build".to_string(),
             Binary::Agent => "cd tools/cli/agent && bun install && bun run build".to_string(),
+            Binary::Cook => {
+                "cd crates/asset && cargo build --features cooking --bin geese-cook".to_string()
+            }
         }
     }
 
@@ -61,6 +67,7 @@ impl Binary {
                 "crates/game_runtime/target/release",
             ],
             Binary::Agent => &["tools/cli/agent/dist"],
+            Binary::Cook => &["crates/asset/target/debug", "crates/asset/target/release"],
         }
     }
 }
@@ -238,6 +245,14 @@ mod tests {
         assert!(dirs.contains(&"crates/game_runtime/target/debug"));
         assert!(Binary::Game.file_name().starts_with("geese_game"));
         assert!(Binary::Game.build_hint().contains("crates/game_runtime"));
+    }
+
+    #[test]
+    fn cook_binary_points_to_asset_target() {
+        let dirs = Binary::Cook.repo_dirs();
+        assert!(dirs.contains(&"crates/asset/target/debug"));
+        assert_eq!(Binary::Cook.file_name().starts_with("geese-cook"), true);
+        assert!(Binary::Cook.build_hint().contains("cooking"));
     }
 
     #[test]
