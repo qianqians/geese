@@ -128,6 +128,13 @@ pub struct GameState {
     scene_file: String,
     /// 工程 `assets/` 的文件监听（仅 `GEESE_WATCH=1` 时创建）。
     watcher: Option<crate::hot_reload::ProjectWatcher>,
+
+    /// 游戏内 HUD（由 `<project>/assets/ui/*.ui.json` 构建的 `GameUI`）。
+    pub ui: ui::game_ui::GameUI,
+    /// UI 的 2D 叠加渲染器（字体图集 + 批量四边形）。
+    ui_renderer: render::UiRenderer,
+    /// 字体图集（按需光栅化字形；像素变化时上传给 `ui_renderer`）。
+    ui_font_atlas: ui::game_ui::font::FontAtlas,
 }
 
 /// 从基准材质库（glTF + 内置兜底）重新应用项目 `.material.json` 补丁与 v2 贴图槽。
@@ -404,6 +411,26 @@ impl GameState {
             None
         };
 
+        // ── 游戏内 UI：assets/ui/*.ui.json → GameUI HUD 层 ──
+        let mut game_ui = ui::game_ui::GameUI::new(size.width as f32, size.height as f32);
+        let ui_docs = ui::game_ui::doc::load_project_ui(&project_root);
+        for (index, doc) in ui_docs.iter().enumerate() {
+            game_ui.add_overlay(doc.to_overlay(&format!("ui{index}")));
+        }
+        log::info!(
+            "[ui] 加载 {} 个 HUD 层（{} 个控件）",
+            ui_docs.len(),
+            ui_docs.iter().map(|doc| doc.widgets.len()).sum::<usize>()
+        );
+        let ui_font_atlas = ui::game_ui::font::FontAtlas::load_project(&project_root);
+        let ui_renderer = render::UiRenderer::new(
+            &device,
+            &queue,
+            surface_format,
+            size.width.max(1),
+            size.height.max(1),
+        );
+
         Ok(Self {
             window,
             surface,
@@ -432,6 +459,9 @@ impl GameState {
             project_dir: project_root,
             scene_file: scene_file.to_string(),
             watcher,
+            ui: game_ui,
+            ui_renderer,
+            ui_font_atlas,
         })
     }
 
@@ -476,6 +506,9 @@ impl GameState {
         self.renderer
             .resize(&self.device, &self.queue, width, height, 0.1, 500.0);
         self.camera.update_aspect(width, height);
+        self.ui.set_screen_size(width as f32, height as f32);
+        self.ui_renderer
+            .update_screen(&self.queue, width as f32, height as f32);
     }
 
     pub fn update(&mut self, dt: f32) {
@@ -498,19 +531,36 @@ impl GameState {
             return false;
         }
         log::info!(
-            "[hot-reload] 检测到变更：{}（材质={}，场景={}，脚本={}）",
+            "[hot-reload] 检测到变更：{}（材质={}，场景={}，脚本={}，UI={}）",
             batch.changed.join(", "),
             batch.materials,
             batch.scene,
-            batch.scripts
+            batch.scripts,
+            batch.ui
         );
+        let mut reset_scripts = false;
         if batch.scene {
-            return self.reload_scene();
-        }
-        if batch.materials {
+            reset_scripts = self.reload_scene();
+        } else if batch.materials {
             self.reload_materials();
         }
-        batch.scripts
+        if batch.ui {
+            self.reload_ui();
+        }
+        reset_scripts || batch.scripts
+    }
+
+    /// UI 热重载：重新读取 `<project>/assets/ui/*.ui.json` 并重建 HUD 层。
+    fn reload_ui(&mut self) {
+        let width = self.config.width as f32;
+        let height = self.config.height as f32;
+        let mut ui = ui::game_ui::GameUI::new(width, height);
+        let docs = ui::game_ui::doc::load_project_ui(&self.project_dir);
+        for (index, doc) in docs.iter().enumerate() {
+            ui.add_overlay(doc.to_overlay(&format!("ui{index}")));
+        }
+        self.ui = ui;
+        log::info!("[hot-reload] UI 已重载：{} 个 HUD 层", docs.len());
     }
 
     /// 材质热重载：从基准材质库（glTF + 内置）重新应用 `.material.json` 补丁与贴图槽。
@@ -617,11 +667,65 @@ impl GameState {
                 .render(&self.device, &mut encoder, &surface_view, Some(&self.depth_view));
         }
 
+        // ── UI overlay：2D HUD 盖在最终 surface（post/直出结果）上 ──
+        self.draw_ui(&mut encoder, &surface_view);
+
         self.queue.submit(std::iter::once(encoder.finish()));
         output.present();
         self.frame_index = self.frame_index.wrapping_add(1);
 
         Ok(())
+    }
+
+    /// 构建本帧 UI 网格并叠画到 `target`（无深度、alpha 混合、`LoadOp::Load`）。
+    fn draw_ui(&mut self, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView) {
+        let mesh = {
+            let draw_list = self.ui.draw();
+            ui::game_ui::render::build_ui_mesh(draw_list, &mut self.ui_font_atlas)
+        };
+        if self.ui_font_atlas.take_dirty() {
+            self.ui_renderer.upload_atlas(
+                &self.device,
+                &self.queue,
+                self.ui_font_atlas.width(),
+                self.ui_font_atlas.height(),
+                self.ui_font_atlas.pixels(),
+            );
+        }
+        let vertices: Vec<render::UiVertex> = mesh
+            .vertices
+            .iter()
+            .map(|vertex| render::UiVertex {
+                position: vertex.position,
+                uv: vertex.uv,
+                color: vertex.color,
+            })
+            .collect();
+        self.ui_renderer
+            .upload_mesh(&self.device, &self.queue, &vertices, &mesh.indices);
+        self.ui_renderer.update_screen(
+            &self.queue,
+            self.config.width as f32,
+            self.config.height as f32,
+        );
+        if !self.ui_renderer.has_draw() {
+            return;
+        }
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("ui overlay pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+        self.ui_renderer.draw(&mut pass);
     }
 }
 
@@ -702,6 +806,11 @@ pub fn run_event_loop(
     let mut keys_pressed = std::collections::HashSet::new();
     let mut mouse_delta = (0.0f32, 0.0f32);
     let mut cursor_grabbed = false;
+    // 游戏内 UI 指针状态（物理像素；与 surface / GameUI 屏幕尺寸一致）
+    let mut cursor_position = (0.0f32, 0.0f32);
+    let mut ui_pointer_down = false;
+    let mut ui_just_pressed = false;
+    let mut ui_just_released = false;
 
     #[allow(deprecated)]
     let _ = event_loop.run(move |event, window_target| {
@@ -742,6 +851,23 @@ pub fn run_event_loop(
                 WindowEvent::CursorEntered { .. } => {
                     cursor_grabbed = true;
                 }
+                WindowEvent::CursorMoved { position, .. } => {
+                    cursor_position = (position.x as f32, position.y as f32);
+                }
+                WindowEvent::MouseInput {
+                    state: element_state,
+                    button: winit::event::MouseButton::Left,
+                    ..
+                } => {
+                    let pressed = element_state == ElementState::Pressed;
+                    if pressed && !ui_pointer_down {
+                        ui_just_pressed = true;
+                    }
+                    if !pressed && ui_pointer_down {
+                        ui_just_released = true;
+                    }
+                    ui_pointer_down = pressed;
+                }
                 _ => {}
             },
             Event::DeviceEvent { event, .. } => {
@@ -762,6 +888,18 @@ pub fn run_event_loop(
                 let scripts_dirty = state.poll_hot_reload();
                 #[cfg(not(feature = "behaviors"))]
                 let _ = scripts_dirty;
+
+                // 游戏内 UI：输入快照 → update（layout 在本帧内完成，render 时 draw）
+                let ui_input = ui::game_ui::widget::GameInput {
+                    pointer_x: cursor_position.0,
+                    pointer_y: cursor_position.1,
+                    just_pressed: ui_just_pressed,
+                    just_released: ui_just_released,
+                    pressed: ui_pointer_down,
+                };
+                state.ui.update(dt, &ui_input);
+                ui_just_pressed = false;
+                ui_just_released = false;
 
                 // 摄像机输入——路由到当前模式
                 const MOVE_SPEED: f32 = 5.0;
@@ -1086,5 +1224,167 @@ mod tests {
         assert_eq!(textures2.loaded, 0);
 
         fs::remove_dir_all(&project).ok();
+    }
+
+    /// 离屏渲染一帧 UI（矩形 + 文本），读回像素验证真的画出来了。
+    /// 无可用 GPU 适配器时直接跳过（不把 CI 环境卡死）。
+    #[test]
+    fn ui_offscreen_render_draws_rect_and_text() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::all(),
+            ..Default::default()
+        });
+        let Some(adapter) = pollster::block_on(instance.request_adapter(
+            &wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                compatible_surface: None,
+                force_fallback_adapter: false,
+            },
+        )) else {
+            return;
+        };
+        let Ok((device, queue)) = pollster::block_on(adapter.request_device(
+            &wgpu::DeviceDescriptor {
+                label: Some("ui test device"),
+                required_features: wgpu::Features::empty(),
+                required_limits: wgpu::Limits::default(),
+                memory_hints: wgpu::MemoryHints::default(),
+            },
+            None,
+        )) else {
+            return;
+        };
+
+        let width = 256u32;
+        let height = 128u32;
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("ui test target"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut ui_renderer = render::UiRenderer::new(&device, &queue, format, width, height);
+
+        let project = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-artifacts")
+            .join("ui_offscreen");
+        let mut atlas = ui::game_ui::font::FontAtlas::load_project(&project);
+        let mesh = {
+            let mut draw = ui::game_ui::widget::DrawList::new();
+            draw.fill_rect(
+                ui::game_ui::layout::Rect::new(8.0, 8.0, 60.0, 30.0),
+                [1.0, 0.0, 0.0, 1.0],
+            );
+            draw.draw_text(8.0, 48.0, "UI 文本 OK", 20.0, [1.0, 1.0, 1.0, 1.0]);
+            ui::game_ui::render::build_ui_mesh(&draw, &mut atlas)
+        };
+        ui_renderer.upload_atlas(&device, &queue, atlas.width(), atlas.height(), atlas.pixels());
+        let vertices: Vec<render::UiVertex> = mesh
+            .vertices
+            .iter()
+            .map(|v| render::UiVertex {
+                position: v.position,
+                uv: v.uv,
+                color: v.color,
+            })
+            .collect();
+        ui_renderer.upload_mesh(&device, &queue, &vertices, &mesh.indices);
+        assert!(ui_renderer.has_draw());
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("ui test encoder"),
+        });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("ui test pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            ui_renderer.draw(&mut pass);
+        }
+        let bytes_per_row = width * 4;
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ui test readback"),
+            size: (bytes_per_row * height) as wgpu::BufferAddress,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        encoder.copy_texture_to_buffer(
+            wgpu::ImageCopyTexture {
+                texture: &target,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::ImageCopyBuffer {
+                buffer: &readback,
+                layout: wgpu::ImageDataLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bytes_per_row),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(std::iter::once(encoder.finish()));
+
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = tx.send(result);
+        });
+        let _ = device.poll(wgpu::Maintain::Wait);
+        rx.recv().unwrap().unwrap();
+        let data = slice.get_mapped_range();
+        let pixel = |x: u32, y: u32| -> [u8; 4] {
+            let i = ((y * width + x) * 4) as usize;
+            [data[i], data[i + 1], data[i + 2], data[i + 3]]
+        };
+
+        // 红矩形中心
+        let red = pixel(20, 20);
+        assert!(red[0] > 200 && red[1] < 40 && red[2] < 40, "红矩形像素：{red:?}");
+        // 远处背景（清屏黑）
+        let bg = pixel(250, 5);
+        assert!(bg[0] < 10 && bg[1] < 10 && bg[2] < 10, "背景像素：{bg:?}");
+        // 文本区域：有字体时应出现非黑像素（白字抗锯齿）
+        if atlas.has_font() {
+            let mut bright = 0;
+            for y in 44..80 {
+                for x in 8..160 {
+                    let p = pixel(x, y);
+                    if p[0] > 60 || p[1] > 60 || p[2] > 60 {
+                        bright += 1;
+                    }
+                }
+            }
+            assert!(bright > 20, "文本应有可见像素，实际只有 {bright}");
+        }
+        drop(data);
+        readback.unmap();
     }
 }

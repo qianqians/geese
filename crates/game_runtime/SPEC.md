@@ -66,6 +66,15 @@ references: [tools-cli, tools-edit]
   - `.py` → `BehaviorHost::reload`：旧实例 `end()` → 清空模块缓存（重新读源码）→ 按当前场景重新实例化并 `start()`。
 - 失败策略：重载失败保留上一版场景/材质并写 `log::error!`，不退出窗口；`geese reload` 仍是重启进程的兵底手段。
 
+## 游戏内 UI（`game_ui`）
+
+- 文档：`<project>/assets/ui/*.ui.json`（版本 1，一个文件 = 一个 HUD 层 `HudOverlay`）；格式与严格校验在 `ui::game_ui::doc`（未知类型/字段/版本报错并跳过该文件）。
+- 启动时按文件名排序加载全部文档加入 `GameUI`；`GEESE_WATCH=1` 时 `assets/ui/*.ui.json` 变化触发 UI 重建（`[hot-reload] UI 已重载`）。
+- 字体：`FontAtlas::load_project` 优先 `assets/fonts/*.ttf|otf|ttc`，否则平台系统字体；无字体时文本不显示，矩形控件仍可绘制。字形按 `(字符, 像素字号)` 缓存到 512×512 RGBA8 图集（左上角 1×1 白像素供纯色矩形）。
+- 渲染：`game_ui::render::build_ui_mesh(DrawList)` → `render::UiRenderer`（复用 `sprite.wesl` 的正交投影，无深度、alpha 混合，最终以 `LoadOp::Load` 叠在 surface 上）；逻辑像素与窗口物理像素 1:1（左上角原点，y 向下）。
+- 输入：winit 光标位置 + 左键按下/抬起 → `GameInput` 每帧喂 `GameUI::update`；窗口 resize 同步 `set_screen_size`。
+- 已知限制：`DrawCmd::Texture`（`Image` 控件）暂用白像素 + tint 占位，外部纹理注册表未接；无字距/富文本。
+
 ## 推迟
 
 - Prefab 实例 / 嵌套 prefab 节点绑脚本。

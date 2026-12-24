@@ -22,8 +22,11 @@
 //! let draw_list = gui.draw();
 //! ```
 
+pub mod doc;
+pub mod font;
 pub mod hud;
 pub mod layout;
+pub mod render;
 pub mod widget;
 
 use hud::HudOverlay;

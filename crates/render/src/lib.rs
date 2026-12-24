@@ -29,6 +29,7 @@ pub mod water;
 pub mod wgpu_ibl_baker;
 pub mod wgpu_renderer;
 pub mod sprite;
+pub mod ui_renderer;
 
 pub use cluster::{
     ClusterUniform, CLUSTER_DEPTH_SLICES, CLUSTER_TILES_X, CLUSTER_TILES_Y, TOTAL_CLUSTERS,
@@ -91,5 +92,6 @@ pub use reflection_probe::{
 pub use wgpu;
 
 pub use sprite::{Sprite, SpriteBatch, SpriteCameraUniform, SpriteRenderer, SpriteVertex};
+pub use ui_renderer::{UiRenderer, UiVertex};
 
 pub mod shader;

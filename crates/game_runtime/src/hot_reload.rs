@@ -42,6 +42,8 @@ pub struct HotReloadBatch {
     pub scene: bool,
     /// `.py` 脚本变化 → 重新实例化 behavior。
     pub scripts: bool,
+    /// `assets/ui/*.ui.json` 变化 → 重新加载 HUD 文档。
+    pub ui: bool,
 }
 
 impl HotReloadBatch {
@@ -51,7 +53,7 @@ impl HotReloadBatch {
 
     /// 有需要真正应用的重载动作吗（纯无关文件变化时为 false）。
     pub fn has_actions(&self) -> bool {
-        self.materials || self.scene || self.scripts
+        self.materials || self.scene || self.scripts || self.ui
     }
 }
 
@@ -137,6 +139,8 @@ pub fn classify_changes(
         } else if is_texture(&lower) {
             // 贴图可能被材质槽引用：重载材质库时会重新读图。
             batch.materials = true;
+        } else if lower.starts_with("assets/ui/") && lower.ends_with(".ui.json") {
+            batch.ui = true;
         } else if lower.ends_with(".scene.json") {
             if normalize_rel(&rel) == current_scene {
                 batch.scene = true;
@@ -223,6 +227,16 @@ mod tests {
         let batch = classify(&["assets/notes.txt", "assets/config/other.json"]);
         assert_eq!(batch.changed.len(), 2);
         assert!(!batch.has_actions(), "{batch:?}");
+    }
+
+    #[test]
+    fn ui_document_change_reloads_ui() {
+        let batch = classify(&["assets/ui/hud.ui.json"]);
+        assert!(
+            batch.ui && !batch.scene && !batch.materials && !batch.scripts,
+            "{batch:?}"
+        );
+        assert!(batch.has_actions());
     }
 
     #[test]

@@ -32,6 +32,7 @@ bytemuck = "1.16"
 pollster = "0.3"
 
 render = { path = "../render" }
+ui = { path = "../ui" }
 material = { path = "../material", features = ["texture-loading"] }
 scene = { path = "../scene", features = ["physics"] }
 camera = { path = "../camera" }
