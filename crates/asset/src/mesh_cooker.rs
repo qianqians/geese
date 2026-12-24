@@ -196,7 +196,9 @@ impl MeshCooker {
         let vertex_count = vertices.len() / stride;
         let mut new_verts = Vec::new();
         let mut new_idxs = Vec::with_capacity(indices.len());
-        let mut seen: HashMap<[u8; POSITION_SIZE], u32> = HashMap::new();
+        // 按**整条顶点**（位置 + 法线 + UV）去重：只按位置合并会把 UV 接缝/
+        // 硬边处的不同顶点合成一个，导致贴图与法线被拉坏。
+        let mut seen: HashMap<Vec<u8>, u32> = HashMap::new();
 
         for &idx in indices {
             let i = idx as usize;
@@ -204,14 +206,13 @@ impl MeshCooker {
                 continue;
             }
             let base = i * stride;
-            let pos_bytes: [u8; POSITION_SIZE] =
-                vertices[base..base + POSITION_SIZE].try_into().unwrap();
+            let vertex_bytes = vertices[base..base + stride].to_vec();
 
-            if let Some(&new_idx) = seen.get(&pos_bytes) {
+            if let Some(&new_idx) = seen.get(&vertex_bytes) {
                 new_idxs.push(new_idx);
             } else {
                 let new_idx = (new_verts.len() / stride) as u32;
-                seen.insert(pos_bytes, new_idx);
+                seen.insert(vertex_bytes, new_idx);
                 new_verts.extend_from_slice(&vertices[base..base + stride]);
                 new_idxs.push(new_idx);
             }

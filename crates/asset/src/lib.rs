@@ -14,12 +14,15 @@ pub mod database;
 pub mod dependency_scanner;
 pub mod bundle;
 pub mod async_loader;
+pub mod cooked;
 #[cfg(feature = "hot-reload")]
 pub mod hot_reload;
 #[cfg(feature = "cooking")]
 pub mod texture_cooker;
 #[cfg(feature = "cooking")]
 pub mod mesh_cooker;
+#[cfg(feature = "cooking")]
+pub mod cook;
 
 use std::any::{Any, TypeId};
 use std::collections::HashMap;

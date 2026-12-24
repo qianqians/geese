@@ -3,6 +3,11 @@ name = "asset"
 version = "0.1.0"
 edition = "2024"
 
+[[bin]]
+name = "geese-cook"
+path = "src/bin/geese-cook.rs"
+required-features = ["cooking"]
+
 [dependencies]
 gltf = {version = "1.4.1", features = ["extras", "names"]}
 log = "0.4"
