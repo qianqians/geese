@@ -1,0 +1,516 @@
+{
+  "version": 6,
+  "todos": [],
+  "groups": [
+    {
+      "id": "g_019e1135d253",
+      "title": "资产烘焙入口 geese cook",
+      "todos": [
+        {
+          "id": "t_491529fe863c",
+          "title": "asset::cook 扫描/哈希/增量清单模块",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-12-24T05:54:42.031Z",
+          "updatedAt": "2026-12-24T05:58:01.561Z",
+          "note": "扫描 assets 下纹理（png/jpg）与 glTF 网格；输出目录 .geese/cooked/ 与 cook.manifest.json；内容哈希相同则跳过；cooking feature 门控，接入 texture_cooker/mesh_cooker",
+          "summary": "- 新增 `asset::cooked`（始终编译，不依赖 `image`）：`cook.manifest.json` 清单类型 + `.gtex` 纹理/`.gmesh` 网格二进制编解码 + `write_if_changed` 原子写回，运行时后续可直接复用。\n- 新增 `asset::cook`（`cooking` feature）：扫描 `assets/` 下 png/jpg/jpeg/gltf/glb，按「源内容哈希 + 设置哈希」判定增量，产物写 `.geese/cooked/`；`--check` 只比较不写盘；路径过滤时保留其它清单条目；删除源会自动清理清单与旧产物；顺带补 `.gitignore` 的 `.geese/`。\n- 修复 `mesh_cooker` 顶点去重：从「只按位置」改为「按整条顶点（位置+法线+UV）」，避免 UV 接缝/硬边被合并导致贴图与法线拉坏。\n- 顺带新增了薄二进制 `geese-cook`（原计划放在下一步），因为 cook 模块需要一个可执行入口才能端到端验证；CLI 子命令与 build 目标留到下一步。",
+          "verification": "- `cd crates/asset && cargo test --features cooking cook::` → 9 passed\n- `cd crates/asset && cargo test --features cooking --bin geese-cook` → 3 passed\n- `cd crates/asset && cargo test --features cooking` → 53 passed, 3 failed（`async_loader` 既有计时测试失败，与本步改动无关）",
+          "commitSubject": "新增 asset cook 产物格式与增量烘焙模块",
+          "artifacts": [
+            {
+              "kind": "commit",
+              "sha": "4c9f6d03aa87e276b0b66fd62a88873e64ceac7a",
+              "label": "asset::cook 扫描/哈希/增量清单模块"
+            }
+          ]
+        },
+        {
+          "id": "t_a273bacd4c6e",
+          "title": "geese-cook 二进制与 geese cook 子命令",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-12-24T05:54:42.031Z",
+          "updatedAt": "2026-12-24T05:59:16.922Z",
+          "note": "geese cook [--force] [--check] [paths...] 定位工程并拉起 geese-cook；缺二进制给出构建提示；geese build 增加 cook 目标；不自动构建",
+          "summary": "- `tools/cli` 新增 `geese cook [--force] [--check] [路径...]` 子命令与 `cook --help`：定位工程后前台拉起 `geese-cook --workdir <工程根>`，透传参数并返回其退出码（不自动构建）。\n- `geese build` 新增 `cook` 目标（在 `crates/asset` 跑 `cargo build [--release] --bin geese-cook --features cooking`），`all` 展开为 `game + editors + cook`；二进制查找新增 `crates/asset/target/{debug,release}`。\n- 同步更新 `tools/cli/SPEC.md`（子命令表、build 目标表、二进制查找）。\n- 未改 server/client 构建目标，留给 M1 的打包步骤。",
+          "verification": "- `cd tools/cli && cargo test` → 58 passed, 0 failed",
+          "commitSubject": "geese CLI 新增 cook 子命令与 cook 构建目标",
+          "artifacts": [
+            {
+              "kind": "commit",
+              "sha": "9342d8f4be1cdbf654e2627d390eb8c83837f245",
+              "label": "geese-cook 二进制与 geese cook 子命令"
+            }
+          ]
+        },
+        {
+          "id": "t_f7abc4f34aa9",
+          "title": "geese cook 端到端验证与测试",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-12-24T05:54:42.031Z",
+          "updatedAt": "2026-12-24T06:01:33.204Z",
+          "note": "asset crate cooking 单测 + CLI 解析单测；临时工程连续运行第二次 no-op，--check 能发现过期产物",
+          "verification": "- `geese create proj` 建临时工程 + PNG → `geese cook` → 烘焙 1，exit 0；第二次 → 未变 1（跳过）；`geese cook --check` → exit 0\n- 改源图 → `geese cook --check` → 需要重做 1，exit 1，manifest sha1 不变；`geese cook` → 烘焙 1，exit 0；再 `--check` → exit 0\n- `geese cook --force` → 烘焙 1，exit 0\n- 损坏的 PNG → 失败 1，exit 1（说明写入 stdout）\n- `geese build cook` → 构建出 `crates/asset/target/debug/geese-cook.exe`（首次因链接器临时目录瞬时错误失败，重试成功）"
+        }
+      ]
+    },
+    {
+      "id": "g_9b369acaae5a",
+      "title": "材质 v2 贴图槽与纹理上传",
+      "todos": [
+        {
+          "id": "t_cb0241bc53b4",
+          "title": "材质 schema v2 解析与 v1 兼容",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-12-24T05:54:42.031Z",
+          "updatedAt": "2026-12-24T06:06:23.215Z",
+          "note": "textures: base_color/metallic_roughness/normal/occlusion/emissive，每项 {path, color_space, sampler}；按 version 分派；v1 行为不变",
+          "summary": "- `material` crate 的 `.material.json` 支持 **version 2**：新增 `textures` 5 个贴图槽位（`base_color`/`metallic_roughness`/`normal`/`occlusion`/`emissive`），每槽 `{ path, color_space?, sampler?, scale?, strength? }`；省略的槽位不覆盖原材质（保留 glTF 贴图）。\n- v1 文件继续按原解析；v1 里写 `textures` 会明确报错提示升级到 v2；未知槽位/字段、空 `path` 都被拒绝。`MATERIAL_FORMAT_VERSION` 升到 2，`SUPPORTED_MATERIAL_VERSIONS = [1, 2]`。\n- 新增 `TextureSlot` / `ColorSpace`（`Material::texture_slot`、`set_texture_slot`）以及 `TextureSlots` / `TextureSlotDefinition` / `TextureSamplerDefinition` / `FilterName` / `WrapName`；缺省色彩空间按槽位决定（颜色图 sRGB、数据图线性），`normal.scale` / `occlusion.strength` 覆盖顶层标量，提供 `apply_to(Sampler)`。\n- `MaterialAsset` 增加 `iter_textures` / `texture_slot` / `bind_texture`，供下一步加载纹理后绑定句柄；material-editor 的 `to_asset` 同步写 `textures: None`（保存文件变为 version 2）。",
+          "verification": "- `cd crates/material && cargo test` → 29 passed, 0 failed\n- `cd tools/edit/material && cargo check` → 通过（2m01s，仅既有 render warning）",
+          "commitSubject": "材质 schema v2 支持贴图槽并兼容 v1 解析",
+          "artifacts": [
+            {
+              "kind": "commit",
+              "sha": "f027de1aa7c200379dff7f6c53caa3fcfb9c98f5",
+              "label": "材质 schema v2 解析与 v1 兼容"
+            }
+          ]
+        },
+        {
+          "id": "t_9ea9ce5cb507",
+          "title": "运行时纹理加载：sRGB/mipmap/sampler 与 cooked 纹理",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-12-24T05:54:42.031Z",
+          "updatedAt": "2026-12-24T06:26:33.232Z",
+          "note": "独立纹理加载、Rgba8UnormSrgb 与 mip 上传、独立 sampler；优先读 .geese/cooked 产物",
+          "summary": "- `material::Texture` 新增 `mips: Vec<TextureMip>` 与 `color_space: ColorSpace`；新增 `material::texture_loader::apply_material_textures`（feature `texture-loading`）：按 `.material.json` v2 槽位解析 `path`，优先读 `.geese/cooked` 的 `.gtex`（要求清单条目存在、产物存在；源文件可读时校验内容哈希，过期回退源图；源文件不可读时信任清单），否则解码源图（PNG/JPEG）并用 `asset::texture_cooker` 生成 mip 链；按槽位缺省色彩空间与槽位 sampler 写入 `Texture`，失败只计数并保留原贴图绑定。\n- glTF 导入按槽位语义回填贴图色彩空间（base_color/emissive → sRGB，其余线性），修正之前全部按线性格式上传的问题。\n- `render::common::upload_texture` 按 `color_space` 选择 `Rgba8UnormSrgb` / `Rgba8Unorm`，并按 `mip_level_count` 上传完整 mip 链（LayerMajor 拼接）。\n- `game_runtime` 在应用 `.material.json` 补丁后调用 `apply_material_textures`，运行时可用 v2 贴图槽；`material` 新增可选 `asset` feature `texture-loading`，由 `game_runtime` 与 material-editor 开启。\n- 说明：glTF 贴图仍只有单级 mip；同一路径的多槽位贴图未去重。",
+          "verification": "- `cd crates/material && cargo test --features texture-loading` → 34 passed, 0 failed；默认 feature `cargo test` → 通过\n- `cd crates/render && cargo check` → 通过（仅既有 warning）\n- `cd crates/scene && cargo check` → 通过\n- `cd crates/game_runtime && cargo check` → 通过（1m23s，既有 warning）\n- `cd tools/edit/scene && cargo check` → 通过",
+          "commitSubject": "运行时加载材质贴图槽位并支持 sRGB/mipmap/cooked 纹理"
+        },
+        {
+          "id": "t_0c2518d12d37",
+          "title": "material-editor 贴图槽编辑与球体预览",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-12-24T05:54:42.031Z",
+          "updatedAt": "2026-12-24T06:26:41.340Z",
+          "note": "5 个贴图槽选择/清空/显示；预览球显示贴图；保存时保持增量覆盖语义",
+          "summary": "- `MaterialStore` 改用 `load_material_asset_file` 读取材质，`LoadedMaterial` 保留 `textures: TextureSlots`；保存写 v2 `MaterialAsset`，`textures` 只写出有路径的槽位（空则省略字段），标量仍显式写出；新增 `material_and_textures_mut` 供面板同时编辑标量与槽位。\n- 参数面板新增「贴图槽位」：5 个槽位显示当前路径与生效色彩空间（缺省按槽位，颜色图 sRGB / 数据图线性），`选择…` 调原生文件对话框（rfd，过滤 png/jpg/jpeg，初始目录 `assets/textures`，工程内路径转相对工程根且 `/` 分隔、工程外保留绝对路径），`清空` 删除该槽声明。\n- 预览改为缓存 `preview_library`：渲染前 `sync_preview()` 同步材质标量并保留纹理句柄；只在切换材质或贴图槽变化时用 `material::apply_material_textures` 重载贴图（cooked 优先、源图兜底），失败只在状态栏/日志计数提示，不再每帧重建材质库。\n- 顺带修复 `sphere.rs` 既有测试编译错误（`&mesh.vertices` → `mesh.vertices.iter()`），此前该 crate 无法 `cargo test`。\n- 同步 `tools/edit/SPEC.md` 的 material-editor 契约与 `MATERIAL_SYSTEM_DESIGN.md` 的 v2 状态标题；`material-editor` 新增 `rfd = \"0.15\"` 依赖并开启 `material` 的 `texture-loading` feature（与 scene/animation 工具同版本）。",
+          "verification": "- `cd tools/edit/material && cargo test` → 8 passed, 0 failed\n- `cd tools/edit/material && cargo check` → 通过（无 warning）\n- `cd crates/material && cargo test --features texture-loading` → 34 passed",
+          "commitSubject": "材质编辑器支持 v2 贴图槽编辑与球体贴图预览"
+        }
+      ]
+    },
+    {
+      "id": "g_a93177ab6c8a",
+      "title": "game_runtime 接线音频/UI/事件/内容系统",
+      "todos": [
+        {
+          "id": "t_9d8376f3a702",
+          "title": "音频接入运行时与脚本 API",
+          "status": "pending",
+          "origin": "agent",
+          "createdAt": "2026-12-24T05:54:42.031Z",
+          "updatedAt": "2026-12-24T05:54:42.031Z",
+          "note": "game_runtime 依赖 audio；场景或 Python 脚本可播放/停止音效；rodio 后端初始化"
+        },
+        {
+          "id": "t_babcb30d20eb",
+          "title": "UI 接线：字体光栅化与 game_ui 渲染桥",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-12-24T05:54:42.031Z",
+          "updatedAt": "2026-12-24T08:00:16.257Z",
+          "note": "为 Label 接入 .ttf 光栅化与字形图集；DrawList → sprite 渲染；HUD 可见",
+          "summary": "- **`ui` crate（不再只是 egui 壳）**：\n  - `game_ui::font::FontAtlas`：基于 `ab_glyph` 的字体光栅化 + 512×512 RGBA8 字形图集（左上角 1×1 白像素供纯色矩形；按 `(字符, 整数字号)` 缓存，货架打包，`take_dirty()` 通知上传）；优先 `assets/fonts/*.ttf|otf|ttc`，否则平台系统字体（Windows: simhei/msyh/simsun/arial），都缺失时退化为只画矩形。\n  - `game_ui::render::{UiVertex, UiMesh, build_ui_mesh}`：把 `DrawList` 转为三角网格（FillRect/StrokeRect 用白像素；Text 逐字形四边形、支持 `\\n`；Texture 暂用白像素+tint 占位）。\n  - `game_ui::doc`：新增 `.ui.json` 格式（version 1；`UiDocument` + `WidgetDoc`：label/button/progress_bar/image/panel、`LayoutDoc` 九种锚点、`UvDoc`），严格拒绝未知控件类型/字段/版本（内部 tag 枚举另做键名校验）；`load_project_ui` 扫描 `<project>/assets/ui/*.ui.json` 按文件名排序加载，坏文件记日志跳过。\n- **`render`**：新增 `ui_renderer.rs`（`UiRenderer` / `UiVertex`）：复用 `sprite.wesl`（正交相机 + 纹理/采样器两个 bind group），无深度、alpha 混合、最终以 `LoadOp::Load` 叠在 surface；支持字体图集上传（尺寸变化重建纹理）与自动扩容的顶点/索引缓冲。\n- **`game_runtime`**：新增 `ui` 依赖；`GameState` 持有 `GameUI` + `UiRenderer` + `FontAtlas`；启动加载 `assets/ui/*.ui.json` 为 HUD 层、resize 同步屏幕尺寸；`render()` 在 post/直出之后绘制 UI overlay；事件循环把光标位置/左键按下抬起转成 `GameInput` 喂 `GameUI::update`；热重载分类新增 `ui`（`assets/ui/*.ui.json` → `[hot-reload] UI 已重载`）。\n- 文档：`crates/game_runtime/SPEC.md` 增加「游戏内 UI（game_ui）」章节（文档/字体/渲染/输入/已知限制）。\n- 已披露限制：`DrawCmd::Texture`（`Image` 控件）暂用白像素+tint 占位，外部纹理注册表未接；文本无字距/富文本；逻辑像素与窗口物理像素 1:1；`ui` crate 的字体日志需要 `RUST_LOG` 含 `ui=info` 才显示。",
+          "verification": "- `cd crates/ui && cargo test` → 30 passed, 0 failed（字体光栅化/中文不 panic、doc 解析与严格校验、mesh 构建）\n- `cd crates/game_runtime && cargo test --lib` → 14 passed, 0 failed，含离屏 GPU 读回测试 `ui_offscreen_render_draws_rect_and_text`（红矩形像素、黑色背景、文本亮像素均通过，字体来自系统 simhei）\n- `cd crates/render && cargo check` → 通过；`cd crates/game_runtime && cargo check`（含 bin）→ 通过\n- 实跑 `geese run --watch`（含 5 控件 `assets/ui/hud.ui.json`）：日志 `[ui] 加载 1 个 HUD 层（5 个控件）`，修改 hud.ui.json 后 `[hot-reload] UI 已重载：1 个 HUD 层`，运行期间无 wgpu validation error/panic\n- 说明：GDI 截屏无法捕获 Vulkan swapchain 窗口内容（截图为桌面背景），因此「HUD 可见」由离屏读回测试证明而非窗口截图",
+          "commitSubject": "运行时接入 game_ui：字体图集、UI 渲染桥与 .ui.json HUD",
+          "artifacts": [
+            {
+              "kind": "commit",
+              "sha": "c223ef348a060ecc24814cc2968ba261f43e53c9",
+              "label": "UI 接线：字体光栅化与 game_ui 渲染桥"
+            }
+          ]
+        },
+        {
+          "id": "t_655bd4156056",
+          "title": "event/terrain/vfx/navmesh 接入运行时",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-12-24T05:54:42.031Z",
+          "updatedAt": "2026-12-24T08:19:23.792Z",
+          "note": "event_bus 真正初始化并触发脚本回调；terrain/vfx 按场景字段创建渲染器；navmesh 寻路 API 接入",
+          "summary": "- **`scene` 清单扩展**：\n  - `SceneObjectDef.events: Option<event::EventComponentDef>`；加载时为程序化对象注册 `Scene::add_event_component`（`add_procedural_object` 现在返回 entity_id）。\n  - `SceneManifest` 新增 `terrain: Option<TerrainDef>`（tile_size / view_radius_tiles / max_lod / grid / height_scale）与 `vfx: Vec<VfxEmitterDef>`（origin/rate/lifetime/shape/speed/colors/size/gravity/max_particles + `VfxShapeDef`）。\n- **`game_runtime` 接线**：\n  - 加载场景改为先解析 `SceneManifest` 再 `load_scene_from_manifest`，同时拿到 terrain/vfx 配置；初始化 `Scene.event_bus` 并 `scene.ensure_navmesh()`（日志三角面/顶点数）。\n  - 新增 `TerrainRuntime` + `ProceduralTileLoader`（全局连续高度函数生成 tile、`TerrainStreamer` 按相机 XZ 流式、`GpuTerrainRenderer` 渲染进与场景相同的颜色/深度目标，参与后处理）；`VfxRuntime`（`vfx::ParticleSystem` CPU tick + `GpuParticleRenderer` 渲染）；`GameState` 持有 `terrain`/`vfx` 并在场景热重载时重建；`GameCamera::inverse_view_projection` 供地形/粒子 camera uniform。\n  - `update(dt)`：评估 `Scene::evaluate_event_components()` → `drain_triggered_events()`（`log::debug!`）→ `event_bus.flush()`，并 tick 粒子系统。\n  - `render()` 把地形与粒子写进与场景相同的目标（post 时 `hdr_view`，否则 surface）再走后处理/UI；`find_nav_path(from_xz, to_xz)` 暴露 NavMesh 寻路（locate + A* + 简化漏斗平滑）。\n  - `crates/game_runtime/SPEC.md` 增加「事件 / 地形 / 粒子 / 导航 接入」章节。\n- 已披露限制：事件 trigger 条件仍未求值（条目每帧触发，仅 debug 日志；事件总线暂无订阅者）；地形为程序化高度图（无外部高度图/导入），已有 tile 的 LOD 变化不重建，splat 权重默认单层；VFX 使用 CPU 粒子模拟 + billboard（无纹理软粒子）；NavMesh 从全部对象网格构建（未按 `NavMeshComponentDef` 过滤）、漏斗平滑为简化实现、不在对象移动时增量重建。",
+          "verification": "- `cd crates/scene && cargo test --lib` → 61 passed, 0 failed（含新测试 `manifest_events_register_on_scene_and_trigger`）\n- `cd crates/game_runtime && cargo test --lib` → 17 passed, 0 failed（新增 terrain 连续 tile、vfx 构建/发射、plane 上 navmesh 寻路，另有既有 UI 离屏 GPU 测试）\n- `cd crates/game_runtime && cargo build` → 成功\n- 实跑 `geese run --watch`（含 terrain/vfx/events 的场景）：日志 `[navmesh] 已构建：2 个三角形，4 个顶点`、`[terrain] 运行时地形已启用`、`[vfx] 已加载 1 个粒子发射器`，运行期间无 wgpu validation error/panic；随后已终止进程并清理临时工程",
+          "commitSubject": "运行时接入 event/terrain/vfx/navmesh 四套子系统"
+        }
+      ]
+    },
+    {
+      "id": "g_2c8533a2bde9",
+      "title": "热重载总线",
+      "todos": [
+        {
+          "id": "t_7bd57b06899d",
+          "title": "asset::hot_reload 接入运行时文件监听",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-12-24T05:54:42.031Z",
+          "updatedAt": "2026-12-24T06:32:49.772Z",
+          "note": "启用 hot-reload feature；监听 assets/；变更 → 重载 → 通知渲染层刷新材质/纹理/网格 GPU 资源",
+          "summary": "- `game_runtime` 打开 `asset` 的 `hot-reload` feature；新增 `game_runtime::hot_reload`：`ProjectWatcher` 包装 `asset::hot_reload::HotReloadManager` 递归监听 `<project>/assets`（扩展名 json/py/png/jpg/jpeg/gltf/glb），`classify_changes` 纯函数把变更分为材质（`.material.json`/贴图）、场景（当前场景文件/gltf/prefab）、脚本（`.py`），其它文件忽略；`GEESE_WATCH` 环境变量解析 `parse_flag`。\n- `GameState` 新增 `project_dir`/`scene_file`/`watcher`：仅 `GEESE_WATCH=1` 时创建 watcher，启用失败只告警；每帧 `poll_hot_reload()` 轮询并把分类结果写入日志（真正的重载动作在下一步接入）。\n- 说明：着色器 `.wesl` 仍由 `render::shader` 自带 watcher 处理，不重复监听。",
+          "verification": "- `cd crates/game_runtime && cargo test --lib hot_reload` → 6 passed, 0 failed",
+          "commitSubject": "game_runtime 接入 asset 文件监听并按资产类型分类变更",
+          "artifacts": [
+            {
+              "kind": "commit",
+              "sha": "0b8ba201c6fb0a7621933bf5aba683c682b4894d",
+              "label": "asset::hot_reload 接入运行时文件监听"
+            }
+          ]
+        },
+        {
+          "id": "t_9992d37f480c",
+          "title": "材质/场景/脚本热刷新与 geese run --watch",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-12-24T05:54:42.031Z",
+          "updatedAt": "2026-12-24T06:41:26.517Z",
+          "note": "材质与 shader 先行；脚本行为重新实例化；场景热重载保留相机/玩家状态",
+          "summary": "- `game_runtime`：抽出 `load_project_scene` / `build_project_materials`，保存 `base_materials`（glTF + 内置兜底的基准材质库，不含项目补丁/贴图）。`poll_hot_reload` 现在真正应用重载：\n  - 材质/贴图变化 → 从基准库重建材质库（重新应用 `.material.json` 与 v2 贴图槽，避免旧贴图累加；删掉槽位可回到 glTF 贴图），重建 `SceneRenderer`，清空 `WgpuSceneRenderer` 资源缓存后下一帧重新上传。\n  - 当前场景 / glTF / prefab 变化 → 重新加载场景与材质，重建物理世界，**保留相机状态**；失败保留旧场景。\n  - `.py` 变化或场景重载 → 事件循环调用新增的 `BehaviorHost::reload`（旧实例 `end()` → 清空模块缓存重新读源码 → 按当前场景重新实例化并 `start()`）。\n- `geese run --watch`：CLI 解析 `run [--watch]`，`Launch`/`DevState` 记录 `watch`（旧 `dev.json` 缺字段按 false），启动时设置 `GEESE_WATCH=1`；`reload` 沿用记录的 watch 设置；daemon 预览校验调用 `dev::plan(..., false)`。\n- 更新 `tools/cli/SPEC.md`（`run [--watch]`、`dev.json` 的 `watch` 字段）与 `crates/game_runtime/SPEC.md`（新增热重载章节：监听范围、分类动作、失败策略、推迟项）。\n- 已知取舍：场景热重载重建场景与物理，只保留相机（不保留运行时实体状态）；`geese reload` 仍作为兜底重启手段。",
+          "verification": "- `cd crates/game_runtime && cargo test --lib` → 10 passed, 0 failed（含 watcher 实际写文件检测、材质重建/槽位删除回退 base、变更分类）\n- `cd crates/game_runtime && cargo check` → 通过\n- `cd tools/cli && cargo test` → 58 passed, 0 failed",
+          "commitSubject": "运行时热重载材质/场景/脚本并新增 geese run --watch"
+        }
+      ]
+    },
+    {
+      "id": "g_fa766beb0729",
+      "title": "性能 HUD 与结构化日志",
+      "todos": [
+        {
+          "id": "t_b1389bde5fc8",
+          "title": "GpuProfiler/RenderStats 接运行时 HUD",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-12-24T05:54:42.031Z",
+          "updatedAt": "2026-12-24T11:37:45.763Z",
+          "note": "快捷键 HUD 显示 FPS/帧时间/pass GPU 耗时/draw call/missing_materials；profiling feature 接线",
+          "summary": "- **`render`**：`GpuProfiler` 实现真正的 GPU timestamp 回读：`end_frame` resolve query_set 并 copy 到 MAP_READ staging；新增 `collect(device, queue)`（map_async + `device.poll(Maintain::Wait)` + 500ms 超时，按 `queue.get_timestamp_period()` 换算各 pass 毫秒）。`ScenePipeline` 新增 `collect_profiler` 默认空实现；`ForwardPlusPipeline`（`profiling` feature）调用 `self.profiler.collect`；`WgpuSceneRenderer::collect_profiler` 转发；`render` 重导出 `PassTiming`。`game_runtime` 开启 `render/profiling` feature 并在适配器支持时请求 `TIMESTAMP_QUERY`（含 inside encoders/passes）。\n- **`game_runtime` HUD**：`GameState` 采集 `RenderQueue.stats`（draw_calls/vertices/indices/missing_materials）、`record_frame_time(dt)` 维护帧时间与 EMA FPS；`F3` 切换 `profiler_hud_enabled`（`GEESE_PROFILER_HUD=1` 可默认开启），开启时提交后调用 `collect_profiler` 更新 `last_pass_timings`。`draw_ui` 在 `game_ui` 之上追加 Profiler HUD（FPS/帧时间、RenderStats、各 GPU pass 耗时；无数据时显示 `GPU pass: n/a`），通过 `UiRenderer` 绘制；抽纯函数 `profiler_hud_lines` 并加单测。\n- 同步 `crates/game_runtime/SPEC.md`「日志与 Profiler HUD」章节。说明：HUD 开启时每帧 `device.poll(Wait)` 阻塞回读（调试用途）；Deferred+ 暂无 profiler 实现（返回空 → n/a）。",
+          "verification": "- `cd crates/render && cargo test --features profiling --lib profiler` → 3 passed（含真实 GPU 设备上 `gpu_profiler_readback_roundtrip_with_device`：创建带 timestamp 的 pass、回读 1 个 pass 计时）\n- `cd crates/game_runtime && cargo test --lib` → 21 passed（含 `profiler_hud_lines_include_fps_stats_and_passes`）\n- 实跑 `GEESE_PROFILER_HUD=1 geese run --watch` 10s+：无 wgpu validation error/panic，HUD 路径正常运行",
+          "commitSubject": "运行时接入 Profiler HUD 与 GPU 计时回读",
+          "artifacts": [
+            {
+              "kind": "commit",
+              "sha": "18cf58c7c7f962f87363570a75bd616c44324501",
+              "label": "运行时接入 Profiler HUD 与结构化日志 geese log"
+            }
+          ]
+        },
+        {
+          "id": "t_b613587770dd",
+          "title": "geese log：结构化日志与过滤跟随",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-12-24T05:54:42.031Z",
+          "updatedAt": "2026-12-24T11:37:55.719Z",
+          "note": "运行时写 .geese/log/latest.ndjson；geese log [--follow] [--level]",
+          "summary": "- **`game_runtime::logging`**：新增 `TeeLogger`（env_logger 控制台 + `<project>/.geese/log/latest.ndjson` 文件），NDJSON 每行 `{ts(ms), level, target, message}`；`RUST_LOG` 未设时默认过滤 `warn,geese_game=info`；每次启动覆盖写 `latest.ndjson`；`init(project_root)` 用 `OnceLock` 保证只生效一次。`main.rs` 在解析项目路径后调用；`launch_python_game` 以 `project_path` 初始化；`python_runtime.rs` 移除重复的 `env_logger::init()`。`logging::format_record` / `log_file_path` / `append_record` 提供单测。\n- **`geese log` CLI**：新增 `tools/cli/src/logview.rs`（`Level` 解析与排序、`LogRecord`、`format_time`、`filter_lines`、`print_log_file`、`follow_log_file` 含截断检测）；CLI 子命令 `geese log [--follow|-f] [--level <级别>] [--json]`（缺省级别 info，非法级别退出码 2，文件不存在提示先跑 `geese run` 退出码 1）；USAGE 与 `tools/cli/SPEC.md` 同步。\n- 测试：logging 单测（JSON 转义/路径/写文件）、logview 单测（级别过滤、文本格式、--json 原样、未知级别回退 INFO）、CLI 解析单测；实跑 `geese run --watch` 生成 NDJSON，`geese log --level info/warn/error`、`--json`、`--follow` 均验证通过（follow 先输出已有行并保持运行）。",
+          "verification": "- `cd crates/game_runtime && cargo test --lib` → 21 passed\n- `cd tools/cli && cargo test` → 65 passed\n- 实跑 `geese run --watch`（无 RUST_LOG）：生成 `.geese/log/latest.ndjson`（含 `Loaded scene`、`[navmesh]`、`[material]`、`[hot-reload]`、`[ui]` 等记录）；`geese log --level info/warn/error`、`--json`、`--follow` 输出符合预期；`--level bogus` 退出码 2\n- 进程与临时工程已清理",
+          "commitSubject": "运行时结构化日志文件与 geese log 子命令"
+        }
+      ]
+    },
+    {
+      "id": "g_5a912668e540",
+      "title": "CI 与渲染回归护栏",
+      "todos": [
+        {
+          "id": "t_ee6f139e6203",
+          "title": "统一 cargo test 脚本与 CI 配置",
+          "status": "pending",
+          "origin": "agent",
+          "createdAt": "2026-12-24T05:54:42.031Z",
+          "updatedAt": "2026-12-24T05:54:42.031Z",
+          "note": "枚举各 crate 测试（避开 tools 静态 CRT 污染）；CI 跑 validate/shader check/生成一致性"
+        },
+        {
+          "id": "t_2f911b2116bb",
+          "title": "geese shader check 离线校验",
+          "status": "pending",
+          "origin": "agent",
+          "createdAt": "2026-12-24T05:54:42.031Z",
+          "updatedAt": "2026-12-24T05:54:42.031Z",
+          "note": "WESL 全量 root×variant 链接 + naga 校验；报告错误与变体统计；退出码供 CI"
+        },
+        {
+          "id": "t_b7eff25c15e5",
+          "title": "最小测试资产库与 headless 离屏渲染 golden",
+          "status": "pending",
+          "origin": "agent",
+          "createdAt": "2026-12-24T05:54:42.031Z",
+          "updatedAt": "2026-12-24T05:54:42.031Z",
+          "note": "最小 glTF/纹理/材质/场景样例；headless wgpu 渲染读回像素对比"
+        }
+      ]
+    },
+    {
+      "id": "g_4ecdbc518b0f",
+      "title": "场景增量重建与公共编辑底座",
+      "todos": [
+        {
+          "id": "t_9c73a444a755",
+          "title": "scene 编辑器程序化 scale 修复与 glTF 导入缓存",
+          "status": "pending",
+          "origin": "agent",
+          "createdAt": "2026-12-24T05:54:42.031Z",
+          "updatedAt": "2026-12-24T05:54:42.031Z",
+          "note": "loader 让 scale 作用到程序化网格；按内容哈希缓存 glTF 导入；只重建变化对象"
+        },
+        {
+          "id": "t_bb94f5fe989f",
+          "title": "geese set/inspect/format 与共享原子写回",
+          "status": "pending",
+          "origin": "agent",
+          "createdAt": "2026-12-24T05:54:42.031Z",
+          "updatedAt": "2026-12-24T05:54:42.031Z",
+          "note": "geese set <file> <json-path> <value>（--dry-run）；geese inspect scene/material；geese format --check；write_if_changed + 规范化 JSON + 原子 rename"
+        },
+        {
+          "id": "t_7b35d3e92c64",
+          "title": "bundle 产物去时间戳与确定性测试",
+          "status": "pending",
+          "origin": "agent",
+          "createdAt": "2026-12-24T05:54:42.031Z",
+          "updatedAt": "2026-12-24T05:54:42.031Z",
+          "note": "移除 BundleManifest.created_at；排序固定；同输入同字节。"
+        }
+      ]
+    },
+    {
+      "id": "g_ad9d9dcf55fc",
+      "title": "场景编辑器交互层",
+      "todos": [
+        {
+          "id": "t_55072c77845a",
+          "title": "层级大纲：展示/选中/增删/改父级",
+          "status": "pending",
+          "origin": "agent",
+          "createdAt": "2026-12-24T05:54:42.031Z",
+          "updatedAt": "2026-12-24T05:54:42.031Z",
+          "note": "scene 工具显示节点树并同步选中；增删对象/复制/改父级；搜索/过滤"
+        },
+        {
+          "id": "t_7e2a8dfc4405",
+          "title": "视口拾取/多选与 Transform Gizmo",
+          "status": "pending",
+          "origin": "agent",
+          "createdAt": "2026-12-24T05:54:42.031Z",
+          "updatedAt": "2026-12-24T05:54:42.031Z",
+          "note": "射线/包围盒拾取、框选多选、移动/旋转/缩放手柄、local/world、吸附、F 聚焦"
+        },
+        {
+          "id": "t_b1f664f015cb",
+          "title": "Inspector 表单与快照撤销/脏状态",
+          "status": "pending",
+          "origin": "agent",
+          "createdAt": "2026-12-24T05:54:42.031Z",
+          "updatedAt": "2026-12-24T05:54:42.031Z",
+          "note": "按对象类型/schema 生成表单（transform/材质/物理/脚本/灯光/相机）；.geese/history 快照或 git 回滚；脏状态保存提示"
+        }
+      ]
+    },
+    {
+      "id": "g_25b9eec8b1b2",
+      "title": "脚本属性反射与错误 Console",
+      "todos": [
+        {
+          "id": "t_bed463353af5",
+          "title": "geese script schema：Python props 反射",
+          "status": "pending",
+          "origin": "agent",
+          "createdAt": "2026-12-24T05:54:42.031Z",
+          "updatedAt": "2026-12-24T05:54:42.031Z",
+          "note": "从 Python behavior 类读取 props/类型导出 schema；Inspector 脚本面板用"
+        },
+        {
+          "id": "t_64871d6b9d3f",
+          "title": "脚本异常 Console、可配置不崩与热重载",
+          "status": "pending",
+          "origin": "agent",
+          "createdAt": "2026-12-24T05:54:42.031Z",
+          "updatedAt": "2026-12-24T05:54:42.031Z",
+          "note": "traceback 进 Console 可定位；默认错误退出改为可配置；脚本热重载重新实例化"
+        }
+      ]
+    },
+    {
+      "id": "g_330cca539878",
+      "title": "Prefab 与动画编辑",
+      "todos": [
+        {
+          "id": "t_e009ed761907",
+          "title": "场景 Prefab 实例化预览与覆写表",
+          "status": "pending",
+          "origin": "agent",
+          "createdAt": "2026-12-24T05:54:42.031Z",
+          "updatedAt": "2026-12-24T05:54:42.031Z",
+          "note": "场景编辑器调用 prefab_loader 实例化 preview；覆写写成声明式 override 并支持还原/应用"
+        },
+        {
+          "id": "t_2893df7140a6",
+          "title": "prefab-editor 小窗口",
+          "status": "pending",
+          "origin": "agent",
+          "createdAt": "2026-12-24T05:54:42.031Z",
+          "updatedAt": "2026-12-24T05:54:42.031Z",
+          "note": "独立单用途窗口编辑 .prefab.json；复用 prefab_loader；--workdir 约定"
+        },
+        {
+          "id": "t_7d1ec123c6d3",
+          "title": "animation-editor：关键帧/事件/剪辑编辑",
+          "status": "pending",
+          "origin": "agent",
+          "createdAt": "2026-12-24T05:54:42.031Z",
+          "updatedAt": "2026-12-24T05:54:42.031Z",
+          "note": "在 animation-preview 上升级：时间轴/曲线/缓动/事件/剪辑裁剪拼接；确定性 JSON 写回"
+        },
+        {
+          "id": "t_5459be20ff39",
+          "title": "动画图文本真源与 anim-graph validate",
+          "status": "pending",
+          "origin": "agent",
+          "createdAt": "2026-12-24T05:54:42.031Z",
+          "updatedAt": "2026-12-24T05:54:42.031Z",
+          "note": "AnimationStateMachine/BlendTree 以 JSON/DSL 文本为真源；geese anim-graph validate 校验"
+        }
+      ]
+    },
+    {
+      "id": "g_1a88cd3485f7",
+      "title": "资源面板与项目/导入设置",
+      "todos": [
+        {
+          "id": "t_79e6df0b69bc",
+          "title": "geese assets/find 与编辑器统一资源列表",
+          "status": "pending",
+          "origin": "agent",
+          "createdAt": "2026-12-24T05:54:42.031Z",
+          "updatedAt": "2026-12-24T05:54:42.031Z",
+          "note": "列资产类型/大小/引用/cooked 状态；scene 工具左栏升级为统一资源列表"
+        },
+        {
+          "id": "t_86a4c0388fb2",
+          "title": "geese config get/set 与 .import.json 导入设置",
+          "status": "pending",
+          "origin": "agent",
+          "createdAt": "2026-12-24T05:54:42.031Z",
+          "updatedAt": "2026-12-24T05:54:42.031Z",
+          "note": "project.toml 配置读写与校验；每资产 .import.json（纹理/模型最小集），cook 消费设置哈希"
+        }
+      ]
+    },
+    {
+      "id": "g_c329d922ade7",
+      "title": "打包与统一构建",
+      "todos": [
+        {
+          "id": "t_73c7ee16c53d",
+          "title": "geese build 覆盖 server/client 并统一 dist",
+          "status": "pending",
+          "origin": "agent",
+          "createdAt": "2026-12-24T05:54:42.031Z",
+          "updatedAt": "2026-12-24T05:54:42.031Z",
+          "note": "build 目标增加 server/client；统一 dist 布局与版本/commit 注入；兼容非 PowerShell"
+        },
+        {
+          "id": "t_978e8cbc56b3",
+          "title": "geese package（Windows）与 bundle CLI",
+          "status": "pending",
+          "origin": "agent",
+          "createdAt": "2026-12-24T05:54:42.031Z",
+          "updatedAt": "2026-12-24T05:54:42.031Z",
+          "note": "geese package --target windows --out dist/：game + 资源 + Python 运行时 + 版本；geese bundle 接入 bundle.rs；package --check"
+        },
+        {
+          "id": "t_09b3251ebb3e",
+          "title": "工程模板：空/3D 场景/Python 行为",
+          "status": "pending",
+          "origin": "agent",
+          "createdAt": "2026-12-24T05:54:42.031Z",
+          "updatedAt": "2026-12-24T05:54:42.031Z",
+          "note": "geese create proj 支持模板；只补缺失不覆盖已有"
+        }
+      ]
+    },
+    {
+      "id": "g_9f0798afb8c3",
+      "title": "编辑器内预览 geese run --watch",
+      "todos": [
+        {
+          "id": "t_04e422d58ec4",
+          "title": "文件监听受控重载并保留窗口/相机状态",
+          "status": "pending",
+          "origin": "agent",
+          "createdAt": "2026-12-24T05:54:42.031Z",
+          "updatedAt": "2026-12-24T05:54:42.031Z",
+          "note": "geese run --watch：监听工程 assets，触发受控重载；复用 M0-4 热重载总线"
+        },
+        {
+          "id": "t_8ce3ab786a8c",
+          "title": "daemon/agent 预览复用 run --watch",
+          "status": "pending",
+          "origin": "agent",
+          "createdAt": "2026-12-24T05:54:42.031Z",
+          "updatedAt": "2026-12-24T05:54:42.031Z",
+          "note": "daemon 完成门槛改用 geese run --watch 规则，避免重复实现"
+        }
+      ]
+    },
+    {
+      "id": "g_148dd8db72c2",
+      "title": "实跑验证 geese run --watch 热重载",
+      "todos": [
+        {
+          "id": "t_8a66565551b9",
+          "title": "构建最新 CLI 与运行时并准备临时示例工程",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-12-24T06:55:45.766Z",
+          "updatedAt": "2026-12-24T06:58:42.576Z",
+          "verification": "- `cd tools/cli && cargo build` → 成功（10.28s）\n- `cd crates/game_runtime && cargo build` → 成功（2m15s，`crates/game_runtime/target/debug/geese_game.exe` 更新）\n- 临时工程 `.thinkrail/context/_work/watch-e2e`：`geese create proj` + `assets/materials/plane.material.json`（v2）+ 场景 plane 物件挂 `scripts/spin.py`"
+        },
+        {
+          "id": "t_262c272a98cc",
+          "title": "后台启动 geese run --watch 并验证材质/场景/脚本热重载日志",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-12-24T06:55:45.770Z",
+          "updatedAt": "2026-12-24T07:08:29.392Z",
+          "summary": "- 实跑 `geese run --watch`（Windows 桌面 Vulkan，`RUST_LOG=geese_game=info,wgpu_core=warn,wgpu_hal=warn,wgpu=warn`）：\n  - 同一 `geese_game.exe` 进程（PID 84280）全程未重启。\n  - 脚本热重载：`scripts/spin.py` v1→v2 → `检测到变更：scripts/spin.py（脚本=true）` → `spin end v1` → `[behavior] 实例化 1 个脚本` → `spin start v2`（新 `entity_id`）。\n  - 材质热重载：`assets/materials/plane.material.json` roughness 0.4→0.65 → `检测到变更：...（材质=true）` → `材质已重载：覆盖 1 个、新增 0 个；贴图加载 0 个，失败 0 个`，场景/脚本未重建。\n  - 场景热重载：`assets/scenes/default.scene.json` 光强 1.2→1.5 → `检测到变更：...（场景=true）` → 重新加载场景与材质、`场景已重载：1 个对象，1 个节点（相机状态保留）`、脚本 `end` 后重新实例化。\n- 实跑发现并修复真实缺陷：原 `ProjectWatcher` 只监听 `<project>/assets/`，而脚本在 `<project>/scripts/`，导致 `.py` 改动收不到事件。修复为 `start` 额外监听 `scripts/`、新增 `start_with_dirs` 接收场景声明的脚本父目录；`GameState` 启动 watcher 前从场景收集脚本目录（commit `93a61b2`），`crates/game_runtime/SPEC.md` 同步更新。\n- 新增回归单测 `project_watcher_reports_script_change_outside_assets` 与 `script_dirs_collects_existing_declared_parents`。\n- 已知小问题：启动日志 `已启用文件监听：<assets>` 未列出 scripts 目录（仅文案不全）；`RUST_LOG=info` 会被 `wgpu_core` `Device::maintain` 刷屏，建议定向过滤。详见 `.thinkrail/context/hot-reload-e2e-verify.md`。",
+          "verification": "- 实跑 `geese run --watch`（修复前后各一次）：修复前材质/场景热重载生效、脚本未触发；修复后材质/场景/脚本三类均生效且 PID 84280 不变\n- `cd crates/game_runtime && cargo test --lib` → 12 passed, 0 failed\n- `cd crates/game_runtime && cargo build` → 成功（geese_game 二进制更新）\n- 启动/重载日志摘录见 `.thinkrail/context/hot-reload-e2e-verify.md`",
+          "artifacts": [
+            {
+              "kind": "commit",
+              "sha": "93a61b27d6fdd554dd971468d4663bcdc7968014",
+              "label": "修复 scripts 目录未纳入热重载监听"
+            }
+          ]
+        },
+        {
+          "id": "t_51dc319d2182",
+          "title": "结束调试窗口并清理临时工程",
+          "status": "done",
+          "origin": "agent",
+          "createdAt": "2026-12-24T06:55:45.772Z",
+          "updatedAt": "2026-12-24T07:07:56.099Z",
+          "verification": "- `taskkill` 终止调试窗口与 `geese.exe` 父进程后，`tasklist` 查 geese_game.exe / geese.exe 均无残留\n- 删除临时工程 `.thinkrail/context/_work/watch-e2e`\n- 验证报告已写入并发布：`.thinkrail/context/hot-reload-e2e-verify.md`\n- `git status`（排除 .thinkrail）干净；修复提交 `93a61b2` 在 main 上"
+        }
+      ]
+    }
+  ]
+}
