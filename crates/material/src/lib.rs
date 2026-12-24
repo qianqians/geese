@@ -36,11 +36,13 @@ pub use asset::{
     append_missing_builtins, apply_material_assets, builtin_materials, default_material,
     ensure_default_material_files, load_material_asset_file, load_material_file,
     load_project_material_assets, load_project_materials, AlphaSettings, AlphaModeName,
-    BuiltinMaterial, MaterialAsset, MaterialAssetError, MaterialOverrideReport, BUILTIN_MATERIALS,
+    BuiltinMaterial, FilterName, MaterialAsset, MaterialAssetError, MaterialOverrideReport,
+    TextureSamplerDefinition, TextureSlotDefinition, TextureSlots, WrapName, BUILTIN_MATERIALS,
     DEFAULT_MATERIAL_NAME, MATERIALS_DIR, MATERIAL_EXTENSION, MATERIAL_FORMAT_VERSION,
+    SUPPORTED_MATERIAL_VERSIONS,
 };
 pub use model::{
-    AlphaMode, FilterMode, Material, MaterialHandle, MaterialLibrary, Sampler, Texture,
-    TextureFormat, TextureHandle, WrapMode,
+    AlphaMode, ColorSpace, FilterMode, Material, MaterialHandle, MaterialLibrary, Sampler, Texture,
+    TextureFormat, TextureHandle, TextureSlot, WrapMode,
 };
 pub use shader_graph::{ShaderGraph, ShaderGraphNode, ShaderNode};

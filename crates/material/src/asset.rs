@@ -37,7 +37,10 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::{AlphaMode, Material, MaterialLibrary};
+use crate::{
+    AlphaMode, ColorSpace, FilterMode, Material, MaterialLibrary, Sampler, TextureHandle, TextureSlot,
+    WrapMode,
+};
 use serde::{Deserialize, Serialize};
 
 /// 材质文件扩展名（与 `asset::meta::AssetTypeKind::Material` 的识别规则一致）。
@@ -49,8 +52,11 @@ pub const MATERIALS_DIR: &str = "assets/materials";
 /// 引擎缺省材质名：网格没有材质时回退到它。
 pub const DEFAULT_MATERIAL_NAME: &str = "default";
 
-/// 当前支持的 `.material.json` 格式版本。
-pub const MATERIAL_FORMAT_VERSION: u32 = 1;
+/// 当前写入 `.material.json` 的格式版本（v2：标量参数 + 贴图槽位）。
+pub const MATERIAL_FORMAT_VERSION: u32 = 2;
+
+/// 仍可读取的格式版本（v1：只有标量参数；v2：增加贴图槽位）。
+pub const SUPPORTED_MATERIAL_VERSIONS: [u32; 2] = [1, 2];
 
 /// `.material.json` 的根对象。
 ///
@@ -83,6 +89,153 @@ pub struct MaterialAsset {
     pub alpha: Option<AlphaSettings>,
     #[serde(default)]
     pub double_sided: Option<bool>,
+    /// v2：贴图槽位（按路径引用，不写句柄）；省略则完全沿用 glTF/原材质贴图。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub textures: Option<TextureSlots>,
+}
+
+/// v2 的 5 个贴图槽位；省略的槽位保持原有值。
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TextureSlots {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_color: Option<TextureSlotDefinition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metallic_roughness: Option<TextureSlotDefinition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normal: Option<TextureSlotDefinition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occlusion: Option<TextureSlotDefinition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emissive: Option<TextureSlotDefinition>,
+}
+
+impl TextureSlots {
+    /// 取某个槽位的声明。
+    pub fn get(&self, slot: TextureSlot) -> Option<&TextureSlotDefinition> {
+        match slot {
+            TextureSlot::BaseColor => self.base_color.as_ref(),
+            TextureSlot::MetallicRoughness => self.metallic_roughness.as_ref(),
+            TextureSlot::Normal => self.normal.as_ref(),
+            TextureSlot::Occlusion => self.occlusion.as_ref(),
+            TextureSlot::Emissive => self.emissive.as_ref(),
+        }
+    }
+
+    /// 固定顺序遍历所有已声明的槽位。
+    pub fn iter(&self) -> impl Iterator<Item = (TextureSlot, &TextureSlotDefinition)> {
+        TextureSlot::ALL
+            .into_iter()
+            .filter_map(|slot| self.get(slot).map(|def| (slot, def)))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.iter().next().is_none()
+    }
+}
+
+/// 单个贴图槽位的引用与设置。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TextureSlotDefinition {
+    /// 纹理路径（相对工程根，`/` 分隔）。
+    pub path: String,
+    /// `srgb` / `linear`；省略时按槽位默认（base_color/emissive 为 srgb，其余 linear）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_space: Option<ColorSpace>,
+    /// 独立采样设置；省略时沿用默认（线性过滤 + Repeat）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampler: Option<TextureSamplerDefinition>,
+    /// `normal` 槽位：法线强度（覆盖顶层 `normal_scale`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale: Option<f32>,
+    /// `occlusion` 槽位：遮蔽强度（覆盖顶层 `occlusion_strength`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strength: Option<f32>,
+}
+
+impl TextureSlotDefinition {
+    /// 实际使用的色彩空间（显式声明优先，否则用槽位默认）。
+    pub fn effective_color_space(&self, slot: TextureSlot) -> ColorSpace {
+        self.color_space.unwrap_or_else(|| slot.default_color_space())
+    }
+}
+
+/// 采样器声明（字段省略时沿用 [`Sampler::default()`]）。
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TextureSamplerDefinition {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mag_filter: Option<FilterName>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_filter: Option<FilterName>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrap_s: Option<WrapName>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrap_t: Option<WrapName>,
+}
+
+impl TextureSamplerDefinition {
+    /// 在 `base` 上覆盖本声明写了的字段。
+    pub fn apply_to(&self, mut base: Sampler) -> Sampler {
+        if let Some(mag) = self.mag_filter {
+            base.mag_filter = mag.into();
+        }
+        if let Some(min) = self.min_filter {
+            base.min_filter = min.into();
+        }
+        if let Some(wrap_s) = self.wrap_s {
+            base.wrap_s = wrap_s.into();
+        }
+        if let Some(wrap_t) = self.wrap_t {
+            base.wrap_t = wrap_t.into();
+        }
+        base
+    }
+}
+
+/// JSON 里的滤波模式写法（小写 snake_case）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FilterName {
+    Nearest,
+    Linear,
+    NearestMipmapNearest,
+    LinearMipmapNearest,
+    NearestMipmapLinear,
+    LinearMipmapLinear,
+}
+
+impl From<FilterName> for FilterMode {
+    fn from(name: FilterName) -> Self {
+        match name {
+            FilterName::Nearest => FilterMode::Nearest,
+            FilterName::Linear => FilterMode::Linear,
+            FilterName::NearestMipmapNearest => FilterMode::NearestMipmapNearest,
+            FilterName::LinearMipmapNearest => FilterMode::LinearMipmapNearest,
+            FilterName::NearestMipmapLinear => FilterMode::NearestMipmapLinear,
+            FilterName::LinearMipmapLinear => FilterMode::LinearMipmapLinear,
+        }
+    }
+}
+
+/// JSON 里的环绕模式写法（小写 snake_case）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WrapName {
+    ClampToEdge,
+    Repeat,
+    MirroredRepeat,
+}
+
+impl From<WrapName> for WrapMode {
+    fn from(name: WrapName) -> Self {
+        match name {
+            WrapName::ClampToEdge => WrapMode::ClampToEdge,
+            WrapName::Repeat => WrapMode::Repeat,
+            WrapName::MirroredRepeat => WrapMode::MirroredRepeat,
+        }
+    }
 }
 
 /// 透明度设置。
@@ -116,18 +269,61 @@ impl From<AlphaModeName> for AlphaMode {
 
 impl MaterialAsset {
     /// 解析并校验格式版本。未知字段会被拒绝。
+    ///
+    /// 支持 v1（只有标量）与 v2（标量 + `textures` 贴图槽）；v1 文件里出现
+    /// `textures` 会被拒绝（提示升级到 version 2），避免“写了贴图却没生效”。
     pub fn from_json(json: &str) -> Result<Self, MaterialAssetError> {
         let asset: Self = serde_json::from_str(json).map_err(|source| MaterialAssetError::Parse {
             path: None,
             message: source.to_string(),
         })?;
-        if asset.version != MATERIAL_FORMAT_VERSION {
+        if !SUPPORTED_MATERIAL_VERSIONS.contains(&asset.version) {
             return Err(MaterialAssetError::UnsupportedVersion {
                 path: None,
                 version: asset.version,
             });
         }
+        if asset.version == 1 && asset.textures.is_some() {
+            return Err(MaterialAssetError::Parse {
+                path: None,
+                message: "`textures` 需要 version 2（贴图槽位是 v2 新增字段）".to_string(),
+            });
+        }
+        asset.validate_textures()?;
         Ok(asset)
+    }
+
+    fn validate_textures(&self) -> Result<(), MaterialAssetError> {
+        let Some(textures) = &self.textures else {
+            return Ok(());
+        };
+        for (slot, def) in textures.iter() {
+            if def.path.trim().is_empty() {
+                return Err(MaterialAssetError::Parse {
+                    path: None,
+                    message: format!("textures.{}: path 不能为空", slot.name()),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// 按固定顺序遍历声明的贴图槽位（加载纹理、登记依赖时用）。
+    pub fn iter_textures(&self) -> impl Iterator<Item = (TextureSlot, &TextureSlotDefinition)> {
+        self.textures
+            .as_ref()
+            .into_iter()
+            .flat_map(|slots| slots.iter())
+    }
+
+    /// 取某个槽位的声明。
+    pub fn texture_slot(&self, slot: TextureSlot) -> Option<&TextureSlotDefinition> {
+        self.textures.as_ref().and_then(|slots| slots.get(slot))
+    }
+
+    /// 把加载好的纹理句柄绑到材质（调用方先用槽位定义解析并载入纹理）。
+    pub fn bind_texture(&self, material: &mut Material, slot: TextureSlot, handle: TextureHandle) {
+        material.set_texture_slot(slot, Some(handle));
     }
 
     /// 转成渲染用的 [`Material`]，缺省变量取 [`Material::default()`]。
@@ -172,6 +368,18 @@ impl MaterialAsset {
         }
         if let Some(double_sided) = self.double_sided {
             material.double_sided = double_sided;
+        }
+        // v2：槽位自带的 scale/strength 覆盖顶层同名标量（槽位声明更具体）。
+        if let Some(def) = self.texture_slot(TextureSlot::Normal) {
+            if let Some(scale) = def.scale {
+                material.normal_scale = scale.max(0.0);
+            }
+        }
+        if let Some(def) = self.texture_slot(TextureSlot::Occlusion) {
+            if let Some(strength) = def.strength {
+                material.occlusion_strength =
+                    self.clamp_unit("textures.occlusion.strength", strength);
+            }
         }
     }
 
@@ -490,7 +698,8 @@ impl fmt::Display for MaterialAssetError {
                     .unwrap_or_default();
                 write!(
                     f,
-                    "{prefix}不支持的材质格式版本 {version}（当前支持 {MATERIAL_FORMAT_VERSION}）"
+                    "{prefix}不支持的材质格式版本 {version}（当前支持 {}、{}；写入版本 {MATERIAL_FORMAT_VERSION}）",
+                    SUPPORTED_MATERIAL_VERSIONS[0], SUPPORTED_MATERIAL_VERSIONS[1]
                 )
             }
             MaterialAssetError::NameMismatch {
@@ -807,5 +1016,126 @@ mod tests {
         let default = default_material(&scene_materials);
         assert_eq!(default.metallic_factor, 0.33);
         assert_eq!(default.base_color_factor, [0.5, 0.5, 0.5, 1.0], "继承内置参数");
+    }
+
+    #[test]
+    fn v2_texture_slots_parse_and_apply_slot_scalars() {
+        let json = r#"{
+            "version": 2, "name": "rusted",
+            "roughness": 0.35,
+            "textures": {
+                "base_color": { "path": "assets/textures/albedo.png" },
+                "metallic_roughness": { "path": "assets/textures/mr.png" },
+                "normal": { "path": "assets/textures/n.png", "scale": 2.0, "color_space": "srgb" },
+                "occlusion": { "path": "assets/textures/ao.png", "strength": 0.4 },
+                "emissive": { "path": "assets/textures/e.png", "sampler": { "wrap_s": "clamp_to_edge", "min_filter": "linear_mipmap_linear" } }
+            }
+        }"#;
+        let asset = MaterialAsset::from_json(json).unwrap();
+
+        let names: Vec<_> = asset
+            .iter_textures()
+            .map(|(slot, def)| (slot.name(), def.path.as_str()))
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                ("base_color", "assets/textures/albedo.png"),
+                ("metallic_roughness", "assets/textures/mr.png"),
+                ("normal", "assets/textures/n.png"),
+                ("occlusion", "assets/textures/ao.png"),
+                ("emissive", "assets/textures/e.png"),
+            ]
+        );
+
+        // 缺省色彩空间按槽位：颜色图 sRGB，数据图线性；显式声明优先
+        let base = asset.texture_slot(TextureSlot::BaseColor).unwrap();
+        assert_eq!(
+            base.effective_color_space(TextureSlot::BaseColor),
+            ColorSpace::Srgb
+        );
+        let normal = asset.texture_slot(TextureSlot::Normal).unwrap();
+        assert_eq!(
+            normal.effective_color_space(TextureSlot::Normal),
+            ColorSpace::Srgb,
+            "显式声明的 color_space 覆盖槽位默认"
+        );
+        let mr = asset.texture_slot(TextureSlot::MetallicRoughness).unwrap();
+        assert_eq!(
+            mr.effective_color_space(TextureSlot::MetallicRoughness),
+            ColorSpace::Linear
+        );
+
+        // 独立 sampler 覆盖默认值
+        let sampler = asset
+            .texture_slot(TextureSlot::Emissive)
+            .unwrap()
+            .sampler
+            .as_ref()
+            .unwrap()
+            .apply_to(Sampler::default());
+        assert_eq!(sampler.wrap_s, WrapMode::ClampToEdge);
+        assert_eq!(sampler.wrap_t, WrapMode::Repeat);
+        assert_eq!(sampler.min_filter, FilterMode::LinearMipmapLinear);
+        assert_eq!(sampler.mag_filter, FilterMode::Linear);
+
+        let material = asset.to_material();
+        assert_eq!(material.roughness_factor, 0.35);
+        assert_eq!(material.normal_scale, 2.0, "normal 槽位的 scale 覆盖标量");
+        assert_eq!(material.occlusion_strength, 0.4);
+    }
+
+    #[test]
+    fn v2_roundtrips_and_binds_texture_handles() {
+        let json = r#"{ "version": 2, "name": "m", "textures": { "base_color": { "path": "assets/textures/a.png", "color_space": "linear" } } }"#;
+        let asset = MaterialAsset::from_json(json).unwrap();
+        let text = serde_json::to_string(&asset).unwrap();
+        assert_eq!(MaterialAsset::from_json(&text).unwrap(), asset);
+
+        let mut material = asset.to_material();
+        asset.bind_texture(&mut material, TextureSlot::BaseColor, TextureHandle(3));
+        assert_eq!(material.base_color_texture, Some(TextureHandle(3)));
+        assert_eq!(material.texture_slot(TextureSlot::BaseColor), Some(TextureHandle(3)));
+        assert_eq!(material.texture_slot(TextureSlot::Normal), None);
+    }
+
+    #[test]
+    fn v1_still_works_and_rejects_textures_field() {
+        let v1 = r#"{ "version": 1, "name": "old", "metallic": 0.2 }"#;
+        let material = MaterialAsset::from_json(v1).unwrap().to_material();
+        assert_eq!(material.metallic_factor, 0.2);
+
+        let v1_with_textures = r#"{ "version": 1, "name": "old", "textures": {} }"#;
+        let err = MaterialAsset::from_json(v1_with_textures)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("version 2"), "{err}");
+    }
+
+    #[test]
+    fn v2_rejects_unknown_slot_field_and_empty_path() {
+        let unknown_slot = r#"{ "version": 2, "name": "m", "textures": { "albedo": { "path": "x.png" } } }"#;
+        assert!(MaterialAsset::from_json(unknown_slot).is_err());
+
+        let unknown_field = r#"{ "version": 2, "name": "m", "textures": { "normal": { "path": "n.png", "bogus": 1 } } }"#;
+        assert!(MaterialAsset::from_json(unknown_field).is_err());
+
+        let empty = r#"{ "version": 2, "name": "m", "textures": { "normal": { "path": " " } } }"#;
+        let err = MaterialAsset::from_json(empty).unwrap_err().to_string();
+        assert!(err.contains("path 不能为空"), "{err}");
+    }
+
+    #[test]
+    fn omitted_textures_keep_gltf_textures_on_patch_apply() {
+        let mut gltf = Material::default();
+        gltf.base_color_texture = Some(TextureHandle(7));
+        let asset =
+            MaterialAsset::from_json(r#"{ "version": 2, "name": "m", "roughness": 0.1 }"#).unwrap();
+        asset.apply_to(&mut gltf);
+        assert_eq!(
+            gltf.base_color_texture,
+            Some(TextureHandle(7)),
+            "未声明贴图不覆盖 glTF"
+        );
     }
 }

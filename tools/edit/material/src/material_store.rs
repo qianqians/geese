@@ -133,6 +133,7 @@ fn to_asset(material: &Material) -> MaterialAsset {
             cutoff: Some(material.alpha_cutoff),
         }),
         double_sided: Some(material.double_sided),
+        textures: None,
     }
 }
 

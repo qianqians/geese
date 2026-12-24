@@ -1,5 +1,7 @@
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
+
 use crate::shader_graph::ShaderGraph;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -54,7 +56,79 @@ impl Default for Material {
     }
 }
 
+/// 材质贴图槽位（与 glTF PBR 的 5 个槽位一一对应）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TextureSlot {
+    BaseColor,
+    MetallicRoughness,
+    Normal,
+    Occlusion,
+    Emissive,
+}
+
+impl TextureSlot {
+    /// 固定顺序（与 `Material` 字段 / `MaterialLibrary` 约定一致）。
+    pub const ALL: [TextureSlot; 5] = [
+        TextureSlot::BaseColor,
+        TextureSlot::MetallicRoughness,
+        TextureSlot::Normal,
+        TextureSlot::Occlusion,
+        TextureSlot::Emissive,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            TextureSlot::BaseColor => "base_color",
+            TextureSlot::MetallicRoughness => "metallic_roughness",
+            TextureSlot::Normal => "normal",
+            TextureSlot::Occlusion => "occlusion",
+            TextureSlot::Emissive => "emissive",
+        }
+    }
+
+    /// 未显式声明 `color_space` 时的默认色彩空间：
+    /// base_color / emissive 是颜色图用 sRGB，其余（法线/粗糙度/AO）是数据图用线性。
+    pub fn default_color_space(self) -> ColorSpace {
+        match self {
+            TextureSlot::BaseColor | TextureSlot::Emissive => ColorSpace::Srgb,
+            TextureSlot::MetallicRoughness | TextureSlot::Normal | TextureSlot::Occlusion => {
+                ColorSpace::Linear
+            }
+        }
+    }
+}
+
+/// 贴图色彩空间（决定 GPU 上传格式：sRGB 用 `Rgba8UnormSrgb`，线性用 `Rgba8Unorm`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ColorSpace {
+    Srgb,
+    Linear,
+}
+
 impl Material {
+    /// 读取某个贴图槽位的句柄。
+    pub fn texture_slot(&self, slot: TextureSlot) -> Option<TextureHandle> {
+        match slot {
+            TextureSlot::BaseColor => self.base_color_texture,
+            TextureSlot::MetallicRoughness => self.metallic_roughness_texture,
+            TextureSlot::Normal => self.normal_texture,
+            TextureSlot::Occlusion => self.occlusion_texture,
+            TextureSlot::Emissive => self.emissive_texture,
+        }
+    }
+
+    /// 写入某个贴图槽位的句柄（`None` 清空）。
+    pub fn set_texture_slot(&mut self, slot: TextureSlot, handle: Option<TextureHandle>) {
+        match slot {
+            TextureSlot::BaseColor => self.base_color_texture = handle,
+            TextureSlot::MetallicRoughness => self.metallic_roughness_texture = handle,
+            TextureSlot::Normal => self.normal_texture = handle,
+            TextureSlot::Occlusion => self.occlusion_texture = handle,
+            TextureSlot::Emissive => self.emissive_texture = handle,
+        }
+    }
+
     /// 把所有纹理句柄整体平移 `offset`。合并两个材质库时使用，
     /// 避免第二个库的纹理索引覆盖第一个库的贴图。
     pub fn remap_texture_handles(&mut self, offset: usize) {
