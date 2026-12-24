@@ -33,6 +33,10 @@ pollster = "0.3"
 
 render = { path = "../render" }
 ui = { path = "../ui" }
+event = { path = "../event" }
+terrain = { path = "../terrain" }
+vfx = { path = "../vfx" }
+navmesh = { path = "../navmesh" }
 material = { path = "../material", features = ["texture-loading"] }
 scene = { path = "../scene", features = ["physics"] }
 camera = { path = "../camera" }

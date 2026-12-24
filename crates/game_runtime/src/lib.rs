@@ -75,6 +75,16 @@ impl GameCamera {
     pub fn update_aspect(&mut self, w: u32, h: u32) { self.inner.update_aspect(w, h); }
     pub fn view_projection(&self) -> [[f32;4];4] { self.inner.view_projection_raw() }
     pub fn camera_position(&self) -> [f32;3] { self.inner.camera_position_raw() }
+
+    /// 视图投影矩阵的逆（地形/粒子相机 uniform 用）。
+    pub fn inverse_view_projection(&self) -> [[f32; 4]; 4] {
+        use cgmath::SquareMatrix;
+        self.inner
+            .view_projection_matrix()
+            .invert()
+            .unwrap_or_else(cgmath::Matrix4::identity)
+            .into()
+    }
     pub fn frustum(&self) -> camera::frustum::Frustum { self.inner.frustum() }
     pub fn active_mode(&self) -> CameraMode { self.active_mode }
 
@@ -135,6 +145,229 @@ pub struct GameState {
     ui_renderer: render::UiRenderer,
     /// 字体图集（按需光栅化字形；像素变化时上传给 `ui_renderer`）。
     ui_font_atlas: ui::game_ui::font::FontAtlas,
+
+    /// 地形运行时（场景清单 `terrain` 字段存在时创建）。
+    terrain: Option<TerrainRuntime>,
+    /// 粒子运行时（场景清单 `vfx` 非空时创建）。
+    vfx: Option<VfxRuntime>,
+}
+
+// ---------------------------------------------------------------------------
+// 地形 / 粒子 / 导航 运行时辅助
+// ---------------------------------------------------------------------------
+
+/// 程序化高度图 tile 加载器：按全局连续高度函数生成每个 tile。
+struct ProceduralTileLoader {
+    grid: u32,
+    cell_size: f32,
+    tile_size: f32,
+    height_scale: f32,
+}
+
+impl ProceduralTileLoader {
+    fn height(&self, x: f32, z: f32) -> f32 {
+        ((x * 0.08).sin() * (z * 0.06).cos() + (x * 0.21).sin() * 0.3) * self.height_scale
+    }
+}
+
+impl terrain::TileLoader for ProceduralTileLoader {
+    fn load(&mut self, coord: terrain::TileCoord) -> Option<terrain::TerrainTile> {
+        let grid = self.grid.max(2);
+        let mut heightmap = terrain::Heightmap::new(grid, grid);
+        let origin_x = coord.x as f32 * self.tile_size;
+        let origin_z = coord.z as f32 * self.tile_size;
+        for j in 0..grid {
+            for i in 0..grid {
+                let x = origin_x + i as f32 * self.cell_size;
+                let z = origin_z + j as f32 * self.cell_size;
+                heightmap.set(i, j, self.height(x, z));
+            }
+        }
+        Some(terrain::TerrainTile {
+            coord,
+            heightmap,
+            world_origin: [origin_x, origin_z],
+            lod: 0,
+        })
+    }
+
+    fn unload(&mut self, _coord: terrain::TileCoord) {}
+}
+
+struct TerrainRuntime {
+    streamer: terrain::TerrainStreamer,
+    loader: ProceduralTileLoader,
+    renderer: terrain::GpuTerrainRenderer,
+}
+
+impl TerrainRuntime {
+    fn new(
+        device: &wgpu::Device,
+        color_format: wgpu::TextureFormat,
+        def: &scene::manifest::TerrainDef,
+    ) -> Self {
+        let tile_size = def.tile_size.max(2.0);
+        let grid = def.grid.max(2);
+        let cell_size = tile_size / (grid - 1) as f32;
+        let loader = ProceduralTileLoader {
+            grid,
+            cell_size,
+            tile_size,
+            height_scale: def.height_scale,
+        };
+        let streamer =
+            terrain::TerrainStreamer::new(tile_size, def.view_radius_tiles.max(0), def.max_lod);
+        let renderer = terrain::GpuTerrainRenderer::new(
+            device,
+            color_format,
+            wgpu::TextureFormat::Depth32Float,
+        );
+        Self {
+            streamer,
+            loader,
+            renderer,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn frame(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        color_target: &wgpu::TextureView,
+        depth_target: &wgpu::TextureView,
+        camera_position: [f32; 3],
+        view_projection: [[f32; 4]; 4],
+        inverse_view_projection: [[f32; 4]; 4],
+    ) {
+        self.streamer
+            .update([camera_position[0], camera_position[2]], &mut self.loader);
+        let cell_size = self.loader.cell_size;
+        self.renderer
+            .update(device, queue, &self.streamer, &mut self.loader, cell_size);
+        self.renderer.update_camera(
+            queue,
+            view_projection,
+            inverse_view_projection,
+            camera_position,
+        );
+        self.renderer.render(encoder, color_target, depth_target);
+    }
+}
+
+struct VfxRuntime {
+    system: vfx::ParticleSystem,
+    renderer: vfx::GpuParticleRenderer,
+}
+
+impl VfxRuntime {
+    fn new(
+        device: &wgpu::Device,
+        color_format: wgpu::TextureFormat,
+        defs: &[scene::manifest::VfxEmitterDef],
+    ) -> Option<Self> {
+        if defs.is_empty() {
+            return None;
+        }
+        let system = build_particle_system(defs);
+        let renderer = vfx::GpuParticleRenderer::new(
+            device,
+            color_format,
+            wgpu::TextureFormat::Depth32Float,
+        );
+        Some(Self { system, renderer })
+    }
+
+    fn update(&mut self, dt: f32) {
+        self.system.tick(dt);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render(
+        &mut self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        color_target: &wgpu::TextureView,
+        depth_target: &wgpu::TextureView,
+        camera_position: [f32; 3],
+        view_projection: [[f32; 4]; 4],
+        inverse_view_projection: [[f32; 4]; 4],
+    ) {
+        self.renderer.update_camera(
+            queue,
+            view_projection,
+            inverse_view_projection,
+            camera_position,
+        );
+        self.renderer.prepare(queue, &self.system);
+        self.renderer.render(encoder, color_target, depth_target);
+    }
+}
+
+/// 场景清单 `vfx` 配置 → CPU 粒子系统。
+fn build_particle_system(defs: &[scene::manifest::VfxEmitterDef]) -> vfx::ParticleSystem {
+    let mut system = vfx::ParticleSystem::new(0x5eed_1234);
+    for def in defs {
+        let rate = def.rate_per_second.unwrap_or(30.0);
+        let lifetime = def.lifetime.unwrap_or(1.5);
+        let mut emitter = vfx::Emitter::new(def.origin, rate, lifetime);
+        if let Some(shape) = &def.shape {
+            emitter.shape = match shape {
+                scene::manifest::VfxShapeDef::Point => vfx::EmitterShape::Point,
+                scene::manifest::VfxShapeDef::Sphere { radius } => {
+                    vfx::EmitterShape::Sphere { radius: *radius }
+                }
+                scene::manifest::VfxShapeDef::Cone { half_angle_deg } => {
+                    vfx::EmitterShape::Cone {
+                        half_angle_deg: *half_angle_deg,
+                    }
+                }
+                scene::manifest::VfxShapeDef::Box { extents } => {
+                    vfx::EmitterShape::Box { extents: *extents }
+                }
+            };
+        }
+        if let Some(speed) = def.speed {
+            emitter.speed = speed[0]..speed[1];
+        }
+        if let Some(color) = def.start_color {
+            emitter.start_color = color;
+        }
+        if let Some(color) = def.end_color {
+            emitter.end_color = color;
+        }
+        if let Some(size) = def.start_size {
+            emitter.start_size = size;
+        }
+        if let Some(size) = def.end_size {
+            emitter.end_size = size;
+        }
+        if let Some(gravity) = def.gravity {
+            emitter.gravity = gravity;
+        }
+        if let Some(max_particles) = def.max_particles {
+            emitter.max_particles = max_particles;
+        }
+        system.add_emitter(emitter);
+    }
+    system
+}
+
+/// 在场景 NavMesh 上寻路（世界 XZ 坐标）。
+fn find_nav_path(scene: &mut Scene, from: [f32; 2], to: [f32; 2]) -> Option<Vec<[f32; 2]>> {
+    scene.ensure_navmesh();
+    let mesh = scene.navmesh.as_ref()?;
+    let start = mesh.locate(navmesh::Vec2::new(from[0], from[1]))?;
+    let end = mesh.locate(navmesh::Vec2::new(to[0], to[1]))?;
+    let tri_path = navmesh::find_path(mesh, start, end)?;
+    let smoothed = navmesh::funnel_smooth(
+        mesh,
+        &tri_path,
+        navmesh::Vec2::new(from[0], from[1]),
+        navmesh::Vec2::new(to[0], to[1]),
+    );
+    Some(smoothed.into_iter().map(|p| [p.x, p.z]).collect())
 }
 
 /// 从基准材质库（glTF + 内置兜底）重新应用项目 `.material.json` 补丁与 v2 贴图槽。
@@ -196,6 +429,10 @@ struct LoadedProjectScene {
     /// glTF + 内置兜底的基准材质库（不含 `.material.json` 补丁/贴图）。
     base_materials: material::MaterialLibrary,
     scene_renderer: SceneRenderer,
+    /// 场景清单里的地形配置。
+    terrain: Option<scene::manifest::TerrainDef>,
+    /// 场景清单里的粒子发射器配置。
+    vfx: Vec<scene::manifest::VfxEmitterDef>,
 }
 
 fn load_project_scene(
@@ -203,13 +440,34 @@ fn load_project_scene(
     scene_file: &str,
 ) -> Result<LoadedProjectScene, Box<dyn std::error::Error>> {
     let scene_path = project_root.join(scene_file);
-    let mut scene =
-        scene::loader::load_scene_from_file(&scene_path.to_string_lossy(), 1000, 8)?;
+    // 直接解析清单：除场景本体外还要拿 terrain / vfx 配置。
+    let text = std::fs::read_to_string(&scene_path)
+        .map_err(|e| format!("读取场景 {} 失败：{e}", scene_path.display()))?;
+    let manifest: scene::manifest::SceneManifest = serde_json::from_str(&text)
+        .map_err(|e| format!("解析场景 {} 失败：{e}", scene_path.display()))?;
+    let base_dir = scene_path
+        .parent()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|| ".".to_string());
+    let mut scene = scene::loader::load_scene_from_manifest(&manifest, &base_dir, 1000, 8, None)?;
     log::info!(
         "Loaded scene: {} objects, {} nodes",
         scene.objects().len(),
         scene.nodes.len()
     );
+
+    // 事件总线 + 导航网格：场景加载后一次建好
+    scene.event_bus = Some(Box::new(event::bus::EventBus::new()));
+    scene.ensure_navmesh();
+    if let Some(mesh) = &scene.navmesh {
+        log::info!(
+            "[navmesh] 已构建：{} 个三角形，{} 个顶点",
+            mesh.tri_count(),
+            mesh.vertices.len()
+        );
+    } else {
+        log::warn!("[navmesh] 场景没有可构建导航网格的三角面");
+    }
 
     // ── 材质：glTF 参数优先 → 内置兜底（基准库） → .material.json 增量覆盖 → 贴图槽 ──
     let appended = match material_asset::append_missing_builtins(&mut scene.materials) {
@@ -249,6 +507,8 @@ fn load_project_scene(
         scene,
         base_materials,
         scene_renderer,
+        terrain: manifest.terrain.clone(),
+        vfx: manifest.vfx.clone(),
     })
 }
 
@@ -363,6 +623,8 @@ impl GameState {
             scene,
             base_materials,
             scene_renderer,
+            terrain: terrain_def,
+            vfx: vfx_defs,
         } = load_project_scene(&project_root, scene_file)?;
 
         // ── 物理 ──
@@ -431,6 +693,18 @@ impl GameState {
             size.height.max(1),
         );
 
+        // ── 地形 / 粒子运行时（按场景清单配置启用）──
+        let terrain = terrain_def
+            .as_ref()
+            .map(|def| TerrainRuntime::new(&device, surface_format, def));
+        let vfx = VfxRuntime::new(&device, surface_format, &vfx_defs);
+        if terrain.is_some() {
+            log::info!("[terrain] 运行时地形已启用");
+        }
+        if vfx.is_some() {
+            log::info!("[vfx] 已加载 {} 个粒子发射器", vfx_defs.len());
+        }
+
         Ok(Self {
             window,
             surface,
@@ -462,6 +736,8 @@ impl GameState {
             ui: game_ui,
             ui_renderer,
             ui_font_atlas,
+            terrain,
+            vfx,
         })
     }
 
@@ -515,6 +791,23 @@ impl GameState {
         if let Some(scene) = self.physics.scene_mut(self.physics_scene_id) {
             scene.step(dt);
         }
+        // 事件组件：评估 → 消费触发事件（调试日志）→ flush 事件总线
+        self.scene.evaluate_event_components();
+        for (entity_id, response) in self.scene.drain_triggered_events() {
+            log::debug!("[event] 实体 {entity_id} 触发响应 `{response}`");
+        }
+        if let Some(bus) = self.scene.event_bus.as_mut() {
+            bus.flush();
+        }
+        // 粒子模拟
+        if let Some(vfx) = self.vfx.as_mut() {
+            vfx.update(dt);
+        }
+    }
+
+    /// 在场景 NavMesh 上寻路（世界 XZ 坐标）；无 NavMesh / 不在网格内 / 不连通时返回 None。
+    pub fn find_nav_path(&mut self, from: [f32; 2], to: [f32; 2]) -> Option<Vec<[f32; 2]>> {
+        find_nav_path(&mut self.scene, from, to)
     }
 
     /// 轮询文件监听并应用热重载；返回是否需要强制重建 behavior 脚本。
@@ -595,6 +888,11 @@ impl GameState {
                 self.scene = loaded.scene;
                 self.base_materials = loaded.base_materials;
                 self.scene_renderer = loaded.scene_renderer;
+                self.terrain = loaded
+                    .terrain
+                    .as_ref()
+                    .map(|def| TerrainRuntime::new(&self.device, self.config.format, def));
+                self.vfx = VfxRuntime::new(&self.device, self.config.format, &loaded.vfx);
                 // 物理世界跟随新场景重建（相机/窗口状态不动）。
                 self.physics = PhysicsWorld::new();
                 self.physics_scene_id = self.physics.create_scene(PhyVec3::new(0.0, -9.81, 0.0));
@@ -642,15 +940,49 @@ impl GameState {
                 label: Some("game_encoder"),
             });
 
-        if self.post_processing_enabled {
-            // ── Render scene to HDR intermediate ──────────────────────────
-            self.renderer.render(
-                &self.device,
-                &mut encoder,
-                &self.hdr_view,
-                Some(&self.depth_view),
-            );
+        let camera_position = self.camera.camera_position();
+        let view_projection = self.camera.view_projection();
+        let inverse_view_projection = self.camera.inverse_view_projection();
+        let target_view = if self.post_processing_enabled {
+            &self.hdr_view
+        } else {
+            &surface_view
+        };
 
+        // ── 场景：post 时写 HDR 中间目标，否则直出 surface ──
+        self.renderer.render(
+            &self.device,
+            &mut encoder,
+            target_view,
+            Some(&self.depth_view),
+        );
+
+        // ── 地形 / 粒子：写同一颜色目标与深度，参与后处理 ──
+        if let Some(terrain) = self.terrain.as_mut() {
+            terrain.frame(
+                &self.device,
+                &self.queue,
+                &mut encoder,
+                target_view,
+                &self.depth_view,
+                camera_position,
+                view_projection,
+                inverse_view_projection,
+            );
+        }
+        if let Some(vfx) = self.vfx.as_mut() {
+            vfx.render(
+                &self.queue,
+                &mut encoder,
+                target_view,
+                &self.depth_view,
+                camera_position,
+                view_projection,
+                inverse_view_projection,
+            );
+        }
+
+        if self.post_processing_enabled {
             // ── Post-process: HDR → surface ───────────────────────────────
             let post_uniform = build_post_uniform(&self.post_chain, self.frame_index);
             self.post_pipeline.process(
@@ -661,10 +993,6 @@ impl GameState {
                 &surface_view,
                 &post_uniform,
             );
-        } else {
-            // ── Direct render to surface (no post-processing) ────────────
-            self.renderer
-                .render(&self.device, &mut encoder, &surface_view, Some(&self.depth_view));
         }
 
         // ── UI overlay：2D HUD 盖在最终 surface（post/直出结果）上 ──
@@ -1109,6 +1437,7 @@ pub extern "C" fn run_game_rust(
 mod tests {
     use super::*;
     use std::fs;
+    use terrain::TileLoader;
 
     fn temp_project(tag: &str) -> PathBuf {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1386,5 +1715,81 @@ mod tests {
         }
         drop(data);
         readback.unmap();
+    }
+
+    #[test]
+    fn terrain_loader_tiles_are_continuous() {
+        let tile_size = 64.0f32;
+        let grid = 17u32;
+        let mut loader = ProceduralTileLoader {
+            grid,
+            cell_size: tile_size / (grid - 1) as f32,
+            tile_size,
+            height_scale: 1.5,
+        };
+        let left = loader.load(terrain::TileCoord::new(0, 0)).unwrap();
+        let right = loader.load(terrain::TileCoord::new(1, 0)).unwrap();
+        assert_eq!(left.heightmap.width, grid);
+        assert_eq!(right.world_origin, [tile_size, 0.0]);
+        // 相邻 tile 的共享边高度必须一致（全局高度函数）
+        for j in 0..grid {
+            let a = left.heightmap.get(grid - 1, j);
+            let b = right.heightmap.get(0, j);
+            assert!((a - b).abs() < 1e-4, "j={j}: {a} vs {b}");
+        }
+        assert!(left.heightmap.data.iter().any(|h| h.abs() > 1e-3), "地形应有起伏");
+    }
+
+    #[test]
+    fn vfx_defs_build_particle_system_and_emit() {
+        let defs = vec![scene::manifest::VfxEmitterDef {
+            origin: [0.0, 1.0, 0.0],
+            rate_per_second: Some(100.0),
+            lifetime: Some(1.0),
+            shape: Some(scene::manifest::VfxShapeDef::Sphere { radius: 0.5 }),
+            speed: Some([0.5, 1.5]),
+            start_color: Some([1.0, 0.5, 0.0, 1.0]),
+            end_color: None,
+            start_size: Some(0.2),
+            end_size: None,
+            gravity: Some([0.0, -1.0, 0.0]),
+            max_particles: Some(64),
+        }];
+        let mut system = build_particle_system(&defs);
+        assert_eq!(system.emitters.len(), 1);
+        assert_eq!(system.emitters[0].max_particles, 64);
+        assert!((system.emitters[0].start_size - 0.2).abs() < 1e-6);
+        for _ in 0..10 {
+            system.tick(0.05);
+        }
+        assert!(system.alive_count() > 0, "发射器应产生粒子");
+    }
+
+    #[test]
+    fn navmesh_path_finds_route_on_plane() {
+        let mut manifest = scene::manifest::SceneManifest::empty("nav");
+        manifest.objects.push(scene::manifest::SceneObjectDef {
+            object_type: "plane".into(),
+            position: [0.0, 0.0, 0.0],
+            scale: [10.0, 1.0, 10.0],
+            color: [0.5, 0.5, 0.5],
+            rotation_euler: None,
+            tag: None,
+            physics: None,
+            navmesh: None,
+            character_controller: None,
+            script: Vec::new(),
+            events: None,
+            _body_kind: None,
+        });
+        let mut scene = scene::loader::load_scene_from_manifest(&manifest, ".", 100, 4, None)
+            .expect("加载平面场景失败");
+        scene.ensure_navmesh();
+        assert!(scene.navmesh.is_some(), "平面应能构建导航网格");
+        let path = find_nav_path(&mut scene, [-3.0, -1.0], [3.0, 1.0])
+            .expect("平面两点间应可寻路");
+        assert!(path.len() >= 2, "路径应包含起点与终点：{path:?}");
+        assert_eq!(path.first().copied(), Some([-3.0, -1.0]));
+        assert_eq!(path.last().copied(), Some([3.0, 1.0]));
     }
 }

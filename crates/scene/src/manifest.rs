@@ -32,6 +32,12 @@ pub struct SceneManifest {
     /// Prefab 实例引用列表（场景加载时自动实例化）
     #[serde(default)]
     pub prefab_instances: Vec<PrefabInstanceDef>,
+    /// 地形配置（None = 不启用运行时地形）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terrain: Option<TerrainDef>,
+    /// 粒子发射器列表（映射到 `vfx::Emitter`；空 = 不启用粒子运行时）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vfx: Vec<VfxEmitterDef>,
 }
 
 impl SceneManifest {
@@ -45,8 +51,92 @@ impl SceneManifest {
             spawn_points: vec![],
             objects: vec![],
             prefab_instances: vec![],
+            terrain: None,
+            vfx: Vec::new(),
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Terrain / VFX 配置（运行时接入）
+// ---------------------------------------------------------------------------
+
+/// 地形配置：程序化高度图 tile 流式加载。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TerrainDef {
+    /// 每个 tile 的世界边长（米），同时决定 tile 间距。
+    #[serde(default = "default_terrain_tile_size")]
+    pub tile_size: f32,
+    /// 以相机所在 tile 为中心，加载 +/-view_radius_tiles 范围内的 tile。
+    #[serde(default = "default_terrain_view_radius")]
+    pub view_radius_tiles: i32,
+    /// 最大 LOD 级别（0 = 最高精度）。
+    #[serde(default = "default_terrain_max_lod")]
+    pub max_lod: u8,
+    /// 每个 tile 高度图的格点数（边长）。
+    #[serde(default = "default_terrain_grid")]
+    pub grid: u32,
+    /// 程序化高度幅度（米）。
+    #[serde(default = "default_terrain_height_scale")]
+    pub height_scale: f32,
+}
+
+fn default_terrain_tile_size() -> f32 { 64.0 }
+fn default_terrain_view_radius() -> i32 { 1 }
+fn default_terrain_max_lod() -> u8 { 2 }
+fn default_terrain_grid() -> u32 { 17 }
+fn default_terrain_height_scale() -> f32 { 1.5 }
+
+impl Default for TerrainDef {
+    fn default() -> Self {
+        Self {
+            tile_size: default_terrain_tile_size(),
+            view_radius_tiles: default_terrain_view_radius(),
+            max_lod: default_terrain_max_lod(),
+            grid: default_terrain_grid(),
+            height_scale: default_terrain_height_scale(),
+        }
+    }
+}
+
+/// 单个粒子发射器配置（字段缺省时用 `vfx::Emitter::new` 的默认值）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VfxEmitterDef {
+    /// 发射器位置（世界坐标）。
+    pub origin: [f32; 3],
+    #[serde(default)]
+    pub rate_per_second: Option<f32>,
+    #[serde(default)]
+    pub lifetime: Option<f32>,
+    #[serde(default)]
+    pub shape: Option<VfxShapeDef>,
+    /// 初速度范围 [min, max]。
+    #[serde(default)]
+    pub speed: Option<[f32; 2]>,
+    #[serde(default)]
+    pub start_color: Option<[f32; 4]>,
+    #[serde(default)]
+    pub end_color: Option<[f32; 4]>,
+    #[serde(default)]
+    pub start_size: Option<f32>,
+    #[serde(default)]
+    pub end_size: Option<f32>,
+    #[serde(default)]
+    pub gravity: Option<[f32; 3]>,
+    #[serde(default)]
+    pub max_particles: Option<usize>,
+}
+
+/// 发射器形状。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum VfxShapeDef {
+    Point,
+    Sphere { radius: f32 },
+    Cone { half_angle_deg: f32 },
+    Box { extents: [f32; 3] },
 }
 
 /// GLTF 模型引用。
@@ -321,6 +411,9 @@ pub struct SceneObjectDef {
     /// 挂在这个物件上的 Python 脚本。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub script: Vec<ScriptDef>,
+    /// 事件组件（触发/响应条目）；内容进入运行时 `Scene::add_event_component`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub events: Option<event::EventComponentDef>,
     // ── 旧格式兼容字段（仅反序列化）──
     /// [deprecated] 旧格式 body_kind —— 自动迁移到 physics.body_kind
     #[serde(default, skip_serializing, alias = "body_kind")]

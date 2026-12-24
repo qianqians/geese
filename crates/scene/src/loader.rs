@@ -216,7 +216,7 @@ pub fn load_scene_from_manifest(
         let mut obj_mesh = mesh;
         obj_mesh.material = Some(render::MaterialHandle(material_idx));
 
-        add_procedural_object(
+        let entity_id = add_procedural_object(
             &mut scene.nodes,
             &mut scene.objects,
             obj_mesh,
@@ -226,6 +226,9 @@ pub fn load_scene_from_manifest(
             &obj_def.object_type,
             obj_def.script.clone(),
         );
+        if let Some(events) = &obj_def.events {
+            scene.add_event_component(entity_id, events.clone());
+        }
 
         // 更新全局 AABB
         let pos = Point3::new(obj_def.position[0], obj_def.position[1], obj_def.position[2]);
@@ -365,7 +368,7 @@ pub(crate) fn add_procedural_object(
     _tag: Option<String>,
     entity_type: &str,
     scripts: Vec<crate::ScriptDef>,
-) {
+) -> String {
     let entity_id = Uuid::new_v4().to_string();
     let node_id = nodes.len();
 
@@ -395,7 +398,7 @@ pub(crate) fn add_procedural_object(
 
     let model_matrix = transform.matrix();
     objects.push(SceneObject {
-        entity_id,
+        entity_id: entity_id.clone(),
         node: node_id,
         mesh_name: None,
         local_aabb,
@@ -410,6 +413,7 @@ pub(crate) fn add_procedural_object(
         entity_type: entity_type.to_string(),
         scripts,
     });
+    entity_id
 }
 
 /// 设置环境光照（创建光源节点和对象）。
@@ -472,6 +476,7 @@ mod tests {
             navmesh: None,
             character_controller: None,
             script: Vec::new(),
+            events: None,
             _body_kind: None,
         });
         manifest.objects.push(SceneObjectDef {
@@ -485,6 +490,7 @@ mod tests {
             navmesh: None,
             character_controller: None,
             script: Vec::new(),
+            events: None,
             _body_kind: None,
         });
 
@@ -492,5 +498,37 @@ mod tests {
         assert!(scene.is_ok());
         let scene = scene.unwrap();
         assert!(scene.objects().len() >= 2);
+    }
+
+    #[test]
+    fn manifest_events_register_on_scene_and_trigger() {
+        let mut manifest = SceneManifest::empty("EventTest");
+        manifest.objects.push(SceneObjectDef {
+            object_type: "cube".into(),
+            position: [0.0, 0.0, 0.0],
+            scale: [1.0, 1.0, 1.0],
+            color: [0.5, 0.5, 0.5],
+            rotation_euler: None,
+            tag: None,
+            physics: None,
+            navmesh: None,
+            character_controller: None,
+            script: Vec::new(),
+            events: Some(event::EventComponentDef {
+                entries: vec![event::EventEntryDef {
+                    trigger: "on_enter".into(),
+                    response: "open_door".into(),
+                }],
+            }),
+            _body_kind: None,
+        });
+
+        let mut scene = load_scene_from_manifest(&manifest, ".", 100, 4, None).unwrap();
+        assert_eq!(scene.objects().len(), 1);
+        scene.evaluate_event_components();
+        let triggered = scene.drain_triggered_events();
+        assert_eq!(triggered.len(), 1);
+        assert_eq!(triggered[0].1, "open_door");
+        assert_eq!(triggered[0].0, scene.objects()[0].entity_id);
     }
 }

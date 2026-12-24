@@ -75,6 +75,13 @@ references: [tools-cli, tools-edit]
 - 输入：winit 光标位置 + 左键按下/抬起 → `GameInput` 每帧喂 `GameUI::update`；窗口 resize 同步 `set_screen_size`。
 - 已知限制：`DrawCmd::Texture`（`Image` 控件）暂用白像素 + tint 占位，外部纹理注册表未接；无字距/富文本。
 
+## 事件 / 地形 / 粒子 / 导航 接入
+
+- **事件**：场景物件可写 `events: { entries: [{ trigger, response }] }`（`event::EventComponentDef`），加载时注册进 `Scene::add_event_component`；场景加载后初始化 `Scene.event_bus`（`event::bus::EventBus`）；`GameState::update` 每帧 `evaluate_event_components()` → `drain_triggered_events()`（`log::debug!`）→ `event_bus.flush()`。已知限制：trigger 条件尚未求值（所有条目每帧触发，待 Python trigger 接入）。
+- **地形**：场景清单 `terrain: TerrainDef`（`tile_size` / `view_radius_tiles` / `max_lod` / `grid` / `height_scale`）。启用时 `TerrainRuntime`：全局连续高度函数生成 tile（`ProceduralTileLoader`），`TerrainStreamer` 按相机 XZ 流式加载，`GpuTerrainRenderer` 写同一颜色目标/深度（参与后处理）；无配置时不创建。
+- **粒子**：场景清单 `vfx: [VfxEmitterDef]`（origin / rate_per_second / lifetime / shape / speed / start_color / end_color / start_size / end_size / gravity / max_particles）；非空时创建 `VfxRuntime`（CPU `ParticleSystem` + `GpuParticleRenderer`），`update` 里 `tick(dt)`，渲染时 `prepare` / `render` 写同一颜色目标/深度。
+- **导航**：加载场景后 `scene.ensure_navmesh()` 从对象网格构建 NavMesh（日志三角面/顶点数）；`GameState::find_nav_path(from_xz, to_xz) -> Option<Vec<[f32; 2]>>` 走 locate + A* + 简化漏斗平滑；场景热重载时地形/粒子/导航随之重建。
+
 ## 推迟
 
 - Prefab 实例 / 嵌套 prefab 节点绑脚本。
