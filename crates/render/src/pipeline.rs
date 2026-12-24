@@ -122,6 +122,16 @@ pub trait ScenePipeline {
         color_target: &wgpu::TextureView,
         depth_target: Option<&wgpu::TextureView>,
     );
+
+    /// 回读上一帧的 GPU pass 计时（需要 `profiling` feature + 设备支持 TIMESTAMP_QUERY）。
+    /// 必须在提交含本帧 `render` 命令之后调用；实现不提供时返回空。
+    fn collect_profiler(
+        &self,
+        _device: &wgpu::Device,
+        _queue: &wgpu::Queue,
+    ) -> Vec<crate::profiler::PassTiming> {
+        Vec::new()
+    }
 }
 
 #[cfg(test)]

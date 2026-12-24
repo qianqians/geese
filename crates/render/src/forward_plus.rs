@@ -758,6 +758,15 @@ impl ScenePipeline for ForwardPlusPipeline {
         #[cfg(feature = "profiling")]
         self.profiler.end_frame(encoder, _device);
     }
+
+    #[cfg(feature = "profiling")]
+    fn collect_profiler(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> Vec<crate::profiler::PassTiming> {
+        self.profiler.collect(device, queue)
+    }
 }
 
 /// 构建一条 forward+ 渲染 pipeline。变体差异只体现在 layout（group 2 的绑定类型）与

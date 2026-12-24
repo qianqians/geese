@@ -6,5 +6,6 @@ pub mod build;
 pub mod cli;
 pub mod daemon;
 pub mod dev;
+pub mod logview;
 pub mod project;
 pub mod validate;

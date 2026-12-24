@@ -23,6 +23,7 @@ references: [tools-edit]
 | `geese reload` | 杀掉 `.geese/dev.json` 记录的调试窗口，再按记录的 argv 前台重拉 | 记录损坏时当作没有记录 |
 | `geese build [--release] [game\|editors\|cook\|all]` | 在各自 crate 目录里 `cargo build`（见「`build` 子命令」）；某步失败立即停止并返回 cargo 的退出码 | 找不到仓库根 / 目录 / 工程 Cargo 入口 |
 | `geese cook [--force] [--check] [路径...]` | 把工程根作为 `--workdir` 前台拉起 `geese-cook`（`crates/asset` 的 `geese-cook` 二进制，`--features cooking`）：烘焙 `assets/` 下纹理与模型到 `.geese/cooked/`，按内容哈希增量，退出码跟随它；`--help` 打印 cook 用法 | 不在工程内 / 找不到二进制 |
+| `geese log [--follow\|-f] [--level <级别>] [--json]` | 读取 `<工程>/.geese/log/latest.ndjson`（运行时结构化日志）：按级别过滤（缺省 `info`；可用 trace/debug/info/warn/error，大小写不敏感），`--json` 输出原始 JSON 行，`--follow` 持续跟随（文件被新一次运行截断时从头读）；文件不存在时提示先跑 `geese run` 并退出码 1 | 不在工程内 / 文件不存在 |
 | `geese ai [参数...]` | 把工程根作为工作目录前台启动内置 `geese-agent`（无参进入交互式 TUI，带参数原样透传），退出码跟随子进程 | 不在工程内 / 找不到二进制 |
 | `geese validate [--json] [路径]` | 静态校验工程下 `.scene.json` / `.material.json`（JSON 语法、核心字段、引用与 Python 类定义）；省略路径校验全部；有 error 退出码 1 | 不在工程内 / 参数错误 |
 | `geese daemon [start\|stop\|status]` | 管理本工程的后台开发守护进程（见「守护进程」）；缺省 `start` | 不在工程内 / 启动超时 |

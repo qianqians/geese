@@ -68,6 +68,27 @@ pub struct BuildOptions {
     pub targets: Vec<BuildTarget>,
 }
 
+/// `log` 命令的参数。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogOptions {
+    /// `--follow` / `-f`：跟随文件新增行。
+    pub follow: bool,
+    /// `--json`：输出原始 JSON 行。
+    pub json: bool,
+    /// `--level <trace|debug|info|warn|error>`，缺省 info。
+    pub level: String,
+}
+
+impl Default for LogOptions {
+    fn default() -> Self {
+        Self {
+            follow: false,
+            json: false,
+            level: "info".to_string(),
+        }
+    }
+}
+
 /// `cook` 命令的参数。
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct CookOptions {
@@ -98,6 +119,8 @@ pub enum Command {
     Cook(CookOptions),
     /// `cook --help`
     CookHelp,
+    /// `log [--follow] [--level 级别] [--json]`
+    Log(LogOptions),
     /// `ai [参数...]`
     Ai(Vec<String>),
     /// `validate [--json] [路径]`
@@ -122,6 +145,7 @@ pub const USAGE: &str = "\
   reload        重启当前调试窗口（读 `.geese/dev.json` 记下的进程）
   build         构建工程需要的运行时/编辑器/烘焙工具（`geese build [--release] [game|editors|cook|all]`，见 `geese build --help`）
   cook [--force] [--check] [路径...]  烘焙资产到 .geese/cooked（内容哈希增量；--check 只检查不改盘）
+  log [--follow] [--level 级别] [--json]  查看运行时结构化日志 .geese/log/latest.ndjson
   ai [参数...]  在工程根下启动内置 AI Agent（无参进入交互式 TUI，带参数原样透传）
   validate [--json] [路径]  静态校验场景/材质文件（JSON 语法、字段与引用）；省略路径校验全部
   daemon [start|stop|status]  本工程的后台开发守护进程
@@ -215,6 +239,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             }
             parse_cook(rest)
         }
+        "log" => parse_log(rest),
         "validate" => parse_validate(rest),
         "daemon" => parse_daemon(rest),
         other => Err(format!("未知子命令：{other}")),
@@ -247,6 +272,46 @@ fn parse_daemon(rest: &[String]) -> Result<Command, String> {
             "未知的 daemon 子命令：{other}（可用：start / stop / status）"
         )),
     }
+}
+
+/// 解析 `log` 的参数：`[--follow|-f] [--level <级别>] [--json]`。
+fn parse_log(rest: &[String]) -> Result<Command, String> {
+    let mut options = LogOptions::default();
+    let mut iter = rest.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--follow" | "-f" => options.follow = true,
+            "--json" => options.json = true,
+            "--level" => {
+                let Some(value) = iter.next() else {
+                    return Err(
+                        "`--level` 缺少级别参数（可用：trace/debug/info/warn/error）".to_string(),
+                    );
+                };
+                if crate::logview::Level::parse(value).is_none() {
+                    return Err(format!(
+                        "未知日志级别：{value}（可用：trace/debug/info/warn/error）"
+                    ));
+                }
+                options.level = value.to_ascii_lowercase();
+            }
+            other if other.starts_with("--level=") => {
+                let value = &other["--level=".len()..];
+                if crate::logview::Level::parse(value).is_none() {
+                    return Err(format!(
+                        "未知日志级别：{value}（可用：trace/debug/info/warn/error）"
+                    ));
+                }
+                options.level = value.to_ascii_lowercase();
+            }
+            other => {
+                return Err(format!(
+                    "`log` 不认识参数：{other}（可用：--follow/-f、--json、--level <级别>）"
+                ));
+            }
+        }
+    }
+    Ok(Command::Log(options))
 }
 
 /// 解析 `run` 的参数：`[--watch]`。
@@ -485,6 +550,33 @@ mod tests {
         assert!(err.contains("--watch"), "{err}");
         assert_eq!(parse(&args(&["build", "--help"])).unwrap(), Command::BuildHelp);
         assert_eq!(parse(&args(&["build", "help"])).unwrap(), Command::BuildHelp);
+    }
+
+    #[test]
+    fn log_parses_follow_level_and_json() {
+        assert_eq!(
+            parse(&args(&["log"])).unwrap(),
+            Command::Log(LogOptions::default())
+        );
+        assert_eq!(
+            parse(&args(&["log", "--follow", "--level", "warn", "--json"])).unwrap(),
+            Command::Log(LogOptions {
+                follow: true,
+                json: true,
+                level: "warn".to_string(),
+            })
+        );
+        assert_eq!(
+            parse(&args(&["log", "-f", "--level=debug"])).unwrap(),
+            Command::Log(LogOptions {
+                follow: true,
+                json: false,
+                level: "debug".to_string(),
+            })
+        );
+        assert!(parse(&args(&["log", "--level"])).is_err());
+        assert!(parse(&args(&["log", "--level", "bogus"])).is_err());
+        assert!(parse(&args(&["log", "--bogus"])).is_err());
     }
 
     #[test]

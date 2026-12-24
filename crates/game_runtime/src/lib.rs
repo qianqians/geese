@@ -5,6 +5,7 @@
 
 pub mod script_host;
 pub mod hot_reload;
+pub mod logging;
 
 #[cfg(feature = "python-runtime")]
 pub mod python_runtime;
@@ -150,6 +151,17 @@ pub struct GameState {
     terrain: Option<TerrainRuntime>,
     /// 粒子运行时（场景清单 `vfx` 非空时创建）。
     vfx: Option<VfxRuntime>,
+
+    /// Profiler HUD 开关（F3 切换；`GEESE_PROFILER_HUD=1` 可默认开启）。
+    profiler_hud_enabled: bool,
+    /// 平滑后的 FPS（EMA）。
+    fps: f32,
+    /// 最近一帧耗时（毫秒）。
+    frame_time_ms: f32,
+    /// 最近一帧的渲染队列统计。
+    last_stats: render::RenderStats,
+    /// 最近一帧各 GPU pass 计时（仅 HUD 开启且设备支持 timestamp 时采集）。
+    last_pass_timings: Vec<render::PassTiming>,
 }
 
 // ---------------------------------------------------------------------------
@@ -303,6 +315,30 @@ impl VfxRuntime {
         self.renderer.prepare(queue, &self.system);
         self.renderer.render(encoder, color_target, depth_target);
     }
+}
+
+/// Profiler HUD 的文本行（纯函数，便于单测）。
+fn profiler_hud_lines(
+    fps: f32,
+    frame_time_ms: f32,
+    stats: &render::RenderStats,
+    timings: &[render::PassTiming],
+) -> Vec<String> {
+    let mut lines: Vec<String> = vec![
+        format!("FPS {fps:.1}   frame {frame_time_ms:.2} ms"),
+        format!(
+            "Draw {}  Vert {}  Idx {}  MissingMat {}",
+            stats.draw_calls, stats.vertices, stats.indices, stats.missing_materials
+        ),
+    ];
+    if timings.is_empty() {
+        lines.push("GPU pass: n/a".to_string());
+    } else {
+        for timing in timings {
+            lines.push(format!("GPU {}: {:.2} ms", timing.name, timing.duration_ms));
+        }
+    }
+    lines
 }
 
 /// 场景清单 `vfx` 配置 → CPU 粒子系统。
@@ -546,11 +582,23 @@ impl GameState {
             .await
             .expect("Failed to find suitable GPU adapter");
 
+        // GPU profiler 需要 timestamp query；适配器不支持时自动跳过（profiler 内部自行禁用）。
+        let available_features = adapter.features();
+        let mut required_features = wgpu::Features::empty();
+        for feature in [
+            wgpu::Features::TIMESTAMP_QUERY,
+            wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS,
+            wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES,
+        ] {
+            if available_features.contains(feature) {
+                required_features |= feature;
+            }
+        }
         let (device, queue) = adapter
             .request_device(
                 &wgpu::DeviceDescriptor {
                     label: Some("Game Device"),
-                    required_features: wgpu::Features::default(),
+                    required_features,
                     required_limits: wgpu::Limits::default(),
                     memory_hints: wgpu::MemoryHints::default(),
                 },
@@ -738,6 +786,13 @@ impl GameState {
             ui_font_atlas,
             terrain,
             vfx,
+            profiler_hud_enabled: std::env::var("GEESE_PROFILER_HUD")
+                .ok()
+                .is_some_and(|value| crate::hot_reload::parse_flag(&value)),
+            fps: 0.0,
+            frame_time_ms: 0.0,
+            last_stats: render::RenderStats::default(),
+            last_pass_timings: Vec::new(),
         })
     }
 
@@ -808,6 +863,52 @@ impl GameState {
     /// 在场景 NavMesh 上寻路（世界 XZ 坐标）；无 NavMesh / 不在网格内 / 不连通时返回 None。
     pub fn find_nav_path(&mut self, from: [f32; 2], to: [f32; 2]) -> Option<Vec<[f32; 2]>> {
         find_nav_path(&mut self.scene, from, to)
+    }
+
+    /// 记录一帧耗时（dt 秒），更新 FPS（EMA 平滑）与帧时间。
+    pub fn record_frame_time(&mut self, dt: f32) {
+        self.frame_time_ms = dt * 1000.0;
+        if dt > 0.0 {
+            let instant = 1.0 / dt;
+            self.fps = if self.fps <= 0.0 {
+                instant
+            } else {
+                self.fps * 0.9 + instant * 0.1
+            };
+        }
+    }
+
+    /// 切换 Profiler HUD（F3）。
+    pub fn toggle_profiler_hud(&mut self) {
+        self.profiler_hud_enabled = !self.profiler_hud_enabled;
+        log::info!(
+            "[profiler] HUD {}",
+            if self.profiler_hud_enabled { "开启" } else { "关闭" }
+        );
+    }
+
+    /// 往 DrawList 追加 Profiler HUD（FPS/帧时间/RenderStats/GPU pass 计时）。
+    fn append_profiler_hud(&self, draw: &mut ui::game_ui::widget::DrawList) {
+        use ui::game_ui::layout::Rect;
+        let lines = profiler_hud_lines(
+            self.fps,
+            self.frame_time_ms,
+            &self.last_stats,
+            &self.last_pass_timings,
+        );
+        let line_height = 18.0;
+        let panel = Rect::new(12.0, 12.0, 360.0, 12.0 + lines.len() as f32 * line_height);
+        draw.fill_rect(panel, [0.0, 0.0, 0.0, 0.62]);
+        draw.stroke_rect(panel, [0.35, 0.35, 0.42, 0.9], 1.0);
+        for (index, line) in lines.iter().enumerate() {
+            draw.draw_text(
+                20.0,
+                18.0 + index as f32 * line_height,
+                line,
+                14.0,
+                [0.95, 0.98, 1.0, 1.0],
+            );
+        }
     }
 
     /// 轮询文件监听并应用热重载；返回是否需要强制重建 behavior 脚本。
@@ -916,6 +1017,7 @@ impl GameState {
         let queue: RenderQueue<'_> = self
             .scene
             .render_queue(&self.scene_renderer, Some(&frustum));
+        self.last_stats = queue.stats;
 
         self.renderer
             .update_camera(&self.queue, self.camera.view_projection(), self.camera.camera_position());
@@ -1000,6 +1102,13 @@ impl GameState {
 
         self.queue.submit(std::iter::once(encoder.finish()));
         output.present();
+        // Profiler HUD 开启时回读本帧 GPU pass 计时（提交后 map + poll）。
+        if self.profiler_hud_enabled {
+            let timings = self.renderer.collect_profiler(&self.device, &self.queue);
+            if !timings.is_empty() {
+                self.last_pass_timings = timings;
+            }
+        }
         self.frame_index = self.frame_index.wrapping_add(1);
 
         Ok(())
@@ -1007,10 +1116,12 @@ impl GameState {
 
     /// 构建本帧 UI 网格并叠画到 `target`（无深度、alpha 混合、`LoadOp::Load`）。
     fn draw_ui(&mut self, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView) {
-        let mesh = {
-            let draw_list = self.ui.draw();
-            ui::game_ui::render::build_ui_mesh(draw_list, &mut self.ui_font_atlas)
-        };
+        let mut draw_list = ui::game_ui::widget::DrawList::new();
+        draw_list.append(self.ui.draw());
+        if self.profiler_hud_enabled {
+            self.append_profiler_hud(&mut draw_list);
+        }
+        let mesh = ui::game_ui::render::build_ui_mesh(&draw_list, &mut self.ui_font_atlas);
         if self.ui_font_atlas.take_dirty() {
             self.ui_renderer.upload_atlas(
                 &self.device,
@@ -1167,6 +1278,11 @@ pub fn run_event_loop(
                             shutdown_behaviors(&mut state);
                             window_target.exit();
                         }
+                        KeyCode::F3 => {
+                            if pressed {
+                                state.toggle_profiler_hud();
+                            }
+                        }
                         _ => {
                             if pressed {
                                 keys_pressed.insert(key_code);
@@ -1211,6 +1327,7 @@ pub fn run_event_loop(
                 let now = Instant::now();
                 let dt = (now - state.last_frame).as_secs_f32().min(0.1);
                 state.last_frame = now;
+                state.record_frame_time(dt);
 
                 // 文件监听（`geese run --watch`）：材质/场景立即重载；脚本改动需要重建 behavior。
                 let scripts_dirty = state.poll_hot_reload();
@@ -1364,6 +1481,9 @@ pub fn launch_python_game(
     height: u32,
 ) {
     use pyo3::types::{PyAnyMethods, PyListMethods};
+
+    // 运行时日志（控制台 + <project>/.geese/log/latest.ndjson）；重复调用安全
+    crate::logging::init(std::path::Path::new(project_path));
 
     // 初始化 Python 解释器（多次调用安全）
     pyo3::prepare_freethreaded_python();
@@ -1763,6 +1883,30 @@ mod tests {
             system.tick(0.05);
         }
         assert!(system.alive_count() > 0, "发射器应产生粒子");
+    }
+
+    #[test]
+    fn profiler_hud_lines_include_fps_stats_and_passes() {
+        let stats = render::RenderStats {
+            draw_calls: 3,
+            vertices: 120,
+            indices: 180,
+            missing_materials: 1,
+        };
+        let timings = vec![
+            render::PassTiming { name: "shadow".into(), duration_ms: 0.5 },
+            render::PassTiming { name: "forward+".into(), duration_ms: 2.25 },
+        ];
+        let lines = profiler_hud_lines(59.5, 16.8, &stats, &timings);
+        assert_eq!(lines.len(), 4);
+        assert!(lines[0].contains("FPS 59.5") && lines[0].contains("16.80 ms"));
+        assert!(lines[1].contains("Draw 3") && lines[1].contains("MissingMat 1"));
+        assert!(lines[2].contains("GPU shadow: 0.50 ms"));
+        assert!(lines[3].contains("GPU forward+: 2.25 ms"));
+
+        let no_gpu = profiler_hud_lines(0.0, 0.0, &stats, &[]);
+        assert_eq!(no_gpu.len(), 3);
+        assert!(no_gpu[2].contains("n/a"));
     }
 
     #[test]

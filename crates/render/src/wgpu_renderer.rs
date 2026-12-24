@@ -139,6 +139,15 @@ impl WgpuSceneRenderer {
         self.pipeline
             .render(device, encoder, color_target, depth_target);
     }
+
+    /// 回读上一帧 GPU pass 计时（提交之后调用；无 profiling/无设备支持时返回空）。
+    pub fn collect_profiler(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> Vec<crate::profiler::PassTiming> {
+        self.pipeline.collect_profiler(device, queue)
+    }
 }
 
 // `WgpuRenderQueue` 已迁移至 `crate::common`;外部通过 `crate::WgpuRenderQueue` 访问。

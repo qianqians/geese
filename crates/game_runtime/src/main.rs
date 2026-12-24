@@ -10,14 +10,14 @@ use winit::event_loop::EventLoop;
 use winit::window::WindowAttributes;
 
 fn main() {
-    env_logger::init();
-
     let project_dir = std::env::args()
         .nth(1)
         .unwrap_or_else(|| ".".to_string());
     let scene_file = std::env::args()
         .nth(2)
         .unwrap_or_else(|| "assets/scenes/default.scene.json".to_string());
+
+    geese_game::logging::init(std::path::Path::new(&project_dir));
 
     let event_loop = EventLoop::new().unwrap();
     let window = event_loop

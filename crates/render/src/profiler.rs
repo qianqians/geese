@@ -25,6 +25,16 @@
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 
+/// 上一帧尚未回读的 timestamp 数据。
+struct PendingReadback {
+    /// 从 resolve_buffer 拷过来的 staging 缓冲（MAP_READ）。
+    staging: wgpu::Buffer,
+    /// 本帧写入的 pass 标签（顺序与 query 对一致）。
+    labels: Vec<String>,
+    /// 本帧写入的 query 数量（每个 pass 2 个）。
+    query_count: u32,
+}
+
 // ---------------------------------------------------------------------------
 // PassTiming
 // ---------------------------------------------------------------------------
@@ -68,6 +78,8 @@ pub struct GpuProfiler {
     max_frames: usize,
     /// 上次 resolve 的查询数量（用于 collect 时计算 offset）
     resolved_count: Cell<u32>,
+    /// 待回读的 staging 缓冲（end_frame 写入，collect 读取）。
+    pending: RefCell<Option<PendingReadback>>,
 }
 
 impl GpuProfiler {
@@ -119,6 +131,7 @@ impl GpuProfiler {
             recent_timings: RefCell::new(VecDeque::new()),
             max_frames: 64,
             resolved_count: Cell::new(0),
+            pending: RefCell::new(None),
         }
     }
 
@@ -188,53 +201,58 @@ impl GpuProfiler {
         );
     }
 
-    /// 从 GPU 回读 timestamp 数据，计算各 pass 耗时。
+    /// 从上一帧的 staging 缓冲回读 timestamp 数据，计算各 pass GPU 耗时。
     ///
-    /// 由于 wgpu 的异步特性，此方法需要 `device.poll(wgpu::Maintain::Wait)` 先确保 GPU 完成。
-    /// 返回本帧各 pass 的计时数据。
-    pub fn collect(&self, device: &wgpu::Device) -> Vec<PassTiming> {
-        let resolved = self.resolved_count.get();
-        if !self.enabled || resolved == 0 {
-            self.recent_timings.borrow_mut().push_back(Vec::new());
-            self.trim_history();
+    /// 必须在**提交含 `end_frame` 命令的队列之后**调用（`device.poll(Maintain::Wait)`
+    /// 会阻塞等待映射完成）；没有待回读帧或设备不支持时返回空。
+    pub fn collect(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Vec<PassTiming> {
+        let Some(pending) = self.pending.borrow_mut().take() else {
+            return Vec::new();
+        };
+        if !self.enabled || pending.query_count == 0 {
             return Vec::new();
         }
 
-        // 创建 staging buffer 并复制
-        let size = (resolved as u64) * 8;
-        let staging = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("gpu_profiler_staging"),
-            size,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
+        let slice = pending.staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = tx.send(result);
         });
+        let _ = device.poll(wgpu::Maintain::Wait);
+        let mapped = rx
+            .recv_timeout(std::time::Duration::from_millis(500))
+            .ok()
+            .and_then(|result| result.ok());
+        if mapped.is_none() {
+            log::warn!("[profiler] GPU timestamp 回读失败（map_async 未完成），跳过本帧计时");
+            pending.staging.unmap();
+            return Vec::new();
+        }
 
-        // 需要 encoder 来复制——但这里我们只能依赖外部传 encoder。
-        // 作为简化方案：直接使用 wgpu::Queue::write_buffer + submit 的变通...
-        // 实际上，collect 通常在所有 pass 完成之后调用，此时 encoder 已 finish。
-        //
-        // 重新设计：resolve 和 collect 合并为 end_frame，接收 encoder。
-        // collect 在这里只返回上一帧的数据（已 resolve 的）。
-        //
-        // 简化：collect 仅返回上一帧的结果。resolve 已在 render 时调用。
-        // 这里使用一个简化的异步读取路径。
-        drop(staging); // 丢弃占位——实际回读需要 encoder 上下文
-        self.resolved_count.set(0);
-
-        // 由于 wgpu 异步回读需要复杂的 staging + mapping 逻辑，
-        // 这一版提供基础架构框架。后续通过 encoder.copy_buffer_to_buffer
-        // + buffer.map_async 实现真正回读。
-        //
-        // 当前返回占位计时数据（基于 pass 数量）。
-        let timings: Vec<PassTiming> = self
-            .labels
-            .borrow()
-            .iter()
-            .map(|name| PassTiming {
-                name: name.clone(),
-                duration_ms: 0.0, // placeholder — 需要真正的 GPU 回读
-            })
-            .collect();
+        // 每个 pass 两个 u64：start/end timestamp；period 为纳秒/单位。
+        let period = queue.get_timestamp_period() as f64;
+        let timings = {
+            let data = slice.get_mapped_range();
+            let mut timings = Vec::with_capacity(pending.labels.len());
+            for (index, name) in pending.labels.iter().enumerate() {
+                let start_off = index * 16;
+                if start_off + 16 > data.len() {
+                    break;
+                }
+                let read_u64 = |off: usize| -> u64 {
+                    u64::from_le_bytes(data[off..off + 8].try_into().unwrap())
+                };
+                let start = read_u64(start_off);
+                let end = read_u64(start_off + 8);
+                let duration_ns = end.saturating_sub(start) as f64 * period;
+                timings.push(PassTiming {
+                    name: name.clone(),
+                    duration_ms: duration_ns / 1_000_000.0,
+                });
+            }
+            timings
+        };
+        pending.staging.unmap();
 
         self.recent_timings.borrow_mut().push_back(timings.clone());
         self.trim_history();
@@ -255,22 +273,24 @@ impl GpuProfiler {
         }
         self.resolved_count.set(count);
 
-        // 1. Resolve timestamps
+        // 1. Resolve timestamps → resolve_buffer
         encoder.resolve_query_set(&self.query_set, 0..count, &self.resolve_buffer, 0);
 
-        // 2. Copy to staging buffer for later CPU readback
-        // (staging buffer created on-demand; mapping is async)
+        // 2. Copy 到 MAP_READ staging 缓冲（提交后由 `collect` 回读）
         let size = (count as u64) * 8;
         let staging = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("gpu_profiler_staging_tmp"),
+            label: Some("gpu_profiler_staging"),
             size,
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         encoder.copy_buffer_to_buffer(&self.resolve_buffer, 0, &staging, 0, size);
-        // staging buffer 在 submit 后可通过 map_async 读取。
-        // 简化：暂不实现完整异步回读链。框架已就位。
-        drop(staging);
+        let labels = self.labels.borrow().clone();
+        *self.pending.borrow_mut() = Some(PendingReadback {
+            staging,
+            labels,
+            query_count: count,
+        });
     }
 
     /// 最近 N 帧的 GPU 计时数据（返回快照，避免 borrow 跨调用）。
@@ -315,5 +335,96 @@ mod tests {
         assert_eq!(t.name, "shadow");
         assert!((t.duration_ms - 1.5).abs() < f64::EPSILON);
         let _ = format!("{t:?}");
+    }
+
+    /// 真实设备上的 timestamp 回读回路（无可用 GPU / 不支持 TIMESTAMP_QUERY 时跳过）。
+    #[test]
+    fn gpu_profiler_readback_roundtrip_with_device() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::all(),
+            ..Default::default()
+        });
+        let Some(adapter) = pollster::block_on(instance.request_adapter(
+            &wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                compatible_surface: None,
+                force_fallback_adapter: false,
+            },
+        )) else {
+            return;
+        };
+        let available = adapter.features();
+        if !available.contains(wgpu::Features::TIMESTAMP_QUERY) {
+            return;
+        }
+        let mut features = wgpu::Features::TIMESTAMP_QUERY;
+        for feature in [
+            wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS,
+            wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES,
+        ] {
+            if available.contains(feature) {
+                features |= feature;
+            }
+        }
+        let Ok((device, queue)) = pollster::block_on(adapter.request_device(
+            &wgpu::DeviceDescriptor {
+                label: Some("profiler test device"),
+                required_features: features,
+                required_limits: wgpu::Limits::default(),
+                memory_hints: wgpu::MemoryHints::default(),
+            },
+            None,
+        )) else {
+            return;
+        };
+
+        let profiler = GpuProfiler::new(&device, 4);
+        assert!(profiler.is_enabled(), "请求 TIMESTAMP_QUERY 后 profiler 应启用");
+
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("profiler test target"),
+            size: wgpu::Extent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+
+        profiler.begin_frame();
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("profiler test encoder"),
+        });
+        {
+            let timestamp_writes = profiler.render_pass_writes("test_pass");
+            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("profiler test pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes,
+                occlusion_query_set: None,
+            });
+        }
+        profiler.end_frame(&mut encoder, &device);
+        queue.submit(std::iter::once(encoder.finish()));
+
+        let timings = profiler.collect(&device, &queue);
+        assert_eq!(timings.len(), 1, "应回读 1 个 pass 的计时：{timings:?}");
+        assert_eq!(timings[0].name, "test_pass");
+        assert!(timings[0].duration_ms.is_finite());
+        assert!(timings[0].duration_ms >= 0.0);
     }
 }

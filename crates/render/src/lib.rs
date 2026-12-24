@@ -19,6 +19,7 @@ pub mod pipeline;
 pub mod post;
 pub mod post_pipeline;
 pub mod profiler;
+pub use profiler::PassTiming;
 pub mod scene;
 pub mod shader_graph;
 pub mod shadow;

@@ -139,7 +139,7 @@ pub fn run_game(
         ));
     }
 
-    env_logger::init();
+    // 日志已由 launch_python_game 统一初始化（控制台 + NDJSON 文件）。
 
     // ── 导入 Python 游戏模块并按名称实例化 ──
     let py_game: Py<PyAny> = {

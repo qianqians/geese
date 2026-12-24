@@ -82,6 +82,12 @@ references: [tools-cli, tools-edit]
 - **粒子**：场景清单 `vfx: [VfxEmitterDef]`（origin / rate_per_second / lifetime / shape / speed / start_color / end_color / start_size / end_size / gravity / max_particles）；非空时创建 `VfxRuntime`（CPU `ParticleSystem` + `GpuParticleRenderer`），`update` 里 `tick(dt)`，渲染时 `prepare` / `render` 写同一颜色目标/深度。
 - **导航**：加载场景后 `scene.ensure_navmesh()` 从对象网格构建 NavMesh（日志三角面/顶点数）；`GameState::find_nav_path(from_xz, to_xz) -> Option<Vec<[f32; 2]>>` 走 locate + A* + 简化漏斗平滑；场景热重载时地形/粒子/导航随之重建。
 
+## 日志与 Profiler HUD
+
+- **结构化日志**：`game_runtime::logging::init(project_root)` 同时写控制台（env_logger）与 `<project>/.geese/log/latest.ndjson`（每行 `{ts,level,target,message}`）；`RUST_LOG` 缺省过滤 `warn,geese_game=info`；每次启动覆盖写 `latest.ndjson`。控制台与文件通过 `TeeLogger` 共用同一过滤。
+- **Profiler HUD**：`render` 打开 `profiling` feature；适配器支持时请求 `TIMESTAMP_QUERY`（及 inside encoders/passes）。`GpuProfiler::end_frame` resolve+copy 到 staging，提交后 `WgpuSceneRenderer::collect_profiler(device,queue)` 回读 timestamp 并换算成各 pass 毫秒；`GameState` 采集 `RenderQueue.stats`（draw_calls/vertices/indices/missing_materials）与帧时间/FPS（`record_frame_time`，EMA 平滑）。
+- **显示与开关**：`F3` 切换 HUD（`GEESE_PROFILER_HUD=1` 默认开启）；HUD 叠在 `game_ui` 之上，用 `game_ui::render::build_ui_mesh` + `UiRenderer` 绘制（FPS/帧时间、RenderStats、各 GPU pass 耗时；无 timestamp 时显示 `GPU pass: n/a`）。HUD 开启时才做 GPU 回读（`device.poll(Wait)` 会阻塞 CPU，关闭时只有 timestamp 写入开销）。
+
 ## 推迟
 
 - Prefab 实例 / 嵌套 prefab 节点绑脚本。

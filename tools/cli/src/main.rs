@@ -9,7 +9,7 @@ use std::process::{Command as Process, Stdio};
 
 use geese_cli::cli::{self, Command, Editor};
 use geese_cli::project::{self, CreateOutcome};
-use geese_cli::{binaries, build, daemon, dev, validate};
+use geese_cli::{binaries, build, daemon, dev, logview, validate};
 
 fn main() {
     env_logger::init();
@@ -57,6 +57,7 @@ fn execute(command: Command) -> Result<i32, String> {
         Command::BuildHelp => Ok(0),
         Command::Cook(options) => run_cook(&cwd, &options),
         Command::CookHelp => Ok(0),
+        Command::Log(options) => run_log(&cwd, &options),
         Command::Ai(args) => run_ai(&args, &cwd),
         Command::Validate { json, path } => run_validate(&cwd, json, path),
         Command::Daemon(action) => daemon::run(&cwd, action),
@@ -204,6 +205,32 @@ fn run_cook(cwd: &Path, options: &cli::CookOptions) -> Result<i32, String> {
         .status()
         .map_err(|e| format!("启动 {} 失败：{e}", exe.display()))?;
     Ok(status.code().unwrap_or(1))
+}
+
+/// `geese log`：读取/过滤/跟随 `<工程>/.geese/log/latest.ndjson`。
+fn run_log(cwd: &Path, options: &cli::LogOptions) -> Result<i32, String> {
+    let root = project::require_root(cwd)?;
+    let path = logview::log_path(&root);
+    let Some(level) = logview::Level::parse(&options.level) else {
+        return Err(format!(
+            "未知日志级别：{}（可用：trace/debug/info/warn/error）",
+            options.level
+        ));
+    };
+    if !path.is_file() {
+        eprintln!(
+            "没有日志文件：{}（先运行 `geese run` 或 `geese run --watch`）",
+            path.display()
+        );
+        return Ok(1);
+    }
+    if options.follow {
+        logview::follow_log_file(&path, level, options.json)?;
+        Ok(0)
+    } else {
+        let _ = logview::print_log_file(&path, level, options.json)?;
+        Ok(0)
+    }
 }
 
 fn run_validate(cwd: &Path, json: bool, path: Option<String>) -> Result<i32, String> {
