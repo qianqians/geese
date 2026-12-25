@@ -60,6 +60,9 @@ pub struct AnimationClipDef {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AnimationChannelDef {
+    /// 可选自定义通道名（动画编辑器填写；不影响采样）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub target_node: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_node_name: Option<String>,
@@ -161,6 +164,12 @@ pub fn clip_to_def(
                     .collect(),
             };
             AnimationChannelDef {
+                name: channel
+                    .name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_string),
                 target_node: channel.target_node,
                 target_node_name: nodes
                     .and_then(|nodes| nodes.get(channel.target_node))
@@ -271,6 +280,12 @@ impl AnimationClipDef {
                 AnimatedProperty::Scale => AnimationOutputs::Scales(scales),
             };
             channels.push(AnimationChannel {
+                name: channel
+                    .name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_string),
                 target_node: channel.target_node,
                 property,
                 interpolation,
@@ -403,6 +418,7 @@ mod tests {
             duration: 1.0,
             channels: vec![
                 AnimationChannel {
+                    name: Some("move_x".into()),
                     target_node: 1,
                     property: AnimatedProperty::Translation,
                     interpolation: Interpolation::Linear,
@@ -413,6 +429,7 @@ mod tests {
                     ]),
                 },
                 AnimationChannel {
+                    name: None,
                     target_node: 2,
                     property: AnimatedProperty::Rotation,
                     interpolation: Interpolation::Step,
@@ -435,6 +452,7 @@ mod tests {
         let clip = sample_clip();
         let def = clip_to_def(&clip, "clip_0", None);
         assert_eq!(def.name, "idle");
+        assert_eq!(def.channels[0].name.as_deref(), Some("move_x"));
         assert_eq!(def.channels[0].property, "translation");
         assert_eq!(def.channels[1].property, "rotation");
         assert_eq!(def.channels[1].interpolation, "step");
@@ -443,6 +461,8 @@ mod tests {
         let restored = restored_def.to_clip().unwrap();
         assert_eq!(restored.duration, 1.0);
         assert_eq!(restored.channels.len(), 2);
+        assert_eq!(restored.channels[0].name.as_deref(), Some("move_x"));
+        assert_eq!(restored.channels[1].name, None);
         assert_eq!(restored.channels[0].inputs, vec![0.0, 1.0]);
         match &restored.channels[1].outputs {
             AnimationOutputs::Rotations(values) => {
@@ -481,6 +501,35 @@ mod tests {
         sidecar.clips[1].name = "walk".into();
         let clips = sidecar.to_clips().unwrap();
         assert_eq!(clips.len(), 2);
+    }
+
+    #[test]
+    fn sidecar_channel_name_is_optional_and_normalized() {
+        let json = r#"{
+            "version": "1.0",
+            "clips": [
+                {
+                    "name": "walk",
+                    "duration": 1.0,
+                    "channels": [
+                        { "target_node": 0, "property": "translation", "inputs": [0.0, 1.0],
+                          "outputs": [[0,0,0], [1,0,0]] },
+                        { "name": "  custom  ", "target_node": 0, "property": "scale",
+                          "inputs": [0.0], "outputs": [[1,1,1]] }
+                    ]
+                }
+            ]
+        }"#;
+        let sidecar: AnimationSidecar = serde_json::from_str(json).unwrap();
+        let clips = sidecar.to_clips().unwrap();
+        assert_eq!(clips[0].channels[0].name, None, "旧 sidecar 无 name 字段");
+        assert_eq!(clips[0].channels[1].name.as_deref(), Some("custom"));
+
+        // 空白 name 归一为 None
+        let mut def = clip_to_def(&sample_clip(), "clip_0", None);
+        def.channels[0].name = Some("   ".into());
+        let clip = def.to_clip().unwrap();
+        assert_eq!(clip.channels[0].name, None);
     }
 
     #[test]

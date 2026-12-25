@@ -485,6 +485,7 @@ fn load_animations(
                 };
 
                 channels.push(AnimationChannel {
+                    name: None,
                     target_node,
                     property,
                     interpolation,

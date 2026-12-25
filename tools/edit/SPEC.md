@@ -82,10 +82,10 @@ references: [render-gpu-cache]
 - **每帧**：`Scene::update_animation(&mut player, dt)`；播放时 `dt` 为真实帧间隔，暂停/拖动时间轴时传 `0.0` 原地重采样。`avatar::sample_clip` 每次调用都会先把所有节点重置回 `base_transform` 再采样，所以 `dt = 0` 是定位到任意时间的合法手段，不需要第二套采样代码。
 - **动画编辑**（右侧面板；逻辑在 `src/edit.rs`，纯逻辑带单测）：
   - 剪辑：新建空白剪辑、复制（`_copy` 去重）、删除（至少保留一个）、改名、时长；裁剪区间 `[start,end]`（Linear/Step 在边界采样补关键帧；CubicSpline 保留区间内原关键帧）；「拼接下一个」把当前剪辑与下一个合并成新剪辑（相同 `(target_node, property, interpolation)` 通道按时间合并、事件标记顺延）。
-  - 通道与关键帧：通道区「新建」行选择目标节点（场景节点名 + `#下标`）、属性（translation/rotation/scale）与插值后点「+ 添加通道」新建——自动在 0 秒插入一个取节点当前局部变换的关键帧（rotation 用当前四元数）并选中新通道与关键帧；同一剪辑已存在同 `target_node + property` 通道时拒绝新建、改为选中既有通道并提示；选中通道点「删除通道」弹二次确认窗口，确认后删除整个通道及其关键帧（至少保留空通道列表，不自动删剪辑）。选通道后可改插值（linear/step/cubic_spline，涉及 cubic 时输出展开/收缩并把切线置零）、在当前预览时间插入关键帧（按当前通道采样值）、选关键帧改时间（自动重排）与值（平移/缩放 `[x,y,z]`，旋转四元数 `[x,y,z,w]`；CubicSpline 只改 value token）、删除关键帧。
+  - 通道与关键帧：通道区「新建」行选择目标节点（场景节点名 + `#下标`）、属性（translation/rotation/scale）与插值后点「+ 添加通道」新建——自动在 0 秒插入一个取节点当前局部变换的关键帧（rotation 用当前四元数）并选中新通道与关键帧；同一剪辑已存在同 `target_node + property` 通道时拒绝新建、改为选中既有通道并提示；选中通道点「删除通道」弹二次确认窗口，确认后删除整个通道及其关键帧（至少保留空通道列表，不自动删剪辑）。选中通道后可编辑「名称」（可选自定义通道名，持久化到 `.anim.json` 的 `name` 字段；清空回退自动标签；列表显示 `名称 · 节点 · 属性 · 插值`，旧 sidecar 无 `name` 字段保持兼容）与「节点」（ComboBox 改绑目标节点：只改 `target_node`，全部关键帧数据保留；目标节点已有同属性通道时拒绝并提示，与新建的禁止重复策略一致）。选通道后可改插值（linear/step/cubic_spline，涉及 cubic 时输出展开/收缩并把切线置零）、在当前预览时间插入关键帧（按当前通道采样值）、选关键帧改时间（自动重排）与值（平移/缩放 `[x,y,z]`，旋转四元数 `[x,y,z,w]`；CubicSpline 只改 value token）、删除关键帧。
   - 事件标记：在当前预览时间添加命名事件、逐条改时间/名称、删除；按时间排序。
   - 保存：`保存 .anim.json` 把当前全部剪辑写 `<model>.gltf.anim.json`（2 空格 pretty + 末尾换行）；sidecar 是文本真源，导入时整套替换 glTF 动画；`geese run --watch` 监听 `.anim.json` 触发场景重载即可看到修改后的动画。编辑后界面标「● 未保存」，未保存不影响当前预览内存中的采样。
-  - 已知限制：通道只能新建/删除，不能在编辑后改 `target_node`（新建时选择）；CubicSpline 切线不可编辑；四元数分量直接编辑不做归一化；裁剪区间外的标记丢弃；sidecar 重名剪辑保存报错。
+  - 已知限制：不能改通道属性类型（translation/rotation/scale 只在新建时选择）；不能重命名场景节点本身；CubicSpline 切线不可编辑；四元数分量直接编辑不做归一化；裁剪区间外的标记丢弃；sidecar 重名剪辑保存报错。
 - **渲染**：`Scene::render_queue(&scene_renderer, None)` —— `None` 表示不做视锥/octree 剔除，被动画驱动的对象一律参与（`update_animation` 不重建 octree，动画物体也只走 `dynamic_indices`）。
 - UI：左栏剪辑列表（点选即切剪辑并从头播）、底部 ComboBox + 播放/暂停/重置 + 可拖动时间轴（拖动期间暂停、松手恢复原播放状态）、底部状态栏显示文件名/路径/关节数/剪辑数/工作目录。
 

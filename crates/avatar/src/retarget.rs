@@ -136,6 +136,7 @@ pub fn retarget_clip(
         };
 
         new_channels.push(AnimationChannel {
+            name: channel.name.clone(),
             target_node,
             property: channel.property,
             interpolation: channel.interpolation,
@@ -172,6 +173,7 @@ mod tests {
             channels: vec![
                 // bone 0 (Hips) 平移
                 AnimationChannel {
+                    name: None,
                     target_node: 0,
                     property: AnimatedProperty::Translation,
                     interpolation: Interpolation::Linear,
@@ -183,6 +185,7 @@ mod tests {
                 },
                 // bone 1 (Spine) 旋转
                 AnimationChannel {
+                    name: None,
                     target_node: 1,
                     property: AnimatedProperty::Rotation,
                     interpolation: Interpolation::Linear,
@@ -194,6 +197,7 @@ mod tests {
                 },
                 // bone 2 (LeftArm) 平移 — 该骨骼在目标中不存在，应被丢弃
                 AnimationChannel {
+                    name: None,
                     target_node: 2,
                     property: AnimatedProperty::Translation,
                     interpolation: Interpolation::Linear,
@@ -260,6 +264,7 @@ mod tests {
             name: None,
             duration: 1.0,
             channels: vec![AnimationChannel {
+                name: None,
                 target_node: 0,
                 property: AnimatedProperty::Translation,
                 interpolation: Interpolation::Linear,

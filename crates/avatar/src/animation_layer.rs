@@ -341,6 +341,7 @@ mod tests {
             name: Some(name.to_string()),
             duration,
             channels: vec![AnimationChannel {
+                name: None,
                 target_node: bone,
                 property: AnimatedProperty::Translation,
                 interpolation: Interpolation::Linear,
@@ -448,6 +449,7 @@ mod tests {
                 duration: 1.0,
                 channels: vec![
                     AnimationChannel {
+                        name: None,
                         target_node: 0,
                         property: AnimatedProperty::Translation,
                         interpolation: Interpolation::Linear,
@@ -458,6 +460,7 @@ mod tests {
                         ]),
                     },
                     AnimationChannel {
+                        name: None,
                         target_node: 1,
                         property: AnimatedProperty::Translation,
                         interpolation: Interpolation::Linear,

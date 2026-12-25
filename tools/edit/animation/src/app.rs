@@ -58,6 +58,8 @@ enum Action {
         interpolation: Interpolation,
     },
     DeleteChannel(usize),
+    RenameChannel { channel: usize, name: String },
+    RebindChannel { channel: usize, node: usize },
 }
 
 pub struct PreviewApp {
@@ -723,6 +725,57 @@ impl PreviewApp {
                         self.sidecar_status = None;
                     }
                 }
+                Action::RenameChannel { channel, name } => {
+                    let mut edit_error = None;
+                    let mut renamed = false;
+                    if let Some(model) = &mut self.model {
+                        let clip_index = model.current_clip();
+                        if let Some(target) = model
+                            .scene
+                            .animations
+                            .get_mut(clip_index)
+                            .and_then(|clip| clip.channels.get_mut(channel))
+                        {
+                            match edit::rename_channel(target, &name) {
+                                Ok(()) => renamed = true,
+                                Err(err) => edit_error = Some(err),
+                            }
+                        } else {
+                            edit_error = Some(format!("通道下标 {channel} 不存在"));
+                        }
+                        if renamed {
+                            model.mark_clips_edited();
+                        }
+                    }
+                    self.error = edit_error;
+                    self.sidecar_status = None;
+                }
+                Action::RebindChannel { channel, node } => {
+                    let mut edit_error = None;
+                    let mut rebound = false;
+                    if let Some(model) = &mut self.model {
+                        if node >= model.scene.nodes.len() {
+                            edit_error = Some(format!("场景节点 #{node} 不存在"));
+                        } else {
+                            let clip_index = model.current_clip();
+                            let result = model
+                                .scene
+                                .animations
+                                .get_mut(clip_index)
+                                .ok_or_else(|| "当前没有剪辑".to_string())
+                                .and_then(|clip| edit::rebind_channel(clip, channel, node));
+                            match result {
+                                Ok(()) => rebound = true,
+                                Err(err) => edit_error = Some(err),
+                            }
+                        }
+                        if rebound {
+                            model.mark_clips_edited();
+                        }
+                    }
+                    self.error = edit_error;
+                    self.sidecar_status = None;
+                }
             }
         }
     }
@@ -995,6 +1048,59 @@ impl PreviewApp {
             }
 
             if let Some(channel) = clip_data.channels.get(self.selected_channel) {
+                ui.horizontal(|ui| {
+                    ui.label("名称");
+                    let mut name = channel.name.clone().unwrap_or_default();
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut name)
+                                .desired_width(180.0)
+                                .hint_text("可选通道名"),
+                        )
+                        .changed()
+                    {
+                        actions.push(Action::RenameChannel {
+                            channel: self.selected_channel,
+                            name,
+                        });
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("节点");
+                    let node_label = |node_index: usize, name: &Option<String>| {
+                        name.as_deref()
+                            .filter(|name| !name.is_empty())
+                            .map(|name| format!("{name} (#{node_index})"))
+                            .unwrap_or_else(|| format!("#{node_index}"))
+                    };
+                    let current_label = node_label(
+                        channel.target_node,
+                        node_names.get(channel.target_node).unwrap_or(&None),
+                    );
+                    egui::ComboBox::from_id_salt("animation_channel_node")
+                        .selected_text(current_label)
+                        .width(180.0)
+                        .show_ui(ui, |ui| {
+                            for (node_index, name) in node_names.iter().enumerate() {
+                                let label = node_label(node_index, name);
+                                if ui
+                                    .selectable_label(node_index == channel.target_node, label)
+                                    .clicked()
+                                    && node_index != channel.target_node
+                                {
+                                    actions.push(Action::RebindChannel {
+                                        channel: self.selected_channel,
+                                        node: node_index,
+                                    });
+                                }
+                            }
+                        });
+                    ui.label(
+                        egui::RichText::new("重绑只改目标节点，关键帧保留")
+                            .weak()
+                            .small(),
+                    );
+                });
                 ui.horizontal(|ui| {
                     ui.label("插值");
                     let mut interpolation = channel.interpolation;

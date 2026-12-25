@@ -207,6 +207,7 @@ pub fn add_channel(
         }
     };
     clip.channels.push(AnimationChannel {
+        name: None,
         target_node,
         property,
         interpolation,
@@ -585,6 +586,7 @@ pub fn trim_clip(clip: &AnimationClip, start: f32, end: f32) -> Result<Animation
                 continue;
             }
             channels.push(AnimationChannel {
+                name: channel.name.clone(),
                 target_node: channel.target_node,
                 property: channel.property,
                 interpolation: channel.interpolation,
@@ -611,6 +613,7 @@ pub fn trim_clip(clip: &AnimationClip, start: f32, end: f32) -> Result<Animation
                 new_values.push(sample_channel_value(channel, time));
             }
             channels.push(AnimationChannel {
+                name: channel.name.clone(),
                 target_node: channel.target_node,
                 property: channel.property,
                 interpolation: channel.interpolation,
@@ -735,6 +738,9 @@ pub fn concatenate(first: &AnimationClip, second: &AnimationClip, name: &str) ->
                 && candidate.property == shifted.property
                 && candidate.interpolation == shifted.interpolation
         }) {
+            if existing.name.is_none() {
+                existing.name = shifted.name.clone();
+            }
             existing.inputs.extend(shifted.inputs);
             match (&mut existing.outputs, &shifted.outputs) {
                 (AnimationOutputs::Translations(a), AnimationOutputs::Translations(b)) => {
@@ -863,7 +869,44 @@ pub fn set_marker(clip: &mut AnimationClip, index: usize, time: f32, name: &str)
     Ok(())
 }
 
-/// 通道展示名（节点名/下标 + 属性）。
+/// 设置通道自定义名：trim 后写回 `Some`，空串清空为 `None`（回退自动标签）。
+pub fn rename_channel(channel: &mut AnimationChannel, name: &str) -> Result<(), String> {
+    let name = name.trim();
+    channel.name = if name.is_empty() {
+        None
+    } else {
+        Some(name.to_string())
+    };
+    Ok(())
+}
+
+/// 重绑定通道目标节点：只改 `target_node`，关键帧数据原样保留。
+/// 同剪辑里目标节点已有同属性通道（排除自身）时拒绝。
+pub fn rebind_channel(
+    clip: &mut AnimationClip,
+    channel_index: usize,
+    target_node: usize,
+) -> Result<(), String> {
+    let Some(channel) = clip.channels.get(channel_index) else {
+        return Err(format!("通道下标 {channel_index} 不存在"));
+    };
+    let property = channel.property;
+    if let Some(existing) = clip.channels.iter().enumerate().find_map(|(index, candidate)| {
+        (index != channel_index
+            && candidate.target_node == target_node
+            && candidate.property == property)
+            .then_some(index)
+    }) {
+        return Err(format!(
+            "节点 #{target_node} 已有 {} 通道（下标 {existing}），不能重绑",
+            property_label(property)
+        ));
+    }
+    clip.channels[channel_index].target_node = target_node;
+    Ok(())
+}
+
+/// 通道展示名：有自定义名时显示 `名称 · 自动标签`，否则回退自动标签。
 pub fn channel_label(channel: &AnimationChannel, node_name: Option<&str>) -> String {
     let node = match node_name {
         Some(name) if !name.is_empty() => format!("{name} (#{})", channel.target_node),
@@ -874,11 +917,20 @@ pub fn channel_label(channel: &AnimationChannel, node_name: Option<&str>) -> Str
         Interpolation::Step => "step",
         Interpolation::CubicSpline => "cubic",
     };
-    format!(
+    let base = format!(
         "{node} · {} · {}",
         property_label(channel.property),
         interpolation
-    )
+    );
+    match channel
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    {
+        Some(name) => format!("{name} · {base}"),
+        None => base,
+    }
 }
 
 #[cfg(test)]
@@ -890,6 +942,7 @@ mod tests {
             name: Some("walk".into()),
             duration: 1.0,
             channels: vec![AnimationChannel {
+                name: None,
                 target_node: 1,
                 property: AnimatedProperty::Translation,
                 interpolation: Interpolation::Linear,
@@ -986,6 +1039,7 @@ mod tests {
             name: Some("jump".into()),
             duration: 0.5,
             channels: vec![AnimationChannel {
+                name: None,
                 target_node: 1,
                 property: AnimatedProperty::Translation,
                 interpolation: Interpolation::Linear,
@@ -1116,6 +1170,7 @@ mod tests {
     fn delete_channel_removes_whole_channel_and_bounds_check() {
         let mut clip = clip_with_translation();
         clip.channels.push(AnimationChannel {
+            name: None,
             target_node: 2,
             property: AnimatedProperty::Scale,
             interpolation: Interpolation::Step,
@@ -1132,6 +1187,95 @@ mod tests {
         assert!(delete_channel(&mut clip, 0));
         assert!(clip.channels.is_empty());
         assert!(!delete_channel(&mut clip, 0));
+    }
+
+    #[test]
+    fn channel_rename_is_used_in_label_and_empty_name_clears_it() {
+        let mut clip = clip_with_translation();
+        let channel = &mut clip.channels[0];
+        assert_eq!(
+            channel_label(channel, Some("Tri")),
+            "Tri (#1) · translation · linear"
+        );
+        rename_channel(channel, "  mover  ").unwrap();
+        assert_eq!(channel.name.as_deref(), Some("mover"));
+        assert_eq!(
+            channel_label(channel, Some("Tri")),
+            "mover · Tri (#1) · translation · linear"
+        );
+        rename_channel(channel, "   ").unwrap();
+        assert_eq!(channel.name, None);
+        assert_eq!(
+            channel_label(channel, Some("Tri")),
+            "Tri (#1) · translation · linear"
+        );
+
+        // trim 保留通道名
+        rename_channel(channel, "mover").unwrap();
+        let trimmed = trim_clip(&clip, 0.0, 0.5).unwrap();
+        assert_eq!(trimmed.channels[0].name.as_deref(), Some("mover"));
+    }
+
+    #[test]
+    fn rebind_channel_updates_target_keeps_keys_and_rejects_duplicates() {
+        let mut clip = clip_with_translation();
+        clip.channels.push(AnimationChannel {
+            name: None,
+            target_node: 1,
+            property: AnimatedProperty::Rotation,
+            interpolation: Interpolation::Linear,
+            inputs: vec![0.0, 1.0],
+            outputs: AnimationOutputs::Rotations(vec![
+                Quaternion::new(1.0, 0.0, 0.0, 0.0),
+                Quaternion::new(0.7071, 0.0, 0.7071, 0.0),
+            ]),
+        });
+        clip.channels.push(AnimationChannel {
+            name: Some("target_rot".into()),
+            target_node: 2,
+            property: AnimatedProperty::Rotation,
+            interpolation: Interpolation::Step,
+            inputs: vec![0.0],
+            outputs: AnimationOutputs::Rotations(vec![Quaternion::new(1.0, 0.0, 0.0, 0.0)]),
+        });
+
+        // 平移通道从 node 1 改绑到 node 2（node 2 只有 rotation，不冲突）
+        let before_inputs = clip.channels[0].inputs.clone();
+        let before_value = key_value(&clip.channels[0], 1);
+        rebind_channel(&mut clip, 0, 2).unwrap();
+        assert_eq!(clip.channels[0].target_node, 2);
+        assert_eq!(clip.channels[0].inputs, before_inputs);
+        assert_eq!(key_value(&clip.channels[0], 1), before_value);
+
+        // 旋转通道 node 1 → node 2 会与既有 target_rot 冲突，拒绝且原绑定不变
+        let err = rebind_channel(&mut clip, 1, 2).unwrap_err();
+        assert!(err.contains("已有 rotation 通道"), "{err}");
+        assert_eq!(clip.channels[1].target_node, 1);
+
+        // 改绑到自己当前节点不算重复
+        rebind_channel(&mut clip, 1, 1).unwrap();
+        assert_eq!(clip.channels[1].target_node, 1);
+        // 非法通道下标报错
+        assert!(rebind_channel(&mut clip, 99, 0).is_err());
+    }
+
+    #[test]
+    fn concatenate_preserves_and_reuses_channel_name() {
+        let mut first = clip_with_translation();
+        rename_channel(&mut first.channels[0], "walk_x").unwrap();
+        let mut second = first.clone();
+        second.name = Some("jump".into());
+        second.duration = 0.5;
+        let joined = concatenate(&first, &second, "joined");
+        assert_eq!(joined.channels.len(), 1);
+        assert_eq!(joined.channels[0].name.as_deref(), Some("walk_x"));
+
+        // 合并到无名通道时采用被合并通道的名字
+        let mut unnamed = clip_with_translation();
+        unnamed.channels[0].name = None;
+        let named = second;
+        let joined = concatenate(&unnamed, &named, "joined2");
+        assert_eq!(joined.channels[0].name.as_deref(), Some("walk_x"));
     }
 
     #[test]

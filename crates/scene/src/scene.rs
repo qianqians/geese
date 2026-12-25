@@ -1249,6 +1249,7 @@ mod tests {
             name: None,
             duration: 1.0,
             channels: vec![AnimationChannel {
+                name: None,
                 target_node: 0,
                 property: AnimatedProperty::Translation,
                 interpolation: Interpolation::Linear,

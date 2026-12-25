@@ -85,6 +85,8 @@ pub struct AnimationClip {
 
 #[derive(Clone, Debug)]
 pub struct AnimationChannel {
+    /// 可选的自定义通道名（动画编辑器持久化到 sidecar；不参与采样）。
+    pub name: Option<String>,
     pub target_node: usize,
     pub property: AnimatedProperty,
     pub interpolation: Interpolation,

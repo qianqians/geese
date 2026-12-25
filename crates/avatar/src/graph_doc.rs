@@ -595,6 +595,7 @@ mod tests {
             name: Some(name.to_string()),
             duration: 1.0,
             channels: vec![AnimationChannel {
+                name: None,
                 target_node: 0,
                 property: crate::animation::AnimatedProperty::Translation,
                 interpolation: Interpolation::Linear,
