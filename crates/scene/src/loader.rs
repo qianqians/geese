@@ -5,6 +5,7 @@
 //! - 程序化生成内联对象（plane/cube）
 //! - 构建最终的 `Scene`
 
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::Path;
 
@@ -29,6 +30,88 @@ use avatar::{SceneNode, Transform};
 /// 当 `Prefab` A 引用 `Prefab` B 时，实例化过程会递归展开，
 /// 此常量限制最大递归层数，防止无限嵌套导致栈溢出。
 pub const DEFAULT_MAX_PREFAB_DEPTH: u32 = 8;
+
+// ---------------------------------------------------------------------------
+// glTF 导入缓存（场景编辑器增量重建用）
+// ---------------------------------------------------------------------------
+
+/// 一次 glTF 导入的结果（可克隆，供缓存复用）。
+#[derive(Clone)]
+struct ImportedModel {
+    nodes: Vec<SceneNode>,
+    objects: Vec<SceneObject>,
+    materials: MaterialLibrary,
+    animations: Vec<avatar::AnimationClip>,
+    skins: Vec<avatar::Skin>,
+    bounds: AABB,
+}
+
+impl ImportedModel {
+    fn from_scene(scene: Scene) -> Self {
+        let fields = scene.into_parts();
+        Self {
+            nodes: fields.nodes,
+            objects: fields.objects,
+            materials: fields.materials,
+            animations: fields.animations,
+            skins: fields.skins,
+            bounds: fields.bounds,
+        }
+    }
+}
+
+/// glTF 导入缓存：按「文件路径 + 内容哈希」缓存导入结果，避免每次场景编辑都重新
+/// 解析全部模型。文件内容变化（哈希不同）时自动重新导入。
+#[derive(Default)]
+pub struct GltfImportCache {
+    entries: HashMap<String, (String, ImportedModel)>,
+    hits: usize,
+    misses: usize,
+}
+
+impl GltfImportCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 缓存命中/未命中计数 `(misses, hits)`。
+    pub fn stats(&self) -> (usize, usize) {
+        (self.misses, self.hits)
+    }
+
+    fn import(
+        &mut self,
+        gltf_path: &str,
+        max_objects: usize,
+        max_depth: usize,
+    ) -> Result<ImportedModel, Box<dyn std::error::Error>> {
+        let hash = file_content_hash(Path::new(gltf_path))?;
+        if let Some((cached_hash, model)) = self.entries.get(gltf_path) {
+            if *cached_hash == hash {
+                self.hits += 1;
+                return Ok(model.clone());
+            }
+        }
+        self.misses += 1;
+        let scene = import_scene(gltf_path.to_string(), max_objects, max_depth)?;
+        let model = ImportedModel::from_scene(scene);
+        self.entries
+            .insert(gltf_path.to_string(), (hash, model.clone()));
+        Ok(model)
+    }
+}
+
+fn file_content_hash(path: &Path) -> Result<String, Box<dyn std::error::Error>> {
+    let bytes = std::fs::read(path)?;
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &byte in &bytes {
+        hash ^= byte as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash ^= bytes.len() as u64;
+    hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    Ok(format!("{hash:016x}"))
+}
 
 /// 从 `.scene.json` 文件路径加载场景。
 ///
@@ -61,6 +144,20 @@ pub fn load_scene_from_manifest(
     max_depth: usize,
     database: Option<&AssetDatabase>,
 ) -> Result<Scene, Box<dyn std::error::Error>> {
+    load_scene_from_manifest_cached(manifest, base_path, max_objects, max_depth, database, None)
+}
+
+/// 同 [`load_scene_from_manifest`]，但可传入跨多次加载复用的 [`GltfImportCache`]。
+///
+/// 场景编辑器每次应用 JSON 都调用本函数并共享同一个 cache，未变化的 glTF 不再重新导入。
+pub fn load_scene_from_manifest_cached(
+    manifest: &SceneManifest,
+    base_path: &str,
+    max_objects: usize,
+    max_depth: usize,
+    database: Option<&AssetDatabase>,
+    mut cache: Option<&mut GltfImportCache>,
+) -> Result<Scene, Box<dyn std::error::Error>> {
     let mut all_nodes: Vec<SceneNode> = vec![];
     let mut all_objects: Vec<SceneObject> = vec![];
     let mut all_materials = MaterialLibrary::default();
@@ -74,7 +171,10 @@ pub fn load_scene_from_manifest(
     // 1. 加载每个 GLTF 模型
     for model in &manifest.models {
         let gltf_path = format!("{}/{}", base_path, model.path);
-        let mut scene = import_scene(gltf_path, max_objects, max_depth)?;
+        let mut imported = match cache.as_deref_mut() {
+            Some(cache) => cache.import(&gltf_path, max_objects, max_depth)?,
+            None => ImportedModel::from_scene(import_scene(gltf_path, max_objects, max_depth)?),
+        };
 
         let node_offset = all_nodes.len();
         let object_offset = all_objects.len();
@@ -84,7 +184,7 @@ pub fn load_scene_from_manifest(
         let transform_matrix = build_transform_matrix(&model.transform);
 
         // 对根节点应用变换 + 偏移所有索引引用
-        for node in &mut scene.nodes {
+        for node in &mut imported.nodes {
             if node.parent.is_none() {
                 apply_transform_to_root(node, &model.transform);
             }
@@ -92,7 +192,7 @@ pub fn load_scene_from_manifest(
         }
 
         // 偏移 SceneObject 中的 node/skin/material 引用
-        for obj in &mut scene.objects {
+        for obj in &mut imported.objects {
             obj.node += node_offset;
             if let Some(ref mut skin_h) = obj.mesh.skin {
                 skin_h.0 += skin_offset;
@@ -104,47 +204,47 @@ pub fn load_scene_from_manifest(
 
         // 把 manifest 里的脚本挂到该模型的根对象上（glTF 可能有多个根节点，挂第一个），
         // 并把根对象的 entity 类型标为 `model`——脚本里读 `self.entity_type` 就是它。
-        let root_object = scene
+        let root_object = imported
             .objects
             .iter()
             .position(|obj| {
-                scene
+                imported
                     .nodes
                     .get(obj.node)
                     .map(|node| node.parent.is_none())
                     .unwrap_or(false)
             });
         if let Some(index) = root_object {
-            let object = &mut scene.objects[index];
+            let object = &mut imported.objects[index];
             object.entity_type = "model".to_string();
             object.scripts = model.script.clone();
         }
 
         // 偏移 skin 中的 joint 引用
-        for skin in &mut scene.skins {
+        for skin in &mut imported.skins {
             for joint in &mut skin.joints {
                 *joint += node_offset;
             }
         }
 
         // 偏移 animation channel 中的 target_node
-        for anim in &mut scene.animations {
+        for anim in &mut imported.animations {
             for channel in &mut anim.channels {
                 channel.target_node += node_offset;
             }
         }
 
         // 合并 AABB
-        let transformed_bounds = transform_aabb_merge(scene.bounds, transform_matrix);
+        let transformed_bounds = transform_aabb_merge(imported.bounds, transform_matrix);
         global_bounds = merge_aabb(global_bounds, transformed_bounds);
 
         // 追加到全局列表
-        all_nodes.append(&mut scene.nodes);
-        all_objects.append(&mut scene.objects);
-        all_materials.materials.append(&mut scene.materials.materials);
-        all_materials.textures.append(&mut scene.materials.textures);
-        all_animations.append(&mut scene.animations);
-        all_skins.append(&mut scene.skins);
+        all_nodes.append(&mut imported.nodes);
+        all_objects.append(&mut imported.objects);
+        all_materials.materials.append(&mut imported.materials.materials);
+        all_materials.textures.append(&mut imported.materials.textures);
+        all_animations.append(&mut imported.animations);
+        all_skins.append(&mut imported.skins);
     }
 
     // 构建中间 Scene，供 Prefab 实例化和程序化对象添加
@@ -190,13 +290,16 @@ pub fn load_scene_from_manifest(
 
     // 2. 处理程序化内联对象
     for obj_def in &manifest.objects {
+        // 程序化物体统一用「单位网格 + 节点 scale = manifest.scale」：
+        // 这样 plane/cube/sphere/cylinder 的 scale 都以同一方式作用到世界变换，
+        // 也保证 local_aabb([-0.5,0.5]^3) 经 world scale 后与可见几何一致。
         let (mesh, color) = match obj_def.object_type.as_str() {
             "plane" => (
-                crate::primitives::create_plane_mesh_procedural(obj_def.scale[0], obj_def.scale[2]),
+                crate::primitives::create_plane_mesh_procedural(1.0, 1.0),
                 obj_def.color,
             ),
             "cube" => (
-                crate::primitives::create_cube_mesh_procedural(obj_def.scale[0], obj_def.scale[1], obj_def.scale[2]),
+                crate::primitives::create_cube_mesh_procedural(1.0, 1.0, 1.0),
                 obj_def.color,
             ),
             "sphere" => (
@@ -222,6 +325,7 @@ pub fn load_scene_from_manifest(
             obj_mesh,
             obj_def.position,
             obj_def.rotation_euler.unwrap_or([0.0, 0.0, 0.0]),
+            obj_def.scale,
             obj_def.tag.clone(),
             &obj_def.object_type,
             obj_def.script.clone(),
@@ -365,6 +469,7 @@ pub(crate) fn add_procedural_object(
     mesh: ModelMesh,
     position: [f32; 3],
     rotation_euler: [f32; 3],
+    scale: [f32; 3],
     _tag: Option<String>,
     entity_type: &str,
     scripts: Vec<crate::ScriptDef>,
@@ -382,7 +487,7 @@ pub(crate) fn add_procedural_object(
     let transform = Transform {
         translation,
         rotation,
-        scale: Vector3::new(1.0, 1.0, 1.0),
+        scale: Vector3::new(scale[0], scale[1], scale[2]),
     };
 
     let mut node = SceneNode::new(node_id, None, transform);
@@ -530,5 +635,133 @@ mod tests {
         assert_eq!(triggered.len(), 1);
         assert_eq!(triggered[0].1, "open_door");
         assert_eq!(triggered[0].0, scene.objects()[0].entity_id);
+    }
+
+    #[test]
+    fn procedural_primitives_apply_manifest_scale_via_node_transform() {
+        let mut manifest = SceneManifest::empty("ScaleTest");
+        for (object_type, scale) in [
+            ("sphere", [2.0, 3.0, 4.0]),
+            ("cylinder", [1.5, 2.5, 1.5]),
+            ("plane", [10.0, 1.0, 10.0]),
+        ] {
+            manifest.objects.push(SceneObjectDef {
+                object_type: object_type.into(),
+                position: [0.0, 0.0, 0.0],
+                scale,
+                color: [0.5, 0.5, 0.5],
+                rotation_euler: None,
+                tag: None,
+                physics: None,
+                navmesh: None,
+                character_controller: None,
+                script: Vec::new(),
+                events: None,
+                _body_kind: None,
+            });
+        }
+        let mut scene = load_scene_from_manifest(&manifest, ".", 100, 4, None).unwrap();
+        scene.update_world_transforms();
+        for (obj, scale) in scene.objects().iter().zip([
+            [2.0f32, 3.0, 4.0],
+            [1.5, 2.5, 1.5],
+            [10.0, 1.0, 10.0],
+        ]) {
+            let size = obj.aabb.max - obj.aabb.min;
+            // 转动/缩放后统一比较对角分量长度（plane/cylinder 的 y 是 local ±0.5 * scale）
+            assert!(
+                (size.x - scale[0]).abs() < 1e-3
+                    && (size.y - scale[1]).abs() < 1e-3
+                    && (size.z - scale[2]).abs() < 1e-3,
+                "scale {scale:?} not applied, aabb size = {size:?}"
+            );
+        }
+    }
+
+    fn write_triangle_gltf(dir: &Path) {
+        let mut bin = Vec::new();
+        for p in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            for c in p {
+                bin.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        for i in [0u16, 1, 2] {
+            bin.extend_from_slice(&i.to_le_bytes());
+        }
+        std::fs::write(dir.join("tri.bin"), &bin).unwrap();
+        let gltf = r#"{
+  "asset": { "version": "2.0" },
+  "scene": 0,
+  "scenes": [ { "nodes": [0] } ],
+  "nodes": [ { "mesh": 0 } ],
+  "meshes": [ { "name": "tri", "primitives": [ { "attributes": { "POSITION": 0 }, "indices": 1 } ] } ],
+  "buffers": [ { "uri": "tri.bin", "byteLength": 42 } ],
+  "bufferViews": [
+    { "buffer": 0, "byteOffset": 0, "byteLength": 36, "target": 34962 },
+    { "buffer": 0, "byteOffset": 36, "byteLength": 6, "target": 34963 }
+  ],
+  "accessors": [
+    { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0,0,0], "max": [1,1,0] },
+    { "bufferView": 1, "componentType": 5123, "count": 3, "type": "SCALAR" }
+  ]
+}"#;
+        std::fs::write(dir.join("tri.gltf"), gltf).unwrap();
+    }
+
+    #[test]
+    fn gltf_import_cache_hits_unchanged_and_misses_when_content_changes() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-artifacts")
+            .join("gltf_import_cache");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        write_triangle_gltf(&root);
+
+        let manifest: SceneManifest = serde_json::from_str(
+            r#"{"version":"1.0","name":"cache","models":[{"id":"tri","path":"tri.gltf"}]}"#,
+        )
+        .unwrap();
+        let base = root.to_string_lossy().to_string();
+        let mut cache = GltfImportCache::new();
+
+        let scene1 = load_scene_from_manifest_cached(
+            &manifest,
+            &base,
+            100,
+            8,
+            None,
+            Some(&mut cache),
+        )
+        .unwrap();
+        assert_eq!(scene1.objects().len(), 1);
+        assert_eq!(cache.stats(), (1, 0), "首次应导入（miss 1）");
+
+        let scene2 = load_scene_from_manifest_cached(
+            &manifest,
+            &base,
+            100,
+            8,
+            None,
+            Some(&mut cache),
+        )
+        .unwrap();
+        assert_eq!(scene2.objects().len(), 1);
+        assert_eq!(cache.stats(), (1, 1), "未变化时应命中缓存");
+
+        // 修改 gltf 内容（加一个换行）→ 内容哈希变化 → 重新导入
+        let text = std::fs::read_to_string(root.join("tri.gltf")).unwrap();
+        std::fs::write(root.join("tri.gltf"), format!("{text}\n")).unwrap();
+        let _ = load_scene_from_manifest_cached(
+            &manifest,
+            &base,
+            100,
+            8,
+            None,
+            Some(&mut cache),
+        )
+        .unwrap();
+        assert_eq!(cache.stats(), (2, 1), "内容变化应失效缓存");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

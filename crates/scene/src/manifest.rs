@@ -38,6 +38,9 @@ pub struct SceneManifest {
     /// 粒子发射器列表（映射到 `vfx::Emitter`；空 = 不启用粒子运行时）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vfx: Vec<VfxEmitterDef>,
+    /// 场景音频列表（启动时按 `autoplay` 自动播放）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audio: Vec<AudioClipDef>,
 }
 
 impl SceneManifest {
@@ -53,8 +56,29 @@ impl SceneManifest {
             prefab_instances: vec![],
             terrain: None,
             vfx: Vec::new(),
+            audio: Vec::new(),
         }
     }
+}
+
+/// 场景音频条目（映射到 `audio::SoundConfig`；路径相对工程根）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AudioClipDef {
+    /// 音频标识（脚本按 id 播放/停止时可引用）。
+    pub id: String,
+    /// 音频文件路径（相对工程根；支持 wav/ogg）。
+    pub path: String,
+    #[serde(default)]
+    pub volume: Option<f32>,
+    #[serde(default)]
+    pub looping: Option<bool>,
+    /// 缺省 true：场景加载时自动播放。
+    #[serde(default)]
+    pub autoplay: Option<bool>,
+    /// `music` / `sfx` / `voice` / `ui`（缺省 sfx）。
+    #[serde(default)]
+    pub channel: Option<String>,
 }
 
 // ---------------------------------------------------------------------------

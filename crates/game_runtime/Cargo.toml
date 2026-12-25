@@ -37,6 +37,7 @@ event = { path = "../event" }
 terrain = { path = "../terrain" }
 vfx = { path = "../vfx" }
 navmesh = { path = "../navmesh" }
+audio = { path = "../audio" }
 material = { path = "../material", features = ["texture-loading"] }
 scene = { path = "../scene", features = ["physics"] }
 camera = { path = "../camera" }

@@ -57,6 +57,8 @@ pub enum BuildTarget {
     Editors,
     /// 资产烘焙工具 `geese-cook`（`crates/asset`，`cooking` feature）。
     Cook,
+    /// 着色器离线校验工具 `geese-shader-check`（`crates/render`）。
+    Shaders,
 }
 
 /// `build` 命令的参数。
@@ -66,6 +68,28 @@ pub struct BuildOptions {
     pub release: bool,
     /// 要构建的目标（至少一个）。
     pub targets: Vec<BuildTarget>,
+}
+
+/// `set` 命令的参数：`set <文件> <json路径> <值> [--dry-run]`。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SetOptions {
+    pub file: String,
+    pub path: String,
+    pub value: String,
+    pub dry_run: bool,
+}
+
+/// `format` 命令的参数：`format [--check] [路径...]`。
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct FormatOptions {
+    pub check: bool,
+    pub paths: Vec<String>,
+}
+
+/// `inspect` 命令的参数：`inspect <文件>`。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InspectOptions {
+    pub file: String,
 }
 
 /// `log` 命令的参数。
@@ -121,6 +145,14 @@ pub enum Command {
     CookHelp,
     /// `log [--follow] [--level 级别] [--json]`
     Log(LogOptions),
+    /// `shader check`：离线校验全部 WESL 着色器（链接 + naga 校验）
+    ShaderCheck,
+    /// `set <文件> <json路径> <值> [--dry-run]`
+    Set(SetOptions),
+    /// `format [--check] [路径...]`
+    Format(FormatOptions),
+    /// `inspect <文件>`
+    Inspect(InspectOptions),
     /// `ai [参数...]`
     Ai(Vec<String>),
     /// `validate [--json] [路径]`
@@ -143,9 +175,13 @@ pub const USAGE: &str = "\
   animation     打开动画预览
   run [--watch] 拉起调试窗口：有 Python 游戏就跑游戏，否则预览工程场景（前台，Ctrl+C 结束；--watch 开启资产热重载）
   reload        重启当前调试窗口（读 `.geese/dev.json` 记下的进程）
-  build         构建工程需要的运行时/编辑器/烘焙工具（`geese build [--release] [game|editors|cook|all]`，见 `geese build --help`）
+  build         构建工程需要的运行时/编辑器/烘焙/校验工具（`geese build [--release] [game|editors|cook|shaders|all]`，见 `geese build --help`）
   cook [--force] [--check] [路径...]  烘焙资产到 .geese/cooked（内容哈希增量；--check 只检查不改盘）
   log [--follow] [--level 级别] [--json]  查看运行时结构化日志 .geese/log/latest.ndjson
+  shader check  离线校验全部 WESL 着色器（链接 + naga 校验，CI 可调）
+  set <文件> <json路径> <值> [--dry-run]  设置 JSON 字段（规范化写回，只写变化）
+  format [--check] [路径...]  规范化工程 assets 下的 JSON（--check 只检查不改盘，有差异退出码 1）
+  inspect <文件>  摘要查看场景/材质/UI JSON
   ai [参数...]  在工程根下启动内置 AI Agent（无参进入交互式 TUI，带参数原样透传）
   validate [--json] [路径]  静态校验场景/材质文件（JSON 语法、字段与引用）；省略路径校验全部
   daemon [start|stop|status]  本工程的后台开发守护进程
@@ -163,7 +199,8 @@ pub const BUILD_USAGE: &str = "\
   game      构建引擎运行时 geese_game；Python 游戏工程改为构建工程自己的 Cargo 入口
   editors   构建三个编辑器工具：scene / material-editor / animation-preview
   cook      构建资产烘焙工具 geese-cook（在 crates/asset 加 --features cooking）
-  all       game + editors + cook
+  shaders   构建着色器校验工具 geese-shader-check（crates/render）
+  all       game + editors + cook + shaders
 
 选项：
   --release  release 构建（默认 debug）
@@ -240,6 +277,20 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             parse_cook(rest)
         }
         "log" => parse_log(rest),
+        "set" => parse_set(rest),
+        "format" => parse_format(rest),
+        "inspect" => parse_inspect(rest),
+        "shader" => match rest.first().map(String::as_str) {
+            Some("check") => {
+                if rest.len() > 1 {
+                    Err(format!("`shader check` 不接受参数：{}", rest[1..].join(" ")))
+                } else {
+                    Ok(Command::ShaderCheck)
+                }
+            }
+            Some(other) => Err(format!("未知的 shader 子命令：{other}（只有 `shader check`）")),
+            None => Err("`shader` 需要子命令：`shader check`".to_string()),
+        },
         "validate" => parse_validate(rest),
         "daemon" => parse_daemon(rest),
         other => Err(format!("未知子命令：{other}")),
@@ -270,6 +321,67 @@ fn parse_daemon(rest: &[String]) -> Result<Command, String> {
         }
         Some(other) => Err(format!(
             "未知的 daemon 子命令：{other}（可用：start / stop / status）"
+        )),
+    }
+}
+
+/// 解析 `set` 的参数：`<文件> <json路径> <值> [--dry-run]`。
+fn parse_set(rest: &[String]) -> Result<Command, String> {
+    let mut dry_run = false;
+    let mut positional = Vec::new();
+    for arg in rest {
+        if arg == "--dry-run" {
+            dry_run = true;
+        } else if arg.starts_with("--") && positional.len() < 3 {
+            return Err(format!(
+                "`set` 不认识参数：{arg}（可用：--dry-run；用法：geese set <文件> <json路径> <值>）"
+            ));
+        } else {
+            positional.push(arg.clone());
+        }
+    }
+    if positional.len() != 3 {
+        return Err(format!(
+            "`set` 需要 3 个参数：<文件> <json路径> <值>（收到 {} 个）",
+            positional.len()
+        ));
+    }
+    Ok(Command::Set(SetOptions {
+        file: positional[0].clone(),
+        path: positional[1].clone(),
+        value: positional[2].clone(),
+        dry_run,
+    }))
+}
+
+/// 解析 `format` 的参数：`[--check] [路径...]`。
+fn parse_format(rest: &[String]) -> Result<Command, String> {
+    let mut check = false;
+    let mut paths = Vec::new();
+    for arg in rest {
+        match arg.as_str() {
+            "--check" => check = true,
+            other if other.starts_with('-') => {
+                return Err(format!(
+                    "`format` 不认识参数：{other}（可用：--check、[路径...]）"
+                ));
+            }
+            other => paths.push(other.to_string()),
+        }
+    }
+    Ok(Command::Format(FormatOptions { check, paths }))
+}
+
+/// 解析 `inspect` 的参数：`<文件>`。
+fn parse_inspect(rest: &[String]) -> Result<Command, String> {
+    match rest {
+        [file] if !file.starts_with('-') => Ok(Command::Inspect(InspectOptions {
+            file: file.clone(),
+        })),
+        [] => Err("`inspect` 需要文件路径：geese inspect <文件>".to_string()),
+        _ => Err(format!(
+            "`inspect` 用法：geese inspect <文件>（收到：{}）",
+            rest.join(" ")
         )),
     }
 }
@@ -388,14 +500,16 @@ fn parse_build(rest: &[String]) -> Result<Command, String> {
             "game" => add(BuildTarget::Game),
             "editors" => add(BuildTarget::Editors),
             "cook" => add(BuildTarget::Cook),
+            "shaders" => add(BuildTarget::Shaders),
             "all" => {
                 add(BuildTarget::Game);
                 add(BuildTarget::Editors);
                 add(BuildTarget::Cook);
+                add(BuildTarget::Shaders);
             }
             other => {
                 return Err(format!(
-                    "`build` 不认识参数：{other}（可用目标：game / editors / cook / all；选项：--release）"
+                    "`build` 不认识参数：{other}（可用目标：game / editors / cook / shaders / all；选项：--release）"
                 ));
             }
         }
@@ -531,9 +645,14 @@ mod tests {
             parse(&args(&["build", "all", "game"])).unwrap(),
             Command::Build(BuildOptions {
                 release: false,
-                targets: vec![BuildTarget::Game, BuildTarget::Editors, BuildTarget::Cook],
+                targets: vec![
+                    BuildTarget::Game,
+                    BuildTarget::Editors,
+                    BuildTarget::Cook,
+                    BuildTarget::Shaders,
+                ],
             }),
-            "all 展开为 game + editors + cook，重复目标只出现一次"
+            "all 展开为 game + editors + cook + shaders，重复目标只出现一次"
         );
         assert_eq!(
             parse(&args(&["build", "game", "editors"])).unwrap(),
@@ -550,6 +669,61 @@ mod tests {
         assert!(err.contains("--watch"), "{err}");
         assert_eq!(parse(&args(&["build", "--help"])).unwrap(), Command::BuildHelp);
         assert_eq!(parse(&args(&["build", "help"])).unwrap(), Command::BuildHelp);
+    }
+
+    #[test]
+    fn set_format_inspect_parse() {
+        assert_eq!(
+            parse(&args(&["set", "s.scene.json", "objects[0].position", "[1,2,3]"])).unwrap(),
+            Command::Set(SetOptions {
+                file: "s.scene.json".into(),
+                path: "objects[0].position".into(),
+                value: "[1,2,3]".into(),
+                dry_run: false,
+            })
+        );
+        assert_eq!(
+            parse(&args(&["set", "a.json", "x", "1", "--dry-run"])).unwrap(),
+            Command::Set(SetOptions {
+                file: "a.json".into(),
+                path: "x".into(),
+                value: "1".into(),
+                dry_run: true,
+            })
+        );
+        assert!(parse(&args(&["set", "only-two", "x"])).is_err());
+        assert!(parse(&args(&["set", "a", "b", "c", "--bogus"])).is_err());
+
+        assert_eq!(
+            parse(&args(&["format"])).unwrap(),
+            Command::Format(FormatOptions::default())
+        );
+        assert_eq!(
+            parse(&args(&["format", "--check", "assets/scenes"])).unwrap(),
+            Command::Format(FormatOptions {
+                check: true,
+                paths: vec!["assets/scenes".into()],
+            })
+        );
+        assert!(parse(&args(&["format", "--bogus"])).is_err());
+
+        assert_eq!(
+            parse(&args(&["inspect", "s.scene.json"])).unwrap(),
+            Command::Inspect(InspectOptions {
+                file: "s.scene.json".into()
+            })
+        );
+        assert!(parse(&args(&["inspect"])).is_err());
+        assert!(parse(&args(&["inspect", "a", "b"])).is_err());
+    }
+
+    #[test]
+    fn shader_check_parses_and_rejects_extra() {
+        assert_eq!(parse(&args(&["shader", "check"])).unwrap(), Command::ShaderCheck);
+        assert!(parse(&args(&["shader"])).is_err());
+        assert!(parse(&args(&["shader", "bogus"])).is_err());
+        assert!(parse(&args(&["shader", "check", "extra"])).is_err());
+        assert!(parse(&args(&["build", "shaders"])).is_ok());
     }
 
     #[test]

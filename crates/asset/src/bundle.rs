@@ -18,8 +18,6 @@ pub struct BundleManifest {
     pub assets: Vec<BundleAssetEntry>,
     /// 原始文件总大小（字节）
     pub total_size_bytes: u64,
-    /// 打包时间戳（UNIX 秒）
-    pub created_at: u64,
 }
 
 /// Bundle 中的单个资产条目。
@@ -136,6 +134,10 @@ impl BundleBuilder {
         let bundle_dir = project_root.join("build").join("bundles").join(name);
         std::fs::create_dir_all(&bundle_dir)?;
 
+        // 依赖闭包来自 HashMap 索引，遍历顺序不稳定；按 uuid 排序后再复制/写清单，
+        // 保证同输入得到同一份 bundle.json（无时间戳、顺序固定）。
+        all_uuids.sort();
+
         let mut bundle_assets = Vec::new();
         let mut total_bytes: u64 = 0;
 
@@ -174,23 +176,20 @@ impl BundleBuilder {
             total_bytes += entry.file_size;
         }
 
-        // 生成 bundle.json 清单
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
+        // 确定性的清单：按 (path, uuid) 排序，不含时间戳/随机数
+        bundle_assets.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.uuid.cmp(&b.uuid)));
 
         let manifest = BundleManifest {
             version: 1,
             name: name.to_string(),
             assets: bundle_assets,
             total_size_bytes: total_bytes,
-            created_at: now,
         };
 
         let manifest_path = bundle_dir.join("bundle.json");
-        let json = serde_json::to_string_pretty(&manifest)
+        let mut json = serde_json::to_string_pretty(&manifest)
             .map_err(|e| BundleError::BuildFailed(format!("JSON serialize error: {e}")))?;
+        json.push('\n');
         std::fs::write(&manifest_path, json)?;
 
         let asset_count = manifest.assets.len();
@@ -235,5 +234,61 @@ mod tests {
     fn bundle_error_display() {
         let err = BundleError::BuildFailed("test error".into());
         assert_eq!(format!("{err}"), "bundle build failed: test error");
+    }
+
+    #[test]
+    fn bundle_manifest_is_deterministic_and_timestamp_free() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-artifacts")
+            .join("bundle_determinism");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("assets/models")).unwrap();
+        std::fs::create_dir_all(root.join("assets/textures")).unwrap();
+        std::fs::write(root.join("assets/models/b.gltf"), b"b-model").unwrap();
+        std::fs::write(root.join("assets/textures/a.png"), b"a-tex").unwrap();
+
+        let root_str = root.to_string_lossy().to_string();
+        let mut db = AssetDatabase::open(&root_str).unwrap();
+        db.scan().unwrap();
+        // 取两个资产的 UUID（database 的 entries 是私有的，通过 path 反查没有公开 API；
+        // 用 scan 后的 .meta 文件找 UUID 更直接）
+        let uuid_of = |rel: &str| -> String {
+            let meta = std::fs::read_to_string(root.join(format!("{rel}.meta"))).unwrap();
+            let value: serde_json::Value = serde_json::from_str(&meta).unwrap();
+            value["uuid"].as_str().unwrap().to_string()
+        };
+        let uuids = [uuid_of("assets/models/b.gltf"), uuid_of("assets/textures/a.png")];
+        let roots = [uuids[0].as_str(), uuids[1].as_str()];
+
+        let report = BundleBuilder::build("main", &roots, &db, &root).unwrap();
+        assert_eq!(report.asset_count, 2);
+        let first_bytes = std::fs::read(root.join("build/bundles/main/bundle.json")).unwrap();
+        let first_text = String::from_utf8(first_bytes.clone()).unwrap();
+        assert!(!first_text.contains("created_at"), "清单不应含时间戳：{first_text}");
+
+        // 再打一次（可能建在别的输出目录），清单字节应完全一致
+        let report2 = BundleBuilder::build("main2", &roots, &db, &root).unwrap();
+        assert_eq!(report2.asset_count, 2);
+        let second_bytes = std::fs::read(root.join("build/bundles/main2/bundle.json")).unwrap();
+        let first_abs: serde_json::Value = serde_json::from_slice(&first_bytes).unwrap();
+        let second_abs: serde_json::Value = serde_json::from_slice(&second_bytes).unwrap();
+        let mut first_cmp = first_abs.clone();
+        let mut second_cmp = second_abs.clone();
+        first_cmp["name"] = serde_json::Value::Null;
+        second_cmp["name"] = serde_json::Value::Null;
+        assert_eq!(first_cmp, second_cmp, "除 bundle 名外清单应完全一致");
+
+        // 资产按 path 排序
+        let paths: Vec<&str> = first_abs["assets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["path"].as_str().unwrap())
+            .collect();
+        assert_eq!(paths, vec!["assets/models/b.gltf", "assets/textures/a.png"]);
+
+        let _ = db;
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

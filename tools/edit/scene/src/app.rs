@@ -76,6 +76,8 @@ pub struct SceneApp {
     /// 内嵌的 AI 后台开发聊天面板（首次展开时才连接/拉起 daemon）。
     agent: AgentPanel,
     show_agent: bool,
+    /// glTF 导入缓存：跨重建复用未变化的模型导入结果（按内容哈希失效）。
+    import_cache: scene::loader::GltfImportCache,
 }
 
 impl SceneApp {
@@ -109,6 +111,7 @@ impl SceneApp {
             agent,
             show_agent: false,
             workdir,
+            import_cache: scene::loader::GltfImportCache::new(),
         }
     }
 
@@ -185,7 +188,14 @@ impl SceneApp {
             }
         };
 
-        match scene::loader::load_scene_from_manifest(&manifest, &base, MAX_OBJECTS, MAX_DEPTH, None) {
+        match scene::loader::load_scene_from_manifest_cached(
+            &manifest,
+            &base,
+            MAX_OBJECTS,
+            MAX_DEPTH,
+            None,
+            Some(&mut self.import_cache),
+        ) {
             Ok(scene) => {
                 let triangle_count = scene
                     .objects

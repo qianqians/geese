@@ -6,6 +6,7 @@
 pub mod script_host;
 pub mod hot_reload;
 pub mod logging;
+pub mod audio_runtime;
 /// 逻辑线程 → 渲染线程的拥有所有权帧快照。
 pub mod frame;
 
@@ -167,6 +168,9 @@ pub struct GameState {
     last_stats: render::RenderStats,
     /// 最近一帧各 GPU pass 计时（仅 HUD 开启且设备支持 timestamp 时采集）。
     last_pass_timings: Vec<render::PassTiming>,
+
+    /// 运行时音频系统（rodio 或静默后端 + 场景音频/脚本命令）。
+    audio_runtime: crate::audio_runtime::AudioRuntime,
 }
 
 // ---------------------------------------------------------------------------
@@ -474,6 +478,8 @@ struct LoadedProjectScene {
     terrain: Option<scene::manifest::TerrainDef>,
     /// 场景清单里的粒子发射器配置。
     vfx: Vec<scene::manifest::VfxEmitterDef>,
+    /// 场景清单里的音频配置。
+    audio: Vec<scene::manifest::AudioClipDef>,
 }
 
 fn load_project_scene(
@@ -550,6 +556,7 @@ fn load_project_scene(
         scene_renderer,
         terrain: manifest.terrain.clone(),
         vfx: manifest.vfx.clone(),
+        audio: manifest.audio.clone(),
     })
 }
 
@@ -678,6 +685,7 @@ impl GameState {
             scene_renderer,
             terrain: terrain_def,
             vfx: vfx_defs,
+            audio: audio_defs,
         } = load_project_scene(&project_root, scene_file)?;
 
         // ── 物理（独立线程）──
@@ -757,6 +765,10 @@ impl GameState {
             log::info!("[vfx] 已加载 {} 个粒子发射器", vfx_defs.len());
         }
 
+        // ── 音频运行时：rodio 初始化 + 场景音频自动播放 ──
+        let mut audio_runtime = crate::audio_runtime::AudioRuntime::new(&project_root);
+        audio_runtime.play_scene_clips(&audio_defs);
+
         Ok(Self {
             window,
             surface,
@@ -796,6 +808,7 @@ impl GameState {
             frame_time_ms: 0.0,
             last_stats: render::RenderStats::default(),
             last_pass_timings: Vec::new(),
+            audio_runtime,
         })
     }
 
@@ -862,6 +875,10 @@ impl GameState {
         if let Some(vfx) = self.vfx.as_mut() {
             vfx.update(dt);
         }
+        // 音频：消费脚本排队的播放/停止命令 + 更新听者
+        let listener_pos = self.camera.camera_position();
+        self.audio_runtime.update_listener(listener_pos, [0.0, 0.0, -1.0]);
+        self.audio_runtime.process_commands();
     }
 
     /// 在场景 NavMesh 上寻路（世界 XZ 坐标）；无 NavMesh / 不在网格内 / 不连通时返回 None。
@@ -998,6 +1015,8 @@ impl GameState {
                     .as_ref()
                     .map(|def| TerrainRuntime::new(&self.device, self.config.format, def));
                 self.vfx = VfxRuntime::new(&self.device, self.config.format, &loaded.vfx);
+                self.audio_runtime.stop_all();
+                self.audio_runtime.play_scene_clips(&loaded.audio);
                 // 物理线程 / 世界跟随新场景重建（相机/窗口状态不动）。
                 self.physics = PhysicsService::spawn([0.0, -9.81, 0.0]);
                 self.renderer.clear_resource_cache();
@@ -1939,4 +1958,227 @@ mod tests {
         assert_eq!(path.first().copied(), Some([-3.0, -1.0]));
         assert_eq!(path.last().copied(), Some([3.0, 1.0]));
     }
+    /// 无头离屏渲染回归：加载 `tests/assets` 里的基础场景，渲染一帧与基线像素比较。
+    /// 无 GPU 适配器时跳过；`GEESE_UPDATE_GOLDEN=1` 时重写基线。
+    #[test]
+    fn headless_scene_render_matches_golden() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+        let scene_dir = repo_root.join("tests/assets/scenes");
+        let manifest_path = scene_dir.join("basic.scene.json");
+        let manifest_text = fs::read_to_string(&manifest_path)
+            .unwrap_or_else(|err| panic!("读取 {} 失败：{err}", manifest_path.display()));
+        let manifest: scene::manifest::SceneManifest =
+            serde_json::from_str(&manifest_text).expect("解析测试场景失败");
+        let base = scene_dir.to_string_lossy().to_string();
+        let scene = scene::loader::load_scene_from_manifest(&manifest, &base, 100, 8, None)
+            .expect("加载测试场景失败");
+        assert!(scene.objects().len() >= 2, "测试场景应包含模型和立方体对象");
+
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::all(),
+            ..Default::default()
+        });
+        let Some(adapter) = pollster::block_on(instance.request_adapter(
+            &wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                compatible_surface: None,
+                force_fallback_adapter: false,
+            },
+        )) else {
+            return;
+        };
+        let Ok((device, queue)) = pollster::block_on(adapter.request_device(
+            &wgpu::DeviceDescriptor {
+                label: Some("golden test device"),
+                required_features: wgpu::Features::empty(),
+                required_limits: wgpu::Limits::default(),
+                memory_hints: wgpu::MemoryHints::default(),
+            },
+            None,
+        )) else {
+            return;
+        };
+
+        let width = 128u32;
+        let height = 96u32;
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let depth_format = wgpu::TextureFormat::Depth32Float;
+
+        let camera = camera::Camera::new(
+            camera::CameraMode::Orbit {
+                yaw: -0.7,
+                pitch: 0.35,
+                focal_point: cgmath::Point3::new(0.4, 0.4, 0.0),
+                distance: 3.2,
+                min_distance: 0.5,
+                max_distance: 50.0,
+            },
+            width as f32 / height as f32,
+        );
+        let mut lights: Vec<Light> = manifest
+            .environment
+            .directional_lights
+            .iter()
+            .map(|light| {
+                Light::directional(light.direction, light.color, light.intensity)
+            })
+            .collect();
+        if lights.is_empty() {
+            lights.push(Light::directional([-0.5, -1.0, -0.5], [1.0, 1.0, 1.0], 1.5));
+        }
+
+        let scene_renderer =
+            render::SceneRenderer::new(material_asset::default_material(&scene.materials));
+        let render_queue = scene.render_queue(&scene_renderer, None);
+        let mut renderer = render::WgpuSceneRenderer::new(
+            &device,
+            &queue,
+            render::WgpuSceneRendererDescriptor::forward_plus(format, width, height),
+        );
+        renderer.update_camera(
+            &queue,
+            camera.view_projection_raw(),
+            camera.camera_position_raw(),
+        );
+        renderer.update_lights(&queue, manifest.environment.ambient, &lights);
+        renderer.prepare(&device, &queue, &scene.materials, &render_queue);
+
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("golden target"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        let depth = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("golden depth"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: depth_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let depth_view = depth.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("golden encoder"),
+        });
+        renderer.render(&device, &mut encoder, &view, Some(&depth_view));
+
+        let bytes_per_row = width * 4;
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("golden readback"),
+            size: (bytes_per_row * height) as wgpu::BufferAddress,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        encoder.copy_texture_to_buffer(
+            wgpu::ImageCopyTexture {
+                texture: &target,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::ImageCopyBuffer {
+                buffer: &readback,
+                layout: wgpu::ImageDataLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bytes_per_row),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(std::iter::once(encoder.finish()));
+
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = tx.send(result);
+        });
+        let _ = device.poll(wgpu::Maintain::Wait);
+        rx.recv().unwrap().unwrap();
+        let pixels = {
+            let data = slice.get_mapped_range();
+            data.to_vec()
+        };
+        drop(slice);
+        readback.unmap();
+
+        let golden_path = repo_root.join("tests/golden/basic_128x96.rgba");
+        let update = std::env::var("GEESE_UPDATE_GOLDEN")
+            .ok()
+            .is_some_and(|value| crate::hot_reload::parse_flag(&value));
+        if update || !golden_path.is_file() {
+            if update {
+                fs::write(&golden_path, &pixels).expect("写 golden 基线失败");
+                return;
+            }
+            panic!(
+                "缺少 golden 基线 {}；用 GEESE_UPDATE_GOLDEN=1 生成",
+                golden_path.display()
+            );
+        }
+        let baseline = fs::read(&golden_path).expect("读 golden 基线失败");
+        assert_eq!(baseline.len(), pixels.len(), "基线尺寸不匹配");
+
+        let mut total_diff: u64 = 0;
+        let mut big_diff_pixels = 0usize;
+        for (now, base) in pixels.chunks_exact(4).zip(baseline.chunks_exact(4)) {
+            let mut max_diff = 0i32;
+            for channel in 0..4 {
+                let diff = (now[channel] as i32 - base[channel] as i32).abs();
+                total_diff += diff as u64;
+                max_diff = max_diff.max(diff);
+            }
+            if max_diff > 24 {
+                big_diff_pixels += 1;
+            }
+        }
+        let mean_diff = total_diff as f64 / pixels.len() as f64;
+        assert!(
+            mean_diff < 3.0,
+            "离屏渲染与基线平均像素差过大：{mean_diff:.3}（>3.0）"
+        );
+        assert!(
+            big_diff_pixels as f64 / (width * height) as f64 <= 0.02,
+            "离屏渲染差异像素过多：{big_diff_pixels}/{}",
+            width * height
+        );
+
+        // 画面不能只有清屏背景：统计与角落背景差 > 20 的像素占比
+        let corner = [pixels[0], pixels[1], pixels[2]];
+        let varied = pixels
+            .chunks_exact(4)
+            .filter(|p| {
+                (p[0] as i32 - corner[0] as i32).abs() > 20
+                    || (p[1] as i32 - corner[1] as i32).abs() > 20
+                    || (p[2] as i32 - corner[2] as i32).abs() > 20
+            })
+            .count();
+        assert!(
+            varied as f64 / (width * height) as f64 > 0.03,
+            "测试场景几乎没画出东西（非背景像素 {varied}/{}）",
+            width * height
+        );
+    }
+
 }

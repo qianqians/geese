@@ -537,6 +537,122 @@ fn source_dir(source: &ShaderSource) -> Option<PathBuf> {
     }
 }
 
+/// 离线校验失败项。
+#[derive(Debug, Clone)]
+pub struct ShaderCheckFailure {
+    pub root: &'static str,
+    pub variant: String,
+    /// `link` / `parse` / `validate`
+    pub stage: &'static str,
+    pub message: String,
+}
+
+/// 离线校验报告。
+#[derive(Debug, Clone)]
+pub struct ShaderCheckReport {
+    /// 使用的源：`embedded` 或磁盘目录。
+    pub source: String,
+    pub roots: usize,
+    pub variants: usize,
+    pub checks: usize,
+    pub passed: usize,
+    pub failures: Vec<ShaderCheckFailure>,
+    pub elapsed_ms: u128,
+}
+
+/// 离线校验全部 WESL 根 × 使用的变体（链接 → naga 解析 → naga 校验）。
+///
+/// `project_dir` 存在且带 `assets/shaders/` 时用工程磁盘源，否则用内嵌源（不写盘）。
+pub fn check_all_shaders(project_dir: Option<&Path>) -> ShaderCheckReport {
+    let started = std::time::Instant::now();
+    let source = match project_dir {
+        Some(root) => {
+            let dir = root.join("assets").join("shaders");
+            if dir.is_dir() {
+                ShaderSource::Disk(dir)
+            } else {
+                ShaderSource::Embedded
+            }
+        }
+        None => ShaderSource::Embedded,
+    };
+    let source_label = match &source {
+        ShaderSource::Embedded => "embedded".to_string(),
+        ShaderSource::Disk(dir) => dir.display().to_string(),
+    };
+    let library = ShaderLibrary::new(source);
+
+    let mut variants: Vec<ShaderVariant> = Vec::new();
+    for variant in [
+        ShaderVariant::NONE,
+        ShaderVariant::INSTANCED,
+        ShaderVariant::SKIN,
+        ShaderVariant { shadow: true, ..ShaderVariant::NONE },
+    ] {
+        if !variants.contains(&variant) {
+            variants.push(variant);
+        }
+    }
+
+    let mut report = ShaderCheckReport {
+        source: source_label,
+        roots: ShaderRoot::ALL.len(),
+        variants: variants.len(),
+        checks: 0,
+        passed: 0,
+        failures: Vec::new(),
+        elapsed_ms: 0,
+    };
+
+    for root in ShaderRoot::ALL {
+        for variant in &variants {
+            report.checks += 1;
+            let wgsl = match library.link(*root, *variant) {
+                Ok(wgsl) => wgsl,
+                Err(err) => {
+                    report.failures.push(ShaderCheckFailure {
+                        root: root.stem(),
+                        variant: variant.to_string(),
+                        stage: "link",
+                        message: err.message,
+                    });
+                    continue;
+                }
+            };
+            let module = match naga::front::wgsl::parse_str(&wgsl) {
+                Ok(module) => module,
+                Err(err) => {
+                    report.failures.push(ShaderCheckFailure {
+                        root: root.stem(),
+                        variant: variant.to_string(),
+                        stage: "parse",
+                        message: err.emit_to_string(&wgsl),
+                    });
+                    continue;
+                }
+            };
+            if let Err(err) = naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            )
+            .validate(&module)
+            {
+                report.failures.push(ShaderCheckFailure {
+                    root: root.stem(),
+                    variant: variant.to_string(),
+                    stage: "validate",
+                    message: format!("{err:?}"),
+                });
+            } else {
+                report.passed += 1;
+            }
+        }
+    }
+
+    report.elapsed_ms = started.elapsed().as_millis();
+    report
+}
+
 /// 链接一个根（走全局注册表与缓存）。
 pub fn link(root: ShaderRoot, variant: ShaderVariant) -> Result<Arc<str>, ShaderLinkError> {
     registry()
@@ -674,6 +790,15 @@ mod tests {
 
     fn embedded() -> ShaderLibrary {
         ShaderLibrary::new(ShaderSource::Embedded)
+    }
+
+    #[test]
+    fn check_all_shaders_embedded_passes() {
+        let report = check_all_shaders(None);
+        assert_eq!(report.source, "embedded");
+        assert_eq!(report.checks, ShaderRoot::ALL.len() * report.variants);
+        assert_eq!(report.passed, report.checks);
+        assert!(report.failures.is_empty(), "{:?}", report.failures);
     }
 
     /// 全部根都能独立链接（不依赖 Rust 侧的前置拼接）。

@@ -88,6 +88,13 @@ references: [tools-cli, tools-edit]
 - **Profiler HUD**：`render` 打开 `profiling` feature；适配器支持时请求 `TIMESTAMP_QUERY`（及 inside encoders/passes）。`GpuProfiler::end_frame` resolve+copy 到 staging，提交后 `WgpuSceneRenderer::collect_profiler(device,queue)` 回读 timestamp 并换算成各 pass 毫秒；`GameState` 采集 `RenderQueue.stats`（draw_calls/vertices/indices/missing_materials）与帧时间/FPS（`record_frame_time`，EMA 平滑）。
 - **显示与开关**：`F3` 切换 HUD（`GEESE_PROFILER_HUD=1` 默认开启）；HUD 叠在 `game_ui` 之上，用 `game_ui::render::build_ui_mesh` + `UiRenderer` 绘制（FPS/帧时间、RenderStats、各 GPU pass 耗时；无 timestamp 时显示 `GPU pass: n/a`）。HUD 开启时才做 GPU 回读（`device.poll(Wait)` 会阻塞 CPU，关闭时只有 timestamp 写入开销）。
 
+## 音频（`game_runtime::audio_runtime`）
+
+- 后端：`AudioRuntime::new` 调 `audio::AudioSystem::try_with_rodio()`；无音频设备/初始化失败退回 `AudioSystem::with_null()`（静默）并记 warn；`with_null` 供测试/强制无声。
+- 场景音频：清单 `audio: [{ id, path, volume?, looping?, autoplay?, channel? }]`（路径相对工程根；`autoplay` 缺省 true，`channel` 缺省 `sfx`，支持 `music`/`sfx`/`voice`/`ui`）；启动时 `play_scene_clips` 自动播放，场景热重载时 `stop_all()` 后重播新清单。
+- Python 脚本 API：内置模块 `geese` 暴露 `audio_play(path, volume=1.0, looping=false, channel="sfx") -> token` 与 `audio_stop(token)`，并注入脚本全局（可直接调用）；脚本侧只把命令写入全局队列，主线程 `GameState::update` 每帧 `AudioRuntime::process_commands()` 消费（`AudioSystem`/rodio stream 不跨线程）；读取/解码/播放失败只记 `log::error!` 不崩。
+- 听者：每帧用相机位置调用 `update_listener`（当前以 2D 播放为主，3D 衰减/空间化参数接口保留）。
+
 ## 推迟
 
 - Prefab 实例 / 嵌套 prefab 节点绑脚本。

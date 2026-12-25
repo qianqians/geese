@@ -113,6 +113,24 @@ pub fn plan(
                     ));
                 }
             }
+            BuildTarget::Shaders => {
+                let repo = repo.ok_or_else(|| {
+                    "找不到引擎仓库根（向上寻找 tools/edit 目录）；`geese build shaders` 需要从引擎仓库里构建的 geese，或在仓库目录内运行".to_string()
+                })?;
+                let mut args = vec!["build".to_string()];
+                if options.release {
+                    args.push("--release".to_string());
+                }
+                args.extend([
+                    "--bin".to_string(),
+                    "geese-shader-check".to_string(),
+                ]);
+                steps.push(BuildStep {
+                    label: "geese-shader-check".to_string(),
+                    args,
+                    dir: existing_dir(&repo.join("crates").join("render"))?,
+                });
+            }
             BuildTarget::Cook => {
                 let repo = repo.ok_or_else(|| {
                     "找不到引擎仓库根（向上寻找 tools/edit 目录）；`geese build cook` 需要从引擎仓库里构建的 geese，或在仓库目录内运行".to_string()
@@ -176,6 +194,7 @@ mod tests {
         for dir in [
             "crates/game_runtime",
             "crates/asset",
+            "crates/render",
             "tools/edit",
             "tools/edit/scene",
             "tools/edit/material",
@@ -287,6 +306,23 @@ mod tests {
                 "geese-cook".to_string(),
                 "--features".to_string(),
                 "cooking".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn shaders_build_geese_shader_check_in_render_dir() {
+        let root = workspace("shaders");
+        let repo = fake_repo(&root);
+        let steps = plan(&root, Some(&repo), &opts(false, &[BuildTarget::Shaders])).unwrap();
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].dir, repo.join("crates/render"));
+        assert_eq!(
+            steps[0].args,
+            vec![
+                "build".to_string(),
+                "--bin".to_string(),
+                "geese-shader-check".to_string(),
             ]
         );
     }

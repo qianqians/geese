@@ -60,8 +60,11 @@ impl AsyncAssetCache {
     ///
     /// 内部创建一个多线程 tokio runtime 用于 spawn 加载任务。
     pub fn new() -> Self {
+        // 必须是多线程 runtime：后台加载任务要在独立 worker 上推进，
+        // current_thread runtime 只有在 block_on 时才会驱动任务。
         Self::with_runtime(
-            tokio::runtime::Builder::new_current_thread()
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
                 .enable_all()
                 .build()
                 .expect("Failed to create tokio runtime for AsyncAssetCache"),

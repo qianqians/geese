@@ -60,10 +60,10 @@ pub struct PassTiming {
 /// 所有方法接受 `&self`（内部使用 `Cell`/`RefCell`），可直接在
 /// `ScenePipeline::render(&self, ...)` 中调用，无需外层 `RefCell` 包装。
 pub struct GpuProfiler {
-    /// 时间戳查询集（TIMESTAMP 类型）
-    query_set: wgpu::QuerySet,
-    /// GPU → CPU resolve buffer（MAP_READ）
-    resolve_buffer: wgpu::Buffer,
+    /// 时间戳查询集（TIMESTAMP 类型；设备不支持 TIMESTAMP_QUERY 时为 None）
+    query_set: Option<wgpu::QuerySet>,
+    /// GPU → CPU resolve buffer（设备不支持时为 None）
+    resolve_buffer: Option<wgpu::Buffer>,
     /// 查询容量（timestamp pair 数量，即最大 pass 数）
     capacity: u32,
     /// 当前写入位置（每帧从 0 开始）
@@ -91,6 +91,8 @@ impl GpuProfiler {
         let has_timestamp = device.features().contains(wgpu::Features::TIMESTAMP_QUERY);
         let capacity = max_passes * 2; // 每个 pass 需要 2 个 query (start + end)
 
+        // 只有设备声明支持 TIMESTAMP_QUERY 时才创建 timestamp 资源：
+        // 没开 feature 时连 QuerySet 都不能创建（wgpu 校验会 panic）。
         let (query_set, resolve_buffer) = if has_timestamp && capacity > 0 {
             let qs = device.create_query_set(&wgpu::QuerySetDescriptor {
                 label: Some("gpu_profiler_query_set"),
@@ -104,21 +106,9 @@ impl GpuProfiler {
                 usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
             });
-            (qs, rb)
+            (Some(qs), Some(rb))
         } else {
-            // 占位：创建一个 dummy query set (count=0 会 panic，改用 count=2)
-            let qs = device.create_query_set(&wgpu::QuerySetDescriptor {
-                label: Some("gpu_profiler_dummy"),
-                count: 2,
-                ty: wgpu::QueryType::Timestamp,
-            });
-            let rb = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("gpu_profiler_dummy_resolve"),
-                size: 16,
-                usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            });
-            (qs, rb)
+            (None, None)
         };
 
         Self {
@@ -153,6 +143,7 @@ impl GpuProfiler {
         if !self.enabled {
             return None;
         }
+        let query_set = self.query_set.as_ref()?;
         let idx = self.next_slot.get();
         if idx + 2 > self.capacity {
             return None;
@@ -160,7 +151,7 @@ impl GpuProfiler {
         self.next_slot.set(idx + 2);
         self.labels.borrow_mut().push(label.to_string());
         Some(wgpu::RenderPassTimestampWrites {
-            query_set: &self.query_set,
+            query_set,
             beginning_of_pass_write_index: Some(idx),
             end_of_pass_write_index: Some(idx + 1),
         })
@@ -171,6 +162,7 @@ impl GpuProfiler {
         if !self.enabled {
             return None;
         }
+        let query_set = self.query_set.as_ref()?;
         let idx = self.next_slot.get();
         if idx + 2 > self.capacity {
             return None;
@@ -178,7 +170,7 @@ impl GpuProfiler {
         self.next_slot.set(idx + 2);
         self.labels.borrow_mut().push(label.to_string());
         Some(wgpu::ComputePassTimestampWrites {
-            query_set: &self.query_set,
+            query_set,
             beginning_of_pass_write_index: Some(idx),
             end_of_pass_write_index: Some(idx + 1),
         })
@@ -192,13 +184,13 @@ impl GpuProfiler {
         if !self.enabled || slot == 0 {
             return;
         }
+        let (Some(query_set), Some(resolve_buffer)) =
+            (self.query_set.as_ref(), self.resolve_buffer.as_ref())
+        else {
+            return;
+        };
         self.resolved_count.set(slot);
-        encoder.resolve_query_set(
-            &self.query_set,
-            0..slot,
-            &self.resolve_buffer,
-            0,
-        );
+        encoder.resolve_query_set(query_set, 0..slot, resolve_buffer, 0);
     }
 
     /// 从上一帧的 staging 缓冲回读 timestamp 数据，计算各 pass GPU 耗时。
@@ -271,10 +263,15 @@ impl GpuProfiler {
         if !self.enabled || count == 0 {
             return;
         }
+        let (Some(query_set), Some(resolve_buffer)) =
+            (self.query_set.as_ref(), self.resolve_buffer.as_ref())
+        else {
+            return;
+        };
         self.resolved_count.set(count);
 
         // 1. Resolve timestamps → resolve_buffer
-        encoder.resolve_query_set(&self.query_set, 0..count, &self.resolve_buffer, 0);
+        encoder.resolve_query_set(query_set, 0..count, resolve_buffer, 0);
 
         // 2. Copy 到 MAP_READ staging 缓冲（提交后由 `collect` 回读）
         let size = (count as u64) * 8;
@@ -284,7 +281,7 @@ impl GpuProfiler {
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        encoder.copy_buffer_to_buffer(&self.resolve_buffer, 0, &staging, 0, size);
+        encoder.copy_buffer_to_buffer(resolve_buffer, 0, &staging, 0, size);
         let labels = self.labels.borrow().clone();
         *self.pending.borrow_mut() = Some(PendingReadback {
             staging,

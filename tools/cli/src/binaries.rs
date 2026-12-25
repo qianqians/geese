@@ -18,6 +18,8 @@ pub enum Binary {
     Agent,
     /// 资产烘焙工具 `geese-cook`（`crates/asset`，`cooking` feature）。
     Cook,
+    /// 着色器离线校验工具 `geese-shader-check`（`crates/render`）。
+    ShaderCheck,
 }
 
 impl Binary {
@@ -28,6 +30,7 @@ impl Binary {
             Binary::Game => "geese_game",
             Binary::Agent => "geese-agent",
             Binary::Cook => "geese-cook",
+            Binary::ShaderCheck => "geese-shader-check",
         };
         format!("{stem}{}", std::env::consts::EXE_SUFFIX)
     }
@@ -42,6 +45,9 @@ impl Binary {
             Binary::Agent => "cd tools/cli/agent && bun install && bun run build".to_string(),
             Binary::Cook => {
                 "cd crates/asset && cargo build --features cooking --bin geese-cook".to_string()
+            }
+            Binary::ShaderCheck => {
+                "cd crates/render && cargo build --bin geese-shader-check".to_string()
             }
         }
     }
@@ -68,6 +74,7 @@ impl Binary {
             ],
             Binary::Agent => &["tools/cli/agent/dist"],
             Binary::Cook => &["crates/asset/target/debug", "crates/asset/target/release"],
+            Binary::ShaderCheck => &["crates/render/target/debug", "crates/render/target/release"],
         }
     }
 }

@@ -354,8 +354,10 @@ impl BehaviorHost {
         // 先把基类放进模块字典再执行源码：脚本里 `class X(behavior)` 不写 import 也能用。
         // （不能用 `PyModule::from_code`——它边创建边执行，来不及注入。）
         let module = PyModule::new(py, &module_name)?;
-        let behavior = py.import(MODULE_NAME)?.getattr("behavior")?;
-        module.setattr("behavior", behavior)?;
+        let geese = py.import(MODULE_NAME)?;
+        module.setattr("behavior", geese.getattr("behavior")?)?;
+        module.setattr("audio_play", geese.getattr("audio_play")?)?;
+        module.setattr("audio_stop", geese.getattr("audio_stop")?)?;
         let globals = module.dict();
         py.run(&code, Some(&globals), None)
             .map_err(|error| pyo3::exceptions::PyRuntimeError::new_err(
@@ -378,9 +380,24 @@ fn register_geese_module(py: Python<'_>) -> PyResult<()> {
     let module = PyModule::new(py, MODULE_NAME)?;
     module.add_class::<PyBehavior>()?;
     module.add_class::<PyTransform>()?;
-    module.add("__doc__", "Geese 引擎脚本基类模块")?;
+    module.add_function(pyo3::wrap_pyfunction!(audio_play, &module)?)?;
+    module.add_function(pyo3::wrap_pyfunction!(audio_stop, &module)?)?;
+    module.add("__doc__", "Geese 引擎脚本基类与运行时 API 模块")?;
     modules.set_item(MODULE_NAME, module)?;
     Ok(())
+}
+
+/// Python 脚本 API：播放音频（路径相对工程根），返回 token 供 `audio_stop` 使用。
+#[pyfunction]
+#[pyo3(signature = (path, volume=1.0, looping=false, channel="sfx"))]
+fn audio_play(path: &str, volume: f32, looping: bool, channel: &str) -> u64 {
+    crate::audio_runtime::enqueue_play(path, volume, looping, channel)
+}
+
+/// Python 脚本 API：停止 `audio_play` 返回的 token。
+#[pyfunction]
+fn audio_stop(token: u64) {
+    crate::audio_runtime::enqueue_stop(token);
 }
 
 /// 场景里所有脚本声明 + 所属对象下标 的哈希，用来判断要不要重建宿主。

@@ -99,7 +99,7 @@ references: [render-gpu-cache]
 
 `script` 字段（物件的 Python behavior）在这里只被原样保留、**不执行**——运行的脚本见 `game-runtime-behaviors`。
 
-已知限制：每次应用都**整场景重建**（重新导入所有 glTF），大场景下每次停顿都会顿一下——没有增量更新，也没有导入缓存；`prefab_instances` 不实例化、原样保留，状态栏提示「N 个 prefab 实例未预览」；`objects` 里程序化物体的 `scale` 引擎加载器不作用到网格（只参与 bounds 计算），预览里看到的是 1 倍尺寸，这是 loader 现状而非本工具的取舍。
+重建复用 `scene::loader::GltfImportCache`（按「路径 + 文件内容哈希」缓存导入结果，未变化的 glTF 不再重新解析；每次应用仍重建合并后的 Scene/GPU 队列）；`prefab_instances` 不实例化、原样保留，状态栏提示「N 个 prefab 实例未预览」。程序化物体统一「单位网格 + 节点 `scale = manifest.scale`」，plane/cube/sphere/cylinder 的 scale 都以同一方式生效（已修复此前 sphere/cylinder 忽略 scale、预览 1 倍尺寸的问题）。
 
 ### `animation-preview` 的子网格替换
 左栏「子网格」段可以把当前模型的某个对象换成另一个网格（来自同一个文件或另一个 glTF/GLB），动画照旧播放——手工试一次部件换装。实现分三层：`swap.rs`（纯算法）→ `model.rs`（源文件/记录/保留网格）→ `app.rs`（UI）。

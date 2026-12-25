@@ -1,0 +1,18 @@
+{
+  "version": 2,
+  "name": "red",
+  "base_color": [
+    1.0,
+    1.0,
+    1.0,
+    1.0
+  ],
+  "metallic": 0.0,
+  "roughness": 0.8,
+  "textures": {
+    "base_color": {
+      "path": "assets/textures/red.png",
+      "color_space": "srgb"
+    }
+  }
+}

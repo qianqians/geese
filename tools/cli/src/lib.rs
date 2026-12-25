@@ -7,5 +7,6 @@ pub mod cli;
 pub mod daemon;
 pub mod dev;
 pub mod logview;
+pub mod jsonedit;
 pub mod project;
 pub mod validate;

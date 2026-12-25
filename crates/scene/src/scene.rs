@@ -109,7 +109,29 @@ pub struct Scene {
     blend_has_scale: Vec<bool>,
 }
 
+/// Scene 的纯数据组件（glTF 导入缓存用；不含 octree/事件/动画图等运行时状态）。
+pub struct SceneParts {
+    pub nodes: Vec<SceneNode>,
+    pub objects: Vec<SceneObject>,
+    pub materials: MaterialLibrary,
+    pub animations: Vec<AnimationClip>,
+    pub skins: Vec<Skin>,
+    pub bounds: AABB,
+}
+
 impl Scene {
+    /// 拆出可克隆的纯数据部分（供 glTF 导入缓存复用）。
+    pub fn into_parts(self) -> SceneParts {
+        SceneParts {
+            nodes: self.nodes,
+            objects: self.objects,
+            materials: self.materials,
+            animations: self.animations,
+            skins: self.skins,
+            bounds: self.bounds,
+        }
+    }
+
     pub fn new(
         nodes: Vec<SceneNode>,
         objects: Vec<SceneObject>,

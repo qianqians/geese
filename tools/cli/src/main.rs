@@ -9,7 +9,7 @@ use std::process::{Command as Process, Stdio};
 
 use geese_cli::cli::{self, Command, Editor};
 use geese_cli::project::{self, CreateOutcome};
-use geese_cli::{binaries, build, daemon, dev, logview, validate};
+use geese_cli::{binaries, build, daemon, dev, jsonedit, logview, validate};
 
 fn main() {
     env_logger::init();
@@ -58,6 +58,10 @@ fn execute(command: Command) -> Result<i32, String> {
         Command::Cook(options) => run_cook(&cwd, &options),
         Command::CookHelp => Ok(0),
         Command::Log(options) => run_log(&cwd, &options),
+        Command::ShaderCheck => run_shader_check(&cwd),
+        Command::Set(options) => run_set(&cwd, &options),
+        Command::Format(options) => run_format(&cwd, &options),
+        Command::Inspect(options) => run_inspect(&cwd, &options),
         Command::Ai(args) => run_ai(&args, &cwd),
         Command::Validate { json, path } => run_validate(&cwd, json, path),
         Command::Daemon(action) => daemon::run(&cwd, action),
@@ -207,6 +211,103 @@ fn run_cook(cwd: &Path, options: &cli::CookOptions) -> Result<i32, String> {
     Ok(status.code().unwrap_or(1))
 }
 
+/// 解析工程内文件路径：绝对路径原样，相对路径相对工程根。
+fn resolve_project_file(root: &Path, file: &str) -> std::path::PathBuf {
+    let path = Path::new(file);
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        root.join(path)
+    }
+}
+
+/// `geese set`：按 JSON 路径设值（规范化写回，只写变化；`--dry-run` 不写盘）。
+fn run_set(cwd: &Path, options: &cli::SetOptions) -> Result<i32, String> {
+    let root = project::require_root(cwd)?;
+    let path = resolve_project_file(&root, &options.file);
+    let (_, mut value) = jsonedit::read_json_file(&path)?;
+    let json_path = jsonedit::parse_path(&options.path)?;
+    let new_value = jsonedit::parse_value(&options.value);
+    jsonedit::set_json_path(&mut value, &json_path, new_value.clone())?;
+    let normalized = jsonedit::normalize_json(&value);
+    if options.dry_run {
+        println!(
+            "dry-run：{} {} = {}（未写盘）",
+            path.display(),
+            options.path,
+            new_value
+        );
+        return Ok(0);
+    }
+    let changed = jsonedit::write_if_changed(&path, normalized.as_bytes())?;
+    if changed {
+        println!("已修改 {}：{} = {}", path.display(), options.path, new_value);
+    } else {
+        println!("未变化 {}", path.display());
+    }
+    Ok(0)
+}
+
+/// `geese format`：规范化 JSON（缺省扫 assets 下全部 .json；`--check` 只检查）。
+fn run_format(cwd: &Path, options: &cli::FormatOptions) -> Result<i32, String> {
+    let root = project::require_root(cwd)?;
+    let targets: Vec<String> = if options.paths.is_empty() {
+        jsonedit::collect_asset_json_files(&root)
+    } else {
+        options.paths.clone()
+    };
+    let mut changed = 0usize;
+    let mut errors = 0usize;
+    for target in &targets {
+        let full = resolve_project_file(&root, target);
+        match jsonedit::read_json_file(&full) {
+            Ok((original, value)) => {
+                let normalized = jsonedit::normalize_json(&value);
+                if normalized.as_bytes() == original.as_bytes() {
+                    continue;
+                }
+                if options.check {
+                    println!("需要格式化：{target}");
+                    changed += 1;
+                } else if jsonedit::write_if_changed(&full, normalized.as_bytes())? {
+                    println!("已格式化：{target}");
+                    changed += 1;
+                }
+            }
+            Err(err) => {
+                eprintln!("{err}");
+                errors += 1;
+            }
+        }
+    }
+    println!(
+        "格式化结果：{} {} 个，错误 {} 个",
+        if options.check { "需要处理" } else { "已修改" },
+        changed,
+        errors
+    );
+    if errors > 0 || (options.check && changed > 0) {
+        Ok(1)
+    } else {
+        Ok(0)
+    }
+}
+
+/// `geese inspect`：摘要查看场景/材质/UI JSON。
+fn run_inspect(cwd: &Path, options: &cli::InspectOptions) -> Result<i32, String> {
+    let root = project::require_root(cwd)?;
+    let path = resolve_project_file(&root, &options.file);
+    let (_, value) = jsonedit::read_json_file(&path)?;
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("unknown.json");
+    for line in jsonedit::summarize_file(file_name, &value) {
+        println!("{line}");
+    }
+    Ok(0)
+}
+
 /// `geese log`：读取/过滤/跟随 `<工程>/.geese/log/latest.ndjson`。
 fn run_log(cwd: &Path, options: &cli::LogOptions) -> Result<i32, String> {
     let root = project::require_root(cwd)?;
@@ -231,6 +332,24 @@ fn run_log(cwd: &Path, options: &cli::LogOptions) -> Result<i32, String> {
         let _ = logview::print_log_file(&path, level, options.json)?;
         Ok(0)
     }
+}
+
+/// `geese shader check`：拉起 `geese-shader-check` 离线校验着色器，退出码跟随它。
+fn run_shader_check(cwd: &Path) -> Result<i32, String> {
+    let exe = binaries::resolve(binaries::Binary::ShaderCheck)
+        .map_err(|missing| missing.to_string())?;
+
+    let mut command = Process::new(&exe);
+    if let Some(root) = project::find_root(cwd) {
+        command.arg("--workdir").arg(root);
+    }
+    let status = command
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status()
+        .map_err(|e| format!("启动 {} 失败：{e}", exe.display()))?;
+    Ok(status.code().unwrap_or(1))
 }
 
 fn run_validate(cwd: &Path, json: bool, path: Option<String>) -> Result<i32, String> {

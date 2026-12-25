@@ -3,6 +3,10 @@ name = "render"
 version = "0.1.0"
 edition = "2024"
 
+[[bin]]
+name = "geese-shader-check"
+path = "src/bin/geese-shader-check.rs"
+
 [dependencies]
 bytemuck = { version = "1.14", features = ["derive"] }
 cgmath = "0.18"
@@ -19,9 +23,10 @@ wgsl-types = "=0.4.2"
 wesl-macros = "=0.4.2"
 # shader 热重载的文件监听（wasm32 下 cfg 掉，见 shader.rs）
 notify = "8.2.1"
+# 离线着色器校验（geese-shader-check）与单测使用的 WGSL 前端
+naga = { version = "22.1", features = ["wgsl-in"] }
 
 [dev-dependencies]
-naga = { version = "22.1", features = ["wgsl-in"] }
 pollster = "0.3"
 
 [features]

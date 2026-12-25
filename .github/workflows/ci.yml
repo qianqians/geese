@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    name: cargo test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libasound2-dev
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.96.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Run all crate tests (Linux)
+        if: runner.os == 'Linux'
+        run: bash scripts/test-all.sh
+      - name: Run all crate tests (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/test-all.ps1
+
+  tools:
+    name: 工具链校验（shader check / validate / cook）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libasound2-dev
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.96.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Build CLI and shader check
+        run: |
+          (cd tools/cli && cargo build)
+          (cd crates/render && cargo build --bin geese-shader-check)
+      - name: Shader check (embedded)
+        run: ./tools/cli/target/debug/geese shader check
+      - name: Validate + cook a sample project
+        run: |
+          GEESE="$(pwd)/tools/cli/target/debug/geese"
+          TMP="$(mktemp -d)"
+          cd "$TMP"
+          "$GEESE" create proj
+          "$GEESE" validate
+          "$GEESE" cook
+          "$GEESE" cook --check
+      - name: Python generators syntax check
+        run: python3 -m compileall -q rpc

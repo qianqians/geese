@@ -21,9 +21,13 @@ references: [tools-edit]
 | `geese scene` / `material` / `animation` | 把工程根作为 `--workdir` 前台启动对应编辑器，退出码跟随编辑器 | 不在工程内 / 找不到二进制 |
 | `geese run [--watch]` | 前台拉起调试窗口并透传 stdio，退出码跟随子进程；`--watch` 给子进程设 `GEESE_WATCH=1`（运行时监听 `assets/` 做材质/场景/脚本热重载，不重启进程） | 见下 |
 | `geese reload` | 杀掉 `.geese/dev.json` 记录的调试窗口，再按记录的 argv 前台重拉 | 记录损坏时当作没有记录 |
-| `geese build [--release] [game\|editors\|cook\|all]` | 在各自 crate 目录里 `cargo build`（见「`build` 子命令」）；某步失败立即停止并返回 cargo 的退出码 | 找不到仓库根 / 目录 / 工程 Cargo 入口 |
+| `geese build [--release] [game\|editors\|cook\|shaders\|all]` | 在各自 crate 目录里 `cargo build`（见「`build` 子命令」）；某步失败立即停止并返回 cargo 的退出码 | 找不到仓库根 / 目录 / 工程 Cargo 入口 |
 | `geese cook [--force] [--check] [路径...]` | 把工程根作为 `--workdir` 前台拉起 `geese-cook`（`crates/asset` 的 `geese-cook` 二进制，`--features cooking`）：烘焙 `assets/` 下纹理与模型到 `.geese/cooked/`，按内容哈希增量，退出码跟随它；`--help` 打印 cook 用法 | 不在工程内 / 找不到二进制 |
 | `geese log [--follow\|-f] [--level <级别>] [--json]` | 读取 `<工程>/.geese/log/latest.ndjson`（运行时结构化日志）：按级别过滤（缺省 `info`；可用 trace/debug/info/warn/error，大小写不敏感），`--json` 输出原始 JSON 行，`--follow` 持续跟随（文件被新一次运行截断时从头读）；文件不存在时提示先跑 `geese run` 并退出码 1 | 不在工程内 / 文件不存在 |
+| `geese shader check` | 拉起 `geese-shader-check`（`crates/render` 二进制）：对全部 WESL 根 × 变体（base/instanced/skin/shadow）做 WESL 链接 + naga 解析 + naga 校验；工程有 `assets/shaders/` 用磁盘源，否则内嵌源；退出码 0/1 | 找不到二进制 / 校验失败 |
+| `geese set <文件> <json路径> <值> [--dry-run]` | 设置 JSON 字段（路径如 `objects[0].position`；值先按 JSON 解析否则按字符串）；规范化写回 + 只写变化 + 原子替换；`--dry-run` 不写盘 | 不在工程内 / 文件或路径/下标错误 |
+| `geese format [--check] [路径...]` | 规范化工程 `assets/` 下 `.json`（缺省全部；固定键序 + 2 空格 + 末尾换行，只写变化）；`--check` 只检查，有差异退出码 1 | 不在工程内 / JSON 解析失败 |
+| `geese inspect <文件>` | 摘要打印 `.scene.json`（模型/物件/Prefab/地形/粒子/音频/出生点）、`.material.json`（标量 + 贴图槽）、`.ui.json`（控件树） | 不在工程内 / JSON 解析失败 |
 | `geese ai [参数...]` | 把工程根作为工作目录前台启动内置 `geese-agent`（无参进入交互式 TUI，带参数原样透传），退出码跟随子进程 | 不在工程内 / 找不到二进制 |
 | `geese validate [--json] [路径]` | 静态校验工程下 `.scene.json` / `.material.json`（JSON 语法、核心字段、引用与 Python 类定义）；省略路径校验全部；有 error 退出码 1 | 不在工程内 / 参数错误 |
 | `geese daemon [start\|stop\|status]` | 管理本工程的后台开发守护进程（见「守护进程」）；缺省 `start` | 不在工程内 / 启动超时 |
@@ -33,21 +37,22 @@ references: [tools-edit]
 
 ## `build` 子命令
 
-`geese build [选项] [目标...]` 显式调用 `cargo build` 构建运行时/编辑器/烘焙工具（`run` / `reload` / 编辑器 / `cook` 仍不自动构建）。
+`geese build [选项] [目标...]` 显式调用 `cargo build` 构建运行时/编辑器/烘焙/校验工具（`run` / `reload` / 编辑器 / `cook` / `shader check` 仍不自动构建）。
 
 | 目标 | 在哪构建 | 产物 |
 | --- | --- | --- |
 | `game`（缺省） | 场景预览工程：引擎仓库的 `crates/game_runtime`；Python 游戏工程（`[game].type = "python"`）：工程根（要求 `Cargo.toml`） | `geese_game` / 工程自己的可执行文件 |
 | `editors` | `tools/edit/scene`、`tools/edit/material`、`tools/edit/animation` 各一次 | scene / material-editor / animation-preview |
 | `cook` | `crates/asset`，`cargo build [--release] --bin geese-cook --features cooking` | geese-cook |
-| `all` | `game` + `editors` + `cook` | — |
+| `shaders` | `crates/render`，`cargo build [--release] --bin geese-shader-check` | geese-shader-check |
+| `all` | `game` + `editors` + `cook` + `shaders` | — |
 
 - 选项 `--release` 给每个 `cargo build` 追加 `--release`；缺省 debug。重复目标去重；`geese build --help`（或 `build help`）打印 build 用法。
 - 每个步骤的 cargo 工作目录就是对应 crate 目录，因此 `tools/.cargo/config.toml`（静态 CRT）等按目录向上查找的配置照常生效。
 - 引擎仓库根：从 `geese` 自己所在目录向上找含 `tools/edit` 的目录，找不到再从当前目录向上找；都没有时报错。不在工程内时也可以构建（`game` / `editors` 用仓库内路径）。
 - 某一步 cargo 失败立即停止并返回 cargo 的退出码；全部成功返回 0。
 - 不构建 server/client、`geese` 自身与 AI Agent（`bun`）。
-- `cook` 目标只构建 `geese-cook` 二进制（不构建 asset 的测试/dev 依赖）；`geese cook` 不自动构建，缺失时按下面的查找顺序提示 `cd crates/asset && cargo build --features cooking --bin geese-cook`。
+- `cook` 目标只构建 `geese-cook` 二进制（不构建 asset 的测试/dev 依赖）；`shaders` 目标只构建 `geese-shader-check`。`geese cook` / `geese shader check` 不自动构建，缺失时按下面的查找顺序提示对应 `cargo build` 命令。
 
 ## 工程判定
 
@@ -83,11 +88,18 @@ references: [tools-edit]
 
 ## 二进制查找
 
-顺序：`$GEESE_BIN_DIR` → `geese` 自己所在目录 → 仓库根下各 `target/{debug,release}` 或工具特定目录。仓库根 = 向上第一个含 `tools/edit` 的目录；`geese_game` 在 `target/` 与 `crates/game_runtime/target/` 两处都查；`geese-agent` 在 `tools/cli/agent/dist` 查找；`geese-cook` 在 `crates/asset/target/{debug,release}` 查找。全都没有 → 报错码 1，列出找过的完整路径 + 该跑的构建命令（如 `cd tools/cli/agent && bun install && bun run build`）。
+顺序：`$GEESE_BIN_DIR` → `geese` 自己所在目录 → 仓库根下各 `target/{debug,release}` 或工具特定目录。仓库根 = 向上第一个含 `tools/edit` 的目录；`geese_game` 在 `target/` 与 `crates/game_runtime/target/` 两处都查；`geese-agent` 在 `tools/cli/agent/dist` 查找；`geese-cook` 在 `crates/asset/target/{debug,release}` 查找；`geese-shader-check` 在 `crates/render/target/{debug,release}` 查找。全都没有 → 报错码 1，列出找过的完整路径 + 该跑的构建命令（如 `cd tools/cli/agent && bun install && bun run build`）。
 
 启动调试窗口时会把 Python 的 `sys.base_prefix` 前置到子进程 `PATH`：`geese_game` 链接了 `python3XX.dll`，而 PATH 上通常只有 python 的启动 shim（见 `game-runtime-behaviors`）。
 
 启动 `geese ai` 时会把 `GEESE_CLI_BIN` 环境变量指向当前 `geese` 可执行文件，并将所在目录前置到 `PATH`，供 Agent 内部专属工具直接调用 `geese reload`。
+
+## `set` / `format` / `inspect` 与 `shader check`
+
+- `geese set`：文件相对工程根（或绝对路径）；JSON 路径支持 `objects[0].position` / `textures.base_color.path`（缺失键会创建，数组下标必须存在）；值先按 JSON 解析（数字/布尔/数组/对象），失败当普通字符串；写回规范化 JSON（`serde_json` 固定键序 + 2 空格 + 末尾换行），内容相同不写盘，写盘走同目录 `.tmp` + rename；`--dry-run` 只打印不写。
+- `geese format`：缺省扫 `assets/` 下所有 `.json`（跳过隐藏目录/符号链接，深度上限 8）；`--check` 只报告不写盘，有差异退出码 1。
+- `geese inspect`：摘要打印场景/材质/UI JSON（具体字段见 `tools/cli/src/jsonedit.rs`）。
+- `geese shader check`：对 `render::shader::ShaderRoot::ALL` × 4 个变体（base / instanced / skin / shadow）做 WESL 链接 + naga 解析 + naga 校验；在工程内执行且存在 `assets/shaders/` 时用磁盘源，否则用内嵌源；输出统计（根/变体/检查项/通过/失败/耗时）与失败明细；退出码 0 全部通过 / 1 有失败 / 2 参数错误。
 
 ## `validate` 子命令
 
