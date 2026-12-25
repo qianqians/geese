@@ -28,6 +28,7 @@ references: [tools-edit]
 | `geese set <文件> <json路径> <值> [--dry-run]` | 设置 JSON 字段（路径如 `objects[0].position`；值先按 JSON 解析否则按字符串）；规范化写回 + 只写变化 + 原子替换；`--dry-run` 不写盘 | 不在工程内 / 文件或路径/下标错误 |
 | `geese format [--check] [路径...]` | 规范化工程 `assets/` 下 `.json`（缺省全部；固定键序 + 2 空格 + 末尾换行，只写变化）；`--check` 只检查，有差异退出码 1 | 不在工程内 / JSON 解析失败 |
 | `geese inspect <文件>` | 摘要打印 `.scene.json`（模型/物件/Prefab/地形/粒子/音频/出生点）、`.material.json`（标量 + 贴图槽）、`.ui.json`（控件树） | 不在工程内 / JSON 解析失败 |
+| `geese script schema <py> [--class <类>]` | 在 `python -c` 子进程里反射脚本内所有 `behavior` 子类的 props schema（`__init__` 关键字参数 + 类注解/类默认值），stdout 输出 JSON（`{path, classes:[{name,doc,props:[{name,type,annotation,default,required}]}]}`）；`--class` 只保留一个类 | 不在工程内 / 脚本文件不存在 / Python 反射失败（透传 traceback） |
 | `geese ai [参数...]` | 把工程根作为工作目录前台启动内置 `geese-agent`（无参进入交互式 TUI，带参数原样透传），退出码跟随子进程 | 不在工程内 / 找不到二进制 |
 | `geese validate [--json] [路径]` | 静态校验工程下 `.scene.json` / `.material.json`（JSON 语法、核心字段、引用与 Python 类定义）；省略路径校验全部；有 error 退出码 1 | 不在工程内 / 参数错误 |
 | `geese daemon [start\|stop\|status]` | 管理本工程的后台开发守护进程（见「守护进程」）；缺省 `start` | 不在工程内 / 启动超时 |
@@ -93,6 +94,15 @@ references: [tools-edit]
 启动调试窗口时会把 Python 的 `sys.base_prefix` 前置到子进程 `PATH`：`geese_game` 链接了 `python3XX.dll`，而 PATH 上通常只有 python 的启动 shim（见 `game-runtime-behaviors`）。
 
 启动 `geese ai` 时会把 `GEESE_CLI_BIN` 环境变量指向当前 `geese` 可执行文件，并将所在目录前置到 `PATH`，供 Agent 内部专属工具直接调用 `geese reload`。
+
+## `script schema` 子命令
+
+`geese script schema <py> [--class <类>]` 从 Python behavior 脚本反射 props schema，输出 JSON 到 stdout（目录 `tools/cli/src/script.rs`）：
+
+- **反射方式**：CLI 不链接 Python/引擎；启动 `python -c <反射脚本>` 子进程（解释器顺序：`$GEESE_PYTHON` → `python` → `python3`，子进程设 `PYTHONIOENCODING=utf-8`），先往 `sys.modules` 注入只含 `behavior` / `audio_play` / `audio_stop` 的 `geese` shim，并把 `behavior`/`audio_*` 放进目标模块全局，再执行目标 `.py`，然后用 `inspect` 扫描所有 `behavior` 子类。脚本顶层 `print` 被重定向到 stderr，不污染 JSON stdout。脚本没有 behavior 子类时返回 `classes: []`；语法/导入/执行错误透传 Python stderr traceback 并以退出码 1 失败。
+- **props 推导**：沿 MRO 从基类到子类合并——① `__init__` 的关键字参数（跳过 `self`、`_` 开头、`*args`/`**kwargs`；有无默认值决定 `required`）；② 类级类型注解（`turns: int = 2` 或仅 `turns: int`）；③ 类级公开非可调用属性（如 `speed = 90.0`）。同名冲突时子类 `__init__` 签名优先，类型注解保留 `annotation` 原文。
+- **类型归一化**：`type` 取 `int` / `float` / `str` / `bool` / `list` / `dict` / `any`；无注解时按默认值推断（bool 先于 int）；`annotation` 保留原始注解文本或 null；`default` 非 JSON 值退化为 `repr()`；`required` 表示没有默认值。
+- **输出**：`path` 为命令行传入的相对路径（绝对路径原样）；`classes` 保持文件内定义顺序；`--class` 缺失时报错并列出可用类名。只读，不写任何文件。
 
 ## `set` / `format` / `inspect` 与 `shader check`
 

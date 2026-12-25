@@ -92,6 +92,15 @@ pub struct InspectOptions {
     pub file: String,
 }
 
+/// `script schema` 命令的参数。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScriptSchemaOptions {
+    /// 目标 `.py` 脚本路径（相对工程根或绝对路径）。
+    pub file: String,
+    /// 只导出这个 behavior 类；缺省导出文件内全部 behavior 类。
+    pub class: Option<String>,
+}
+
 /// `log` 命令的参数。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LogOptions {
@@ -145,6 +154,10 @@ pub enum Command {
     CookHelp,
     /// `log [--follow] [--level 级别] [--json]`
     Log(LogOptions),
+    /// `script schema <py> [--class <类>]`
+    ScriptSchema(ScriptSchemaOptions),
+    /// `script --help` / `script schema --help`
+    ScriptHelp,
     /// `shader check`：离线校验全部 WESL 着色器（链接 + naga 校验）
     ShaderCheck,
     /// `set <文件> <json路径> <值> [--dry-run]`
@@ -178,6 +191,7 @@ pub const USAGE: &str = "\
   build         构建工程需要的运行时/编辑器/烘焙/校验工具（`geese build [--release] [game|editors|cook|shaders|all]`，见 `geese build --help`）
   cook [--force] [--check] [路径...]  烘焙资产到 .geese/cooked（内容哈希增量；--check 只检查不改盘）
   log [--follow] [--level 级别] [--json]  查看运行时结构化日志 .geese/log/latest.ndjson
+  script schema <py> [--class <类>]  反射 Python behavior 类的 props/类型，输出 JSON schema
   shader check  离线校验全部 WESL 着色器（链接 + naga 校验，CI 可调）
   set <文件> <json路径> <值> [--dry-run]  设置 JSON 字段（规范化写回，只写变化）
   format [--check] [路径...]  规范化工程 assets 下的 JSON（--check 只检查不改盘，有差异退出码 1）
@@ -208,6 +222,24 @@ pub const BUILD_USAGE: &str = "\
 
 每个目标在各自 crate 目录里运行 `cargo build`，因此 `tools/.cargo/config.toml` 的静态 CRT
 等按目录查找的配置照常生效。`geese run` / 编辑器 / `geese cook` 本身不会自动构建，先跑 `geese build`。
+";
+
+/// `script` 子命令的用法（`geese script --help`）。
+pub const SCRIPT_USAGE: &str = "\
+用法：geese script schema <py> [--class <类>]
+
+从 Python behavior 脚本反射 props schema（stdout 输出 JSON）：
+- 扫描文件里所有继承 behavior 的类；
+- props 来自 __init__ 的关键字参数、类类型注解与类默认值；
+- type 归一化为 int / float / str / bool / list / dict / any，并保留 annotation 原文；
+- default / required 供编辑器 Inspector 生成表单。
+
+选项：
+  --class <类>  只输出指定类；缺省输出全部 behavior 类
+  --help        显示本用法
+
+（反射在 `python -c` 子进程里执行，注入仅含 behavior/audio_play/audio_stop 的 geese shim；
+  可用 GEESE_PYTHON 指定解释器，缺省依次尝试 python、python3。）
 ";
 
 /// `cook` 子命令的用法（`geese cook --help`）。
@@ -277,6 +309,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             parse_cook(rest)
         }
         "log" => parse_log(rest),
+        "script" => parse_script(rest),
         "set" => parse_set(rest),
         "format" => parse_format(rest),
         "inspect" => parse_inspect(rest),
@@ -321,6 +354,59 @@ fn parse_daemon(rest: &[String]) -> Result<Command, String> {
         }
         Some(other) => Err(format!(
             "未知的 daemon 子命令：{other}（可用：start / stop / status）"
+        )),
+    }
+}
+
+/// 解析 `script` 的参数：`schema <py> [--class <类>]` 或 `--help`。
+fn parse_script(rest: &[String]) -> Result<Command, String> {
+    match rest.first().map(String::as_str) {
+        None => Err("`script` 需要子命令：`script schema <py>`".to_string()),
+        Some("help" | "--help" | "-h") => Ok(Command::ScriptHelp),
+        Some("schema") => {
+            let tail = &rest[1..];
+            if tail
+                .iter()
+                .any(|arg| matches!(arg.as_str(), "help" | "--help" | "-h"))
+            {
+                return Ok(Command::ScriptHelp);
+            }
+            let mut file: Option<String> = None;
+            let mut class: Option<String> = None;
+            let mut iter = tail.iter();
+            while let Some(arg) = iter.next() {
+                if arg == "--class" {
+                    let Some(value) = iter.next() else {
+                        return Err("`--class` 缺少类名参数".to_string());
+                    };
+                    if value.starts_with('-') {
+                        return Err("`--class` 缺少类名参数".to_string());
+                    }
+                    class = Some(value.clone());
+                } else if let Some(value) = arg.strip_prefix("--class=") {
+                    if value.is_empty() {
+                        return Err("`--class=` 缺少类名".to_string());
+                    }
+                    class = Some(value.to_string());
+                } else if arg.starts_with('-') {
+                    return Err(format!(
+                        "`script schema` 不认识参数：{arg}（可用：--class <类>、--help）"
+                    ));
+                } else if file.is_none() {
+                    file = Some(arg.clone());
+                } else {
+                    return Err(format!(
+                        "`script schema` 只接受一个脚本文件（多余参数：{arg}）"
+                    ));
+                }
+            }
+            let Some(file) = file else {
+                return Err("`script schema` 需要脚本路径：geese script schema <py>".to_string());
+            };
+            Ok(Command::ScriptSchema(ScriptSchemaOptions { file, class }))
+        }
+        Some(other) => Err(format!(
+            "未知的 script 子命令：{other}（只有 `script schema`）"
         )),
     }
 }
@@ -724,6 +810,41 @@ mod tests {
         assert!(parse(&args(&["shader", "bogus"])).is_err());
         assert!(parse(&args(&["shader", "check", "extra"])).is_err());
         assert!(parse(&args(&["build", "shaders"])).is_ok());
+    }
+
+    #[test]
+    fn script_schema_parses_file_class_and_help() {
+        assert_eq!(
+            parse(&args(&["script", "schema", "scripts/spin.py"])).unwrap(),
+            Command::ScriptSchema(ScriptSchemaOptions {
+                file: "scripts/spin.py".into(),
+                class: None,
+            })
+        );
+        assert_eq!(
+            parse(&args(&["script", "schema", "scripts/spin.py", "--class", "spinner"])).unwrap(),
+            Command::ScriptSchema(ScriptSchemaOptions {
+                file: "scripts/spin.py".into(),
+                class: Some("spinner".into()),
+            })
+        );
+        assert_eq!(
+            parse(&args(&["script", "schema", "--class=spinner", "s.py"])).unwrap(),
+            Command::ScriptSchema(ScriptSchemaOptions {
+                file: "s.py".into(),
+                class: Some("spinner".into()),
+            })
+        );
+        assert_eq!(parse(&args(&["script", "help"])).unwrap(), Command::ScriptHelp);
+        assert_eq!(
+            parse(&args(&["script", "schema", "--help"])).unwrap(),
+            Command::ScriptHelp
+        );
+        assert!(parse(&args(&["script"])).is_err());
+        assert!(parse(&args(&["script", "bogus"])).is_err());
+        assert!(parse(&args(&["script", "schema"])).is_err());
+        assert!(parse(&args(&["script", "schema", "a.py", "b.py"])).is_err());
+        assert!(parse(&args(&["script", "schema", "a.py", "--class"])).is_err());
     }
 
     #[test]

@@ -9,7 +9,7 @@ use std::process::{Command as Process, Stdio};
 
 use geese_cli::cli::{self, Command, Editor};
 use geese_cli::project::{self, CreateOutcome};
-use geese_cli::{binaries, build, daemon, dev, jsonedit, logview, validate};
+use geese_cli::{binaries, build, daemon, dev, jsonedit, logview, script, validate};
 
 fn main() {
     env_logger::init();
@@ -26,6 +26,10 @@ fn main() {
         }
         Ok(Command::CookHelp) => {
             print!("{}", cli::COOK_USAGE);
+            0
+        }
+        Ok(Command::ScriptHelp) => {
+            print!("{}", cli::SCRIPT_USAGE);
             0
         }
         Err(message) => {
@@ -58,6 +62,8 @@ fn execute(command: Command) -> Result<i32, String> {
         Command::Cook(options) => run_cook(&cwd, &options),
         Command::CookHelp => Ok(0),
         Command::Log(options) => run_log(&cwd, &options),
+        Command::ScriptSchema(options) => run_script_schema(&cwd, &options),
+        Command::ScriptHelp => Ok(0),
         Command::ShaderCheck => run_shader_check(&cwd),
         Command::Set(options) => run_set(&cwd, &options),
         Command::Format(options) => run_format(&cwd, &options),
@@ -332,6 +338,26 @@ fn run_log(cwd: &Path, options: &cli::LogOptions) -> Result<i32, String> {
         let _ = logview::print_log_file(&path, level, options.json)?;
         Ok(0)
     }
+}
+
+/// `geese script schema`：在 Python 子进程里反射 behavior 类的 props schema。
+fn run_script_schema(cwd: &Path, options: &cli::ScriptSchemaOptions) -> Result<i32, String> {
+    let root = project::require_root(cwd)?;
+    let path = resolve_project_file(&root, &options.file);
+    if !path.is_file() {
+        return Err(format!("找不到脚本文件：{}", path.display()));
+    }
+    let display = if Path::new(&options.file).is_absolute() {
+        path.to_string_lossy().replace('\\', "/")
+    } else {
+        options.file.replace('\\', "/")
+    };
+    let schema = script::reflect_file(&path, &display)?;
+    let schema = script::filter_class(schema, options.class.as_deref())?;
+    let text = serde_json::to_string_pretty(&schema)
+        .map_err(|e| format!("序列化 schema 失败：{e}"))?;
+    println!("{text}");
+    Ok(0)
 }
 
 /// `geese shader check`：拉起 `geese-shader-check` 离线校验着色器，退出码跟随它。
