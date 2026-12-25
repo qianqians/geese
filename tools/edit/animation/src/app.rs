@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use agent_panel::AgentPanel;
-use avatar::Interpolation;
+use avatar::{AnimatedProperty, Interpolation};
 use camera::{Camera, CameraMode};
 use cgmath::Point3;
 use edit_prefs::Prefs;
@@ -52,6 +52,12 @@ enum Action {
     DeleteMarker(usize),
     SetMarker { index: usize, time: f32, name: String },
     SaveSidecar,
+    AddChannel {
+        node: usize,
+        property: AnimatedProperty,
+        interpolation: Interpolation,
+    },
+    DeleteChannel(usize),
 }
 
 pub struct PreviewApp {
@@ -81,6 +87,12 @@ pub struct PreviewApp {
     trim_end: f32,
     /// sidecar 保存结果提示。
     sidecar_status: Option<String>,
+    /// 新建通道选择状态。
+    new_channel_node: usize,
+    new_channel_property: AnimatedProperty,
+    new_channel_interpolation: Interpolation,
+    /// 等待二次确认删除的通道下标。
+    pending_delete_channel: Option<usize>,
     prefs: Prefs,
     last_frame: Instant,
     pub lights: Vec<Light>,
@@ -122,6 +134,10 @@ impl PreviewApp {
             trim_start: 0.0,
             trim_end: 0.0,
             sidecar_status: None,
+            new_channel_node: 0,
+            new_channel_property: AnimatedProperty::Translation,
+            new_channel_interpolation: Interpolation::Linear,
+            pending_delete_channel: None,
             prefs,
             last_frame: Instant::now(),
             lights: vec![
@@ -178,6 +194,10 @@ impl PreviewApp {
                 self.trim_start = 0.0;
                 self.trim_end = self.model.as_ref().map(|model| model.duration()).unwrap_or(0.0);
                 self.sidecar_status = None;
+                self.new_channel_node = 0;
+                self.new_channel_property = AnimatedProperty::Translation;
+                self.new_channel_interpolation = Interpolation::Linear;
+                self.pending_delete_channel = None;
                 self.prefs.set(PREFS_KEY, name, path);
             }
             Err(err) => {
@@ -259,6 +279,7 @@ impl PreviewApp {
         }
 
         self.source_picker_window(ctx, &mut actions);
+        self.delete_channel_confirm_window(ctx, &mut actions);
 
         for action in actions {
             match action {
@@ -271,6 +292,7 @@ impl PreviewApp {
                     }
                     self.selected_channel = 0;
                     self.selected_key = None;
+                    self.pending_delete_channel = None;
                     self.trim_start = 0.0;
                     self.trim_end = duration;
                     self.playing = true;
@@ -614,7 +636,148 @@ impl PreviewApp {
                     self.sidecar_status = message;
                     self.error = edit_error;
                 }
+                Action::AddChannel {
+                    node,
+                    property,
+                    interpolation,
+                } => {
+                    let mut edit_error = None;
+                    let mut created = None;
+                    let mut duplicate = None;
+                    if let Some(model) = &mut self.model {
+                        let clip_index = model.current_clip();
+                        duplicate = model
+                            .scene
+                            .animations
+                            .get(clip_index)
+                            .and_then(|clip| edit::find_channel(clip, node, property));
+                        if duplicate.is_none() {
+                            if node >= model.scene.nodes.len() {
+                                edit_error = Some(format!("场景节点 #{node} 不存在"));
+                            } else {
+                                let initial = edit::pose_value(
+                                    property,
+                                    Some(&model.scene.nodes[node].local_transform),
+                                );
+                                let result = model
+                                    .scene
+                                    .animations
+                                    .get_mut(clip_index)
+                                    .ok_or_else(|| "当前没有剪辑".to_string())
+                                    .and_then(|clip| {
+                                        edit::add_channel(
+                                            clip,
+                                            node,
+                                            property,
+                                            interpolation,
+                                            &initial,
+                                        )
+                                    });
+                                match result {
+                                    Ok(index) => {
+                                        model.mark_clips_edited();
+                                        created = Some(index);
+                                    }
+                                    Err(err) => edit_error = Some(err),
+                                }
+                            }
+                        }
+                    }
+                    if let Some(existing) = duplicate {
+                        self.selected_channel = existing;
+                        self.selected_key = None;
+                        edit_error = Some(format!(
+                            "节点 #{node} 已有 {} 通道（已选中既有通道）",
+                            edit::property_label(property)
+                        ));
+                    } else if let Some(index) = created {
+                        self.selected_channel = index;
+                        self.selected_key = Some(0);
+                        self.sidecar_status = None;
+                    }
+                    self.error = edit_error;
+                }
+                Action::DeleteChannel(index) => {
+                    let mut deleted = false;
+                    let mut remaining = 0usize;
+                    if let Some(model) = &mut self.model {
+                        let clip_index = model.current_clip();
+                        if let Some(clip) = model.scene.animations.get_mut(clip_index) {
+                            if edit::delete_channel(clip, index) {
+                                deleted = true;
+                                remaining = clip.channels.len();
+                            }
+                        }
+                        if deleted {
+                            model.mark_clips_edited();
+                        }
+                    }
+                    if deleted {
+                        self.selected_channel = if remaining == 0 {
+                            0
+                        } else {
+                            index.min(remaining - 1)
+                        };
+                        self.selected_key = None;
+                        self.error = None;
+                        self.sidecar_status = None;
+                    }
+                }
             }
+        }
+    }
+
+    fn delete_channel_confirm_window(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        let Some(index) = self.pending_delete_channel else {
+            return;
+        };
+        let Some(model) = &self.model else {
+            self.pending_delete_channel = None;
+            return;
+        };
+        let clip_index = model.current_clip();
+        let label = model
+            .scene
+            .animations
+            .get(clip_index)
+            .and_then(|clip| clip.channels.get(index))
+            .map(|channel| {
+                edit::channel_label(
+                    channel,
+                    model
+                        .scene
+                        .nodes
+                        .get(channel.target_node)
+                        .and_then(|node| node.name.as_deref()),
+                )
+            })
+            .unwrap_or_else(|| format!("通道 #{index}"));
+        let mut open = true;
+        let mut confirm = false;
+        let mut cancel = false;
+        egui::Window::new("删除通道？")
+            .collapsible(false)
+            .resizable(false)
+            .default_width(430.0)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label(format!("确认删除通道 `{label}`？其全部关键帧会一并删除。"));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("取消").clicked() {
+                        cancel = true;
+                    }
+                    if ui.button("确认删除").clicked() {
+                        confirm = true;
+                    }
+                });
+            });
+        if confirm {
+            actions.push(Action::DeleteChannel(index));
+            self.pending_delete_channel = None;
+        } else if cancel || !open {
+            self.pending_delete_channel = None;
         }
     }
 
@@ -722,8 +885,85 @@ impl PreviewApp {
 
             ui.add_space(4.0);
             ui.label(egui::RichText::new("通道").strong());
+            if node_names.is_empty() {
+                ui.label(egui::RichText::new("场景没有节点，无法新建通道").weak().small());
+            } else {
+                if self.new_channel_node >= node_names.len() {
+                    self.new_channel_node = 0;
+                }
+                let node_label = node_names
+                    .get(self.new_channel_node)
+                    .and_then(|name| name.clone())
+                    .filter(|name| !name.is_empty())
+                    .map(|name| format!("{name} (#{})", self.new_channel_node))
+                    .unwrap_or_else(|| format!("#{}", self.new_channel_node));
+                let interpolation_label = |interpolation: Interpolation| match interpolation {
+                    Interpolation::Linear => "linear",
+                    Interpolation::Step => "step",
+                    Interpolation::CubicSpline => "cubic_spline",
+                };
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("新建");
+                    egui::ComboBox::from_id_salt("new_channel_node")
+                        .selected_text(node_label)
+                        .width(140.0)
+                        .show_ui(ui, |ui| {
+                            for (node_index, name) in node_names.iter().enumerate() {
+                                let label = name
+                                    .as_deref()
+                                    .filter(|name| !name.is_empty())
+                                    .map(|name| format!("{name} (#{node_index})"))
+                                    .unwrap_or_else(|| format!("#{node_index}"));
+                                ui.selectable_value(
+                                    &mut self.new_channel_node,
+                                    node_index,
+                                    label,
+                                );
+                            }
+                        });
+                    egui::ComboBox::from_id_salt("new_channel_property")
+                        .selected_text(edit::property_label(self.new_channel_property))
+                        .width(96.0)
+                        .show_ui(ui, |ui| {
+                            for property in [
+                                AnimatedProperty::Translation,
+                                AnimatedProperty::Rotation,
+                                AnimatedProperty::Scale,
+                            ] {
+                                ui.selectable_value(
+                                    &mut self.new_channel_property,
+                                    property,
+                                    edit::property_label(property),
+                                );
+                            }
+                        });
+                    egui::ComboBox::from_id_salt("new_channel_interpolation")
+                        .selected_text(interpolation_label(self.new_channel_interpolation))
+                        .width(100.0)
+                        .show_ui(ui, |ui| {
+                            for interpolation in [
+                                Interpolation::Linear,
+                                Interpolation::Step,
+                                Interpolation::CubicSpline,
+                            ] {
+                                ui.selectable_value(
+                                    &mut self.new_channel_interpolation,
+                                    interpolation,
+                                    interpolation_label(interpolation),
+                                );
+                            }
+                        });
+                    if ui.button("+ 添加通道").clicked() {
+                        actions.push(Action::AddChannel {
+                            node: self.new_channel_node,
+                            property: self.new_channel_property,
+                            interpolation: self.new_channel_interpolation,
+                        });
+                    }
+                });
+            }
             if clip_data.channels.is_empty() {
-                ui.label(egui::RichText::new("没有动画通道；可在下方新建剪辑后手工加通道？当前仅编辑已有/导入通道").weak().small());
+                ui.label(egui::RichText::new("没有动画通道；用「+ 添加通道」新建").weak().small());
             }
             if self.selected_channel >= clip_data.channels.len() {
                 self.selected_channel = 0;
@@ -781,6 +1021,9 @@ impl PreviewApp {
                         });
                     if ui.button("+ 当前时间关键帧").clicked() {
                         actions.push(Action::AddKeyframe);
+                    }
+                    if ui.button("删除通道").clicked() {
+                        self.pending_delete_channel = Some(self.selected_channel);
                     }
                     ui.label(egui::RichText::new(format!("{:.2}s", time)).weak().small());
                 });

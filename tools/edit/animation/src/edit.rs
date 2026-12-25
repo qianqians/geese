@@ -4,11 +4,11 @@
 
 use avatar::{
     AnimatedProperty, AnimationChannel, AnimationClip, AnimationMarker, AnimationOutputs,
-    Interpolation, sample_indices, sample_quat, sample_vec3,
+    Interpolation, Transform, sample_indices, sample_quat, sample_vec3,
 };
 use cgmath::{Quaternion, Vector3};
 
-fn property_name(property: AnimatedProperty) -> &'static str {
+pub fn property_label(property: AnimatedProperty) -> &'static str {
     match property {
         AnimatedProperty::Translation => "translation",
         AnimatedProperty::Rotation => "rotation",
@@ -110,6 +110,119 @@ fn default_value(property: AnimatedProperty) -> Vec<f32> {
         AnimatedProperty::Rotation => vec![0.0, 0.0, 0.0, 1.0],
         AnimatedProperty::Scale => vec![1.0, 1.0, 1.0],
     }
+}
+
+/// 在剪辑里查找同目标节点 + 同属性的已有通道。
+pub fn find_channel(
+    clip: &AnimationClip,
+    target_node: usize,
+    property: AnimatedProperty,
+) -> Option<usize> {
+    clip.channels.iter().position(|channel| {
+        channel.target_node == target_node && channel.property == property
+    })
+}
+
+/// 取节点当前局部变换在某个属性上的值（rotation 为四元数 `[x,y,z,w]`）；
+/// 没有节点变换时退回属性默认值（平移/缩放 0 / 1，旋转单位四元数）。
+pub fn pose_value(property: AnimatedProperty, transform: Option<&Transform>) -> Vec<f32> {
+    let Some(transform) = transform else {
+        return default_value(property);
+    };
+    match property {
+        AnimatedProperty::Translation => vec![
+            transform.translation.x,
+            transform.translation.y,
+            transform.translation.z,
+        ],
+        AnimatedProperty::Rotation => vec![
+            transform.rotation.v.x,
+            transform.rotation.v.y,
+            transform.rotation.v.z,
+            transform.rotation.s,
+        ],
+        AnimatedProperty::Scale => vec![transform.scale.x, transform.scale.y, transform.scale.z],
+    }
+}
+
+/// 新建通道：追加一个以 `time = 0` 为唯一关键帧的通道；同节点 + 同属性已存在时拒绝。
+/// `initial_value` 为属性关键帧值（平移/缩放 `[x,y,z]`，旋转 `[x,y,z,w]`）。
+pub fn add_channel(
+    clip: &mut AnimationClip,
+    target_node: usize,
+    property: AnimatedProperty,
+    interpolation: Interpolation,
+    initial_value: &[f32],
+) -> Result<usize, String> {
+    if let Some(existing) = find_channel(clip, target_node, property) {
+        return Err(format!(
+            "节点 #{target_node} 已有 {} 通道（下标 {existing}），不能重复新建",
+            property_label(property)
+        ));
+    }
+    if initial_value.iter().any(|value| !value.is_finite()) {
+        return Err("初始关键帧值必须为有限数".to_string());
+    }
+    let outputs = match property {
+        AnimatedProperty::Translation => {
+            if initial_value.len() != 3 {
+                return Err("平移关键帧需要 3 个分量 [x,y,z]".to_string());
+            }
+            let value = Vector3::new(initial_value[0], initial_value[1], initial_value[2]);
+            let zero = Vector3::new(0.0, 0.0, 0.0);
+            AnimationOutputs::Translations(if interpolation == Interpolation::CubicSpline {
+                vec![zero, value, zero]
+            } else {
+                vec![value]
+            })
+        }
+        AnimatedProperty::Scale => {
+            if initial_value.len() != 3 {
+                return Err("缩放关键帧需要 3 个分量 [x,y,z]".to_string());
+            }
+            let value = Vector3::new(initial_value[0], initial_value[1], initial_value[2]);
+            let zero = Vector3::new(0.0, 0.0, 0.0);
+            AnimationOutputs::Scales(if interpolation == Interpolation::CubicSpline {
+                vec![zero, value, zero]
+            } else {
+                vec![value]
+            })
+        }
+        AnimatedProperty::Rotation => {
+            if initial_value.len() != 4 {
+                return Err("旋转关键帧需要 4 个分量 [x,y,z,w]".to_string());
+            }
+            let value = Quaternion::new(
+                initial_value[3],
+                initial_value[0],
+                initial_value[1],
+                initial_value[2],
+            );
+            let identity = Quaternion::new(1.0, 0.0, 0.0, 0.0);
+            AnimationOutputs::Rotations(if interpolation == Interpolation::CubicSpline {
+                vec![identity, value, identity]
+            } else {
+                vec![value]
+            })
+        }
+    };
+    clip.channels.push(AnimationChannel {
+        target_node,
+        property,
+        interpolation,
+        inputs: vec![0.0],
+        outputs,
+    });
+    Ok(clip.channels.len() - 1)
+}
+
+/// 删除整个通道（含其关键帧）；下标越界返回 false。
+pub fn delete_channel(clip: &mut AnimationClip, index: usize) -> bool {
+    if index >= clip.channels.len() {
+        return false;
+    }
+    clip.channels.remove(index);
+    true
 }
 
 /// 读取关键帧的「值」向量（translation/scale 3 个分量，rotation [x,y,z,w] 4 个分量）。
@@ -763,7 +876,7 @@ pub fn channel_label(channel: &AnimationChannel, node_name: Option<&str>) -> Str
     };
     format!(
         "{node} · {} · {}",
-        property_name(channel.property),
+        property_label(channel.property),
         interpolation
     )
 }
@@ -901,6 +1014,124 @@ mod tests {
         assert_eq!(clips[joined_index].name.as_deref(), Some("combined"));
         assert!(join_clips(&mut clips, 0, 0, "bad").is_err());
         assert!(join_clips(&mut clips, 0, 8, "bad").is_err());
+    }
+
+    #[test]
+    fn pose_value_reads_current_transform_and_falls_back_to_defaults() {
+        let transform = Transform {
+            translation: Vector3::new(1.0, 2.0, 3.0),
+            rotation: Quaternion::new(0.7071, 0.0, 0.7071, 0.0),
+            scale: Vector3::new(2.0, 3.0, 4.0),
+        };
+        assert_eq!(
+            pose_value(AnimatedProperty::Translation, Some(&transform)),
+            vec![1.0, 2.0, 3.0]
+        );
+        assert_eq!(
+            pose_value(AnimatedProperty::Scale, Some(&transform)),
+            vec![2.0, 3.0, 4.0]
+        );
+        let rotation = pose_value(AnimatedProperty::Rotation, Some(&transform));
+        assert_eq!(rotation.len(), 4);
+        assert!((rotation[3] - 0.7071).abs() < 1e-4);
+        assert!((rotation[1] - 0.7071).abs() < 1e-4);
+
+        assert_eq!(pose_value(AnimatedProperty::Translation, None), vec![0.0, 0.0, 0.0]);
+        assert_eq!(pose_value(AnimatedProperty::Scale, None), vec![1.0, 1.0, 1.0]);
+        assert_eq!(
+            pose_value(AnimatedProperty::Rotation, None),
+            vec![0.0, 0.0, 0.0, 1.0]
+        );
+    }
+
+    #[test]
+    fn add_channel_creates_initial_key_and_rejects_duplicates() {
+        let mut clip = AnimationClip {
+            name: Some("empty".into()),
+            duration: 1.0,
+            channels: Vec::new(),
+            markers: Vec::new(),
+        };
+        let transform = Transform {
+            translation: Vector3::new(1.0, 2.0, 3.0),
+            rotation: Quaternion::new(1.0, 0.0, 0.0, 0.0),
+            scale: Vector3::new(2.0, 3.0, 4.0),
+        };
+        let translation = pose_value(AnimatedProperty::Translation, Some(&transform));
+        let index = add_channel(
+            &mut clip,
+            2,
+            AnimatedProperty::Translation,
+            Interpolation::Linear,
+            &translation,
+        )
+        .unwrap();
+        assert_eq!(index, 0);
+        let channel = &clip.channels[0];
+        assert_eq!(channel.target_node, 2);
+        assert_eq!(channel.inputs, vec![0.0]);
+        assert_eq!(key_value(channel, 0), Some(vec![1.0, 2.0, 3.0]));
+        assert_eq!(sample_channel_value(channel, 7.0), vec![1.0, 2.0, 3.0]);
+        assert_eq!(find_channel(&clip, 2, AnimatedProperty::Translation), Some(0));
+
+        // 同节点同属性重复新建被拒绝，且不追加通道
+        let second = add_channel(
+            &mut clip,
+            2,
+            AnimatedProperty::Translation,
+            Interpolation::Step,
+            &translation,
+        );
+        assert!(second.is_err(), "重复通道应被拒绝");
+        assert_eq!(clip.channels.len(), 1);
+
+        // 旋转 cubic：3 份输出（in/value/out），value token 是当前四元数
+        let rotation = pose_value(AnimatedProperty::Rotation, Some(&transform));
+        let rotation_index = add_channel(
+            &mut clip,
+            2,
+            AnimatedProperty::Rotation,
+            Interpolation::CubicSpline,
+            &rotation,
+        )
+        .unwrap();
+        assert_eq!(rotation_index, 1);
+        let rotation_channel = &clip.channels[1];
+        assert_eq!(rotation_channel.outputs.len(), 3);
+        assert_eq!(key_value(rotation_channel, 0), Some(vec![0.0, 0.0, 0.0, 1.0]));
+
+        // 分量长度错误
+        assert!(add_channel(
+            &mut clip,
+            3,
+            AnimatedProperty::Scale,
+            Interpolation::Linear,
+            &[1.0, 2.0],
+        )
+        .is_err());
+        assert!(clip.channels.iter().all(|c| c.target_node != 3));
+    }
+
+    #[test]
+    fn delete_channel_removes_whole_channel_and_bounds_check() {
+        let mut clip = clip_with_translation();
+        clip.channels.push(AnimationChannel {
+            target_node: 2,
+            property: AnimatedProperty::Scale,
+            interpolation: Interpolation::Step,
+            inputs: vec![0.0, 1.0],
+            outputs: AnimationOutputs::Scales(vec![
+                Vector3::new(1.0, 1.0, 1.0),
+                Vector3::new(2.0, 2.0, 2.0),
+            ]),
+        });
+        assert!(delete_channel(&mut clip, 0));
+        assert_eq!(clip.channels.len(), 1);
+        assert_eq!(clip.channels[0].target_node, 2);
+        assert!(!delete_channel(&mut clip, 9));
+        assert!(delete_channel(&mut clip, 0));
+        assert!(clip.channels.is_empty());
+        assert!(!delete_channel(&mut clip, 0));
     }
 
     #[test]
