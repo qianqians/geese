@@ -16,5 +16,3 @@ camera = { path = "../camera" }
 render = { path = "../render" }
 avatar = { path = "../avatar" }
 cgmath = "0.18"
-slotmap = "1"
-rapier3d = "0.32"

@@ -12,22 +12,32 @@
 //! Python 游戏模块需要提供指定类（`game_class_name`），该类须有
 //! `update(bridge, dt)` 方法。灯光和材质通过 EngineBridge 由 Python
 //! 脚本自行配置（`bridge.light_add_directional(...)` 等）。
+//!
+//! ## 线程（桌面）
+//!
+//! ```text
+//! 主线程（winit 事件泵 + 输入转发）──逻辑命令──▶ 逻辑线程（Python/GIL + Scene + Camera + behavior）
+//!        │                                              │ 最新 FrameSnapshot
+//!        └──── Render / Resize 通知 ──▶ 渲染线程（wgpu + GPU 缓存）◀─┘
+//!                                        逻辑线程 ──PhysicsBatch──▶ 物理线程（PhysicsWorld）
+//! ```
+//!
+//! 主线程在进入事件循环前释放 GIL；逻辑线程每个固定 tick（60Hz）自己
+//! `with_gil` 跑 `update` 并发布一份拥有所有权的 `FrameSnapshot`。渲染线程
+//! 与物理线程都不触碰 Python。逻辑与物理、逻辑与渲染之间都是「最新值槽 +
+//! 至多一批在途 / 有界重绘通知」，互不阻塞（物理落后时逻辑等上一批物理）。
 
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
-use std::time::Instant;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use camera::{Camera, CameraMode};
 use cgmath::Point3;
-use config::EngineConfig;
 use input::{InputEvent, InputState};
-use physics::PhysicsWorld;
-use physics::math::Vec3 as PhyVec3;
+use physics::{PhysicsClient, PhysicsService};
 use pyo3::prelude::*;
-use render::{
-    build_post_uniform, PostChain, PostEffect,
-    PostProcessPipeline, RenderQueue, SceneRenderer, WgpuSceneRenderer,
-    WgpuSceneRendererDescriptor,
-};
+use render::SceneRenderer;
 use scene::Scene;
 use winit::{
     event::{ElementState, Event, KeyEvent, WindowEvent},
@@ -35,6 +45,9 @@ use winit::{
     keyboard::{KeyCode, PhysicalKey},
     window::WindowAttributes,
 };
+
+use crate::frame::{FrameExtractor, FrameSnapshot, SnapshotMailbox};
+use crate::render_thread::RenderThread;
 
 /// winit KeyCode → input::KeyCode 映射。
 fn map_key_code(kc: KeyCode) -> Option<input::KeyCode> {
@@ -106,6 +119,233 @@ fn map_key_code(kc: KeyCode) -> Option<input::KeyCode> {
     })
 }
 
+// ───────────────────────────────────────────────────────────────────────────
+// 逻辑线程：Python(GIL) + Scene + Camera + behavior 都在这里，渲染在主线程。
+// ───────────────────────────────────────────────────────────────────────────
+
+/// 逻辑线程固定步长（秒）。渲染帧率与它解耦。
+const LOGIC_DT: f32 = 1.0 / 60.0;
+
+/// 主线程发给逻辑线程的命令。
+pub(crate) enum LogicCommand {
+    Input(InputEvent),
+    Resize { width: u32, height: u32 },
+    Exit,
+}
+
+/// 手动释放 GIL 的 RAII 守卫。
+///
+/// `Python::detach` 要求闭包 `Send`，但 winit `EventLoop`、wgpu 资源等主线程
+/// 对象不是 `Send`（它们本来就只能留在主线程）。这里直接调用 CPython 的
+/// `PyEval_SaveThread` / `PyEval_RestoreThread`：只释放 GIL，不移动任何对象。
+/// 释放期间主线程闭包不再触碰 Python API（Python 全部在逻辑线程）。
+struct GilReleased(*mut pyo3::ffi::PyThreadState);
+
+impl GilReleased {
+    fn new() -> Self {
+        // SAFETY: 调用时当前线程持有 GIL（run_game 的 `Python<'_>` token）。
+        unsafe { Self(pyo3::ffi::PyEval_SaveThread()) }
+    }
+}
+
+impl Drop for GilReleased {
+    fn drop(&mut self) {
+        // SAFETY: 指针来自上面的 SaveThread；RAII 保证 panic 展开时也会恢复 GIL。
+        unsafe { pyo3::ffi::PyEval_RestoreThread(self.0) }
+    }
+}
+
+/// 逻辑线程独占的状态。全部由逻辑线程 move 进去，主线程不再访问。
+struct LogicState {
+    game: Py<PyAny>,
+    scene: Scene,
+    camera: Camera,
+    scene_renderer: SceneRenderer,
+    #[cfg(feature = "behaviors")]
+    behavior_host: crate::behaviors::BehaviorHost,
+    physics: Arc<PhysicsClient>,
+}
+
+/// 逻辑线程句柄。析构时发送 Exit 并 join。
+struct LogicThread {
+    tx: Sender<LogicCommand>,
+    snapshot: Arc<SnapshotMailbox>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl LogicThread {
+    fn spawn(state: LogicState) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let snapshot = Arc::new(SnapshotMailbox::new());
+        let thread_snapshot = snapshot.clone();
+        let join = std::thread::Builder::new()
+            .name("geese-logic".to_string())
+            .spawn(move || logic_thread_main(state, rx, thread_snapshot))
+            .expect("failed to spawn logic thread");
+        Self {
+            tx,
+            snapshot,
+            join: Some(join),
+        }
+    }
+
+    fn send(&self, command: LogicCommand) {
+        let _ = self.tx.send(command);
+    }
+
+    fn snapshot(&self) -> Option<Arc<FrameSnapshot>> {
+        self.snapshot.load()
+    }
+
+    /// 与渲染线程共享的「最新快照」槽。
+    fn mailbox(&self) -> Arc<SnapshotMailbox> {
+        self.snapshot.clone()
+    }
+
+    /// 逻辑线程是否已意外结束（不含正常 shutdown）。
+    fn is_finished(&self) -> bool {
+        self.join.as_ref().is_some_and(|join| join.is_finished())
+    }
+
+    fn shutdown(&mut self) {
+        let Some(join) = self.join.take() else {
+            return;
+        };
+        let _ = self.tx.send(LogicCommand::Exit);
+        if join.join().is_err() {
+            log::error!("[logic] 逻辑线程 panic");
+        }
+    }
+}
+
+impl Drop for LogicThread {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn logic_thread_main(
+    mut state: LogicState,
+    rx: Receiver<LogicCommand>,
+    mailbox: Arc<SnapshotMailbox>,
+) {
+    let mut input_state = InputState::new();
+    let mut extractor = FrameExtractor::new();
+    let tick_duration = Duration::from_secs_f32(LOGIC_DT);
+    let mut next_tick = Instant::now() + tick_duration;
+    let mut exit = false;
+
+    while !exit {
+        // 等下一个固定节拍；期间处理输入/resize/退出命令（不轮询、不忙等）。
+        loop {
+            let now = Instant::now();
+            if now >= next_tick {
+                break;
+            }
+            match rx.recv_timeout(next_tick - now) {
+                Ok(LogicCommand::Input(event)) => input_state.apply(&event),
+                Ok(LogicCommand::Resize { width, height }) => {
+                    state.camera.update_aspect(width, height);
+                }
+                Ok(LogicCommand::Exit) => {
+                    exit = true;
+                    break;
+                }
+                Err(RecvTimeoutError::Timeout) => break,
+                Err(RecvTimeoutError::Disconnected) => {
+                    exit = true;
+                    break;
+                }
+            }
+        }
+        if exit {
+            break;
+        }
+        // 节拍已到：把这一刻之前排队的命令也吃掉。
+        while let Ok(command) = rx.try_recv() {
+            match command {
+                LogicCommand::Input(event) => input_state.apply(&event),
+                LogicCommand::Resize { width, height } => {
+                    state.camera.update_aspect(width, height);
+                }
+                LogicCommand::Exit => {
+                    exit = true;
+                    break;
+                }
+            }
+        }
+        if exit {
+            break;
+        }
+
+        // ── 逻辑 tick ──
+        // 1) Python game.update(bridge, dt)
+        Python::with_gil(|py| {
+            let bridge = py_engine::EngineBridge::new(
+                &mut state.scene as *mut Scene,
+                state.physics.clone(),
+                &input_state as *const InputState,
+                &mut state.camera as *mut Camera,
+            );
+            let bridge_py = Py::new(py, bridge).unwrap();
+            let _ = state
+                .game
+                .bind(py)
+                .call_method1("update", (&bridge_py, LOGIC_DT));
+        });
+        // 2) behavior 脚本
+        #[cfg(feature = "behaviors")]
+        {
+            let outcome = Python::with_gil(|py| -> PyResult<bool> {
+                state.behavior_host.sync(py, &state.scene)?;
+                if state.behavior_host.is_empty() {
+                    return Ok(false);
+                }
+                state
+                    .behavior_host
+                    .update(py, &mut state.scene, LOGIC_DT)?;
+                Ok(true)
+            });
+            match outcome {
+                Ok(_) => {}
+                Err(error) => {
+                    log::error!("[behavior] {error}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        state.scene.update_world_transforms();
+        // 3) 本 tick 的物理命令 / step 请求提交给物理线程（至多一批在途）。
+        state.physics.commit_tick();
+        // 4) 提取拥有所有权的一帧并发布给渲染线程（最新值槽，旧帧丢弃）。
+        let (lights, ambient) = py_engine::get_lights();
+        let snapshot = extractor.extract(
+            &state.scene,
+            &mut state.scene_renderer,
+            &state.camera,
+            lights,
+            ambient,
+        );
+        mailbox.store(Arc::new(snapshot));
+        // 5) 清空本帧瞬时输入
+        input_state.begin_frame();
+
+        // 固定节拍推进；逻辑严重落后时不补帧，直接对齐到当前时间。
+        next_tick += tick_duration;
+        let now = Instant::now();
+        if next_tick + tick_duration < now {
+            next_tick = now + tick_duration;
+        }
+    }
+
+    // 退出前给 behavior 脚本一次 end()。
+    #[cfg(feature = "behaviors")]
+    if let Err(error) = Python::with_gil(|py| state.behavior_host.end(py)) {
+        log::error!("[behavior] end() 出错：{error}");
+        std::process::exit(1);
+    }
+}
+
 /// 通用 Python 游戏入口：启动任意 Python 游戏模块。
 ///
 /// # 参数
@@ -165,122 +405,20 @@ pub fn run_game(
     let window = Arc::new(window);
     let size = window.inner_size();
 
-    // ── wgpu ──
+    // 窗口在本线程创建；surface 的 raw handle 必须在创建窗口的线程上获取，
+    // 所以 Instance / Surface 在这里创建后移交渲染线程（桌面平台两者都是 Send）。
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::PRIMARY,
         ..Default::default()
     });
     let surface = instance.create_surface(window.clone()).unwrap();
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::HighPerformance,
-        compatible_surface: Some(&surface),
-        force_fallback_adapter: false,
-    }))
-    .expect("找不到合适的 GPU 适配器");
-    let (device, queue) = pollster::block_on(adapter.request_device(
-        &wgpu::DeviceDescriptor {
-            label: Some("GeeseGame"),
-            required_features: wgpu::Features::default(),
-            required_limits: wgpu::Limits::default(),
-            memory_hints: wgpu::MemoryHints::default(),
-        },
-        None,
-    ))
-    .unwrap();
 
-    let surface_caps = surface.get_capabilities(&adapter);
-    let surface_format = surface_caps
-        .formats
-        .iter()
-        .copied()
-        .find(|f| f.is_srgb())
-        .unwrap_or(surface_caps.formats[0]);
-    let mut config = wgpu::SurfaceConfiguration {
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        format: surface_format,
-        width: size.width,
-        height: size.height,
-        present_mode: wgpu::PresentMode::Fifo,
-        alpha_mode: surface_caps.alpha_modes[0],
-        view_formats: vec![],
-        desired_maximum_frame_latency: 2,
-    };
-    surface.configure(&device, &config);
-
-    let create_depth =
-        |dev: &wgpu::Device, w: u32, h: u32| -> (wgpu::Texture, wgpu::TextureView) {
-            let t = dev.create_texture(&wgpu::TextureDescriptor {
-                label: Some("depth"),
-                size: wgpu::Extent3d {
-                    width: w,
-                    height: h,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Depth32Float,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-                view_formats: &[],
-            });
-            let v = t.create_view(&wgpu::TextureViewDescriptor::default());
-            (t, v)
-        };
-    #[allow(unused_variables)]
-    let (mut depth_texture, mut depth_view) = create_depth(&device, size.width, size.height);
-
-    let create_hdr = |dev: &wgpu::Device,
-                      fmt: wgpu::TextureFormat,
-                      w: u32,
-                      h: u32|
-     -> (wgpu::Texture, wgpu::TextureView) {
-        let t = dev.create_texture(&wgpu::TextureDescriptor {
-            label: Some("hdr"),
-            size: wgpu::Extent3d {
-                width: w.max(1),
-                height: h.max(1),
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: fmt,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        let v = t.create_view(&wgpu::TextureViewDescriptor::default());
-        (t, v)
-    };
-    let (mut _hdr_texture, mut hdr_view) =
-        create_hdr(&device, surface_format, size.width, size.height);
-
-    // ── 渲染器 ──
-    let engine_config = EngineConfig::default();
-    // 着色器源与热重载（工程 assets/shaders 为真源；Python 运行时没有 project_dir 参数，
-    // 用 behaviors 已解析的工程根，未设置时退回当前目录）
-    let shader_project_root = crate::behaviors::project_root();
-    render::shader::init(Some(&shader_project_root));
-
-    let renderer_desc = match engine_config.render.rendering_path {
-        config::ConfigRenderingPath::ForwardPlus => {
-            WgpuSceneRendererDescriptor::forward_plus(surface_format, size.width, size.height)
-        }
-        config::ConfigRenderingPath::DeferredPlus => {
-            WgpuSceneRendererDescriptor::deferred_plus(surface_format, size.width, size.height)
-        }
-    };
-    let mut renderer = WgpuSceneRenderer::new(&device, &queue, renderer_desc);
+    // 所有 wgpu 资源（instance / surface / device / queue / renderer / post 链）
+    // 都归渲染线程；主线程只保留窗口与 winit 事件泵。
     let scene_renderer = SceneRenderer::new(render::Material::default());
-    let mut post_chain = PostChain::new();
-    post_chain
-        .push(PostEffect::aces(1.0))
-        .push(PostEffect::bloom(1.0, 0.15));
-    let mut post_pipeline =
-        PostProcessPipeline::new(&device, &queue, surface_format, size.width, size.height);
 
     // ── 场景 / 物理 / 摄像机 ──
-    let mut scene = {
+    let scene = {
         let bounds =
             math::AABB::new(Point3::new(-50., -50., -50.), Point3::new(50., 50., 50.));
         Scene::new(
@@ -295,11 +433,14 @@ pub fn run_game(
         )
     };
     #[cfg(feature = "behaviors")]
-    let mut behavior_host = crate::behaviors::BehaviorHost::new(&crate::behaviors::project_root());
-    let mut physics = PhysicsWorld::new();
-    let physics_scene_id = physics.create_scene(PhyVec3::new(0.0, -9.81, 0.0));
+    let behavior_host = crate::behaviors::BehaviorHost::new(&crate::behaviors::project_root());
+    // 物理侧独立线程：逻辑侧只持有代理，不再直接接触 PhysicsScene。
+    // 物理步进仍由 Python 显式调 `bridge.physics_step(dt)` 请求，但真正执行
+    // 发生在每个逻辑 tick 末尾提交的批次里（见下方 commit_tick）。
+    let physics_service = PhysicsService::spawn([0.0, -9.81, 0.0]);
+    let physics_client = physics_service.client();
     let aspect = size.width as f32 / size.height.max(1) as f32;
-    let mut camera = Camera::new(
+    let camera = Camera::new(
         CameraMode::Orbit {
             yaw: 0.0,
             pitch: -0.35,
@@ -311,22 +452,40 @@ pub fn run_game(
         aspect,
     );
 
-    let mut last_frame = Instant::now();
-    let mut frame_index: u64 = 0;
-    let mut input_state = InputState::new();
+    // ── 逻辑线程：Python + Scene + Camera + behavior 全部搬过去 ──
+    // 主线程只保留 winit 事件泵（输入 / resize 转发）。
+    let logic = LogicThread::spawn(LogicState {
+        game: py_game,
+        scene,
+        camera,
+        scene_renderer,
+        #[cfg(feature = "behaviors")]
+        behavior_host,
+        physics: physics_client,
+    });
+
+    // ── 渲染线程：wgpu 资源全部搬过去 ──
+    let render = RenderThread::spawn(
+        instance,
+        surface,
+        window.clone(),
+        logic.mailbox(),
+        crate::behaviors::project_root(),
+    );
+
+    let mut last_sent_tick: Option<u64> = None;
     let mut minimized = false;
 
+    // 主线程进入 winit 事件循环前释放 GIL：Python 对象全部在逻辑线程，
+    // 由逻辑线程按 tick 自己 with_gil。
+    let _gil = GilReleased::new();
     #[allow(deprecated)]
     let _ = event_loop.run(move |event, window_target| {
         window_target.set_control_flow(ControlFlow::Poll);
         match event {
             Event::WindowEvent { event, .. } => match event {
                 WindowEvent::CloseRequested => {
-                    #[cfg(feature = "behaviors")]
-                    if let Err(error) = Python::with_gil(|py| behavior_host.end(py)) {
-                        log::error!("[behavior] end() 出错：{error}");
-                        std::process::exit(1);
-                    }
+                    // 逻辑线程在 EventLoop 结束时由 LogicThread::drop 发 Exit 并 end 脚本。
                     window_target.exit();
                 }
                 WindowEvent::Resized(sz) => {
@@ -335,17 +494,11 @@ pub fn run_game(
                         return;
                     }
                     minimized = false;
-                    config.width = sz.width;
-                    config.height = sz.height;
-                    surface.configure(&device, &config);
-                    let (dt, dv) = create_depth(&device, sz.width, sz.height);
-                    depth_texture = dt;
-                    depth_view = dv;
-                    let (ht, hv) = create_hdr(&device, surface_format, sz.width, sz.height);
-                    _hdr_texture = ht;
-                    hdr_view = hv;
-                    post_pipeline.resize(&device, sz.width, sz.height);
-                    renderer.resize(&device, &queue, sz.width, sz.height, 0.1, 500.0);
+                    logic.send(LogicCommand::Resize {
+                        width: sz.width,
+                        height: sz.height,
+                    });
+                    render.resize(sz.width, sz.height);
                 }
                 WindowEvent::KeyboardInput {
                     event:
@@ -358,125 +511,42 @@ pub fn run_game(
                 } => {
                     let pressed = es == ElementState::Pressed;
                     if kc == KeyCode::Escape {
-                        #[cfg(feature = "behaviors")]
-                        if let Err(error) = Python::with_gil(|py| behavior_host.end(py)) {
-                            log::error!("[behavior] end() 出错：{error}");
-                            std::process::exit(1);
-                        }
                         window_target.exit();
                         return;
                     }
-                    // 将所有按键转发到 InputState
+                    // 按键通过命令通道发给逻辑线程，由它自己的 InputState 消费。
                     if let Some(mapped) = map_key_code(kc) {
-                        if pressed {
-                            input_state.apply(&InputEvent::KeyPressed(mapped));
+                        let event = if pressed {
+                            InputEvent::KeyPressed(mapped)
                         } else {
-                            input_state.apply(&InputEvent::KeyReleased(mapped));
-                        }
+                            InputEvent::KeyReleased(mapped)
+                        };
+                        logic.send(LogicCommand::Input(event));
                     }
                 }
                 _ => {}
             },
             Event::DeviceEvent { .. } => {}
             Event::AboutToWait => {
-                let now = Instant::now();
-                let dt = (now - last_frame).as_secs_f32().min(0.1);
-                last_frame = now;
-
-                let physics_scene = physics.scene_mut(physics_scene_id).unwrap();
-
-                // 创建帧桥接对象，调用 Python game.update(bridge, dt)
-                Python::with_gil(|py| {
-                    let bridge = py_engine::EngineBridge::new(
-                        &mut scene as *mut Scene,
-                        physics_scene as *mut physics::scene::PhysicsScene,
-                        &input_state as *const InputState,
-                        &mut camera as *mut Camera,
-                    );
-                    let bridge_py = Py::new(py, bridge).unwrap();
-                    let _ = py_game
-                        .bind(py)
-                        .call_method1("update", (&bridge_py, dt));
-                });
-
-                // ── behavior 脚本：场景里的脚本集合变了就重建，然后每帧 update ──
-                #[cfg(feature = "behaviors")]
-                {
-                    let outcome = Python::with_gil(|py| -> PyResult<bool> {
-                        behavior_host.sync(py, &scene)?;
-                        if behavior_host.is_empty() {
-                            return Ok(false);
-                        }
-                        behavior_host.update(py, &mut scene, dt)?;
-                        Ok(true)
-                    });
-                    match outcome {
-                        Ok(_) => {}
-                        Err(error) => {
-                            log::error!("[behavior] {error}");
-                            std::process::exit(1);
-                        }
-                    }
+                // 任一线程意外结束（panic）：退出主循环，交给析构做清理。
+                if logic.is_finished() || render.is_finished() {
+                    window_target.exit();
+                    return;
                 }
-
-                scene.update_world_transforms();
-
                 if !minimized {
-                    // 从全局灯光注册表读取（Python 脚本通过 EngineBridge 静态方法配置）
-                    let (lights, ambient) = py_engine::get_lights();
-
-                    let frustum = camera.frustum();
-                    let render_q: RenderQueue<'_> =
-                        scene.render_queue(&scene_renderer, Some(&frustum));
-                    renderer.update_camera(
-                        &queue,
-                        camera.view_projection_raw(),
-                        camera.camera_position_raw(),
-                    );
-                    renderer.update_lights(&queue, ambient, &lights);
-                    renderer.prepare(&device, &queue, &scene.materials, &render_q);
-                    match surface.get_current_texture() {
-                        Ok(output) => {
-                            let sv = output
-                                .texture
-                                .create_view(&wgpu::TextureViewDescriptor::default());
-                            let mut enc = device.create_command_encoder(
-                                &wgpu::CommandEncoderDescriptor { label: Some("game") },
-                            );
-                            renderer.render(
-                                &device,
-                                &mut enc,
-                                &hdr_view,
-                                Some(&depth_view),
-                            );
-                            let pu = build_post_uniform(&post_chain, frame_index);
-                            post_pipeline.process(
-                                &device, &queue, &mut enc, &hdr_view, &sv, &pu,
-                            );
-                            queue.submit(std::iter::once(enc.finish()));
-                            output.present();
+                    // 逻辑快照 tick 前进了才通知渲染线程；渲染线程自己读最新快照。
+                    // 通道满（渲染落后）时这次通知丢掉，下一次 AboutToWait 再试。
+                    if let Some(snapshot) = logic.snapshot() {
+                        if last_sent_tick != Some(snapshot.tick) && render.request_render() {
+                            last_sent_tick = Some(snapshot.tick);
                         }
-                        Err(
-                            wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated,
-                        ) => {
-                            let s = window.inner_size();
-                            if s.width > 0 && s.height > 0 {
-                                config.width = s.width;
-                                config.height = s.height;
-                                surface.configure(&device, &config);
-                            }
-                        }
-                        Err(wgpu::SurfaceError::OutOfMemory) => window_target.exit(),
-                        Err(wgpu::SurfaceError::Timeout) => {}
                     }
                 }
-                // 帧末清空瞬时输入状态
-                input_state.begin_frame();
-                frame_index = frame_index.wrapping_add(1);
             }
             _ => {}
         }
     });
+    drop(_gil);
     Ok(())
 }
 

@@ -6,9 +6,15 @@
 pub mod script_host;
 pub mod hot_reload;
 pub mod logging;
+/// 逻辑线程 → 渲染线程的拥有所有权帧快照。
+pub mod frame;
 
 #[cfg(feature = "python-runtime")]
 pub mod python_runtime;
+
+/// 渲染线程（Python 游戏运行时）：独占 wgpu，消费逻辑线程的帧快照。
+#[cfg(feature = "python-runtime")]
+pub mod render_thread;
 
 #[cfg(feature = "behaviors")]
 pub mod behaviors;
@@ -32,8 +38,7 @@ use render::{
     WgpuSceneRendererDescriptor,
 };
 use scene::Scene;
-use physics::{PhysicsWorld, SceneId};
-use physics::math::Vec3 as PhyVec3;
+use physics::PhysicsService;
 use winit::{
     event::{DeviceEvent, ElementState, Event, KeyEvent, WindowEvent},
     event_loop::{ControlFlow, EventLoop},
@@ -108,8 +113,8 @@ pub struct GameState {
     pub renderer: WgpuSceneRenderer,
     pub scene_renderer: SceneRenderer,
     pub scene: Scene,
-    pub physics: PhysicsWorld,
-    pub physics_scene_id: SceneId,
+    /// 独立物理线程的持有者（析构时停机）。逻辑侧通过 `physics.client()` 交互。
+    pub physics: PhysicsService,
     pub camera: GameCamera,
     pub depth_texture: wgpu::Texture,
     pub depth_view: wgpu::TextureView,
@@ -675,9 +680,8 @@ impl GameState {
             vfx: vfx_defs,
         } = load_project_scene(&project_root, scene_file)?;
 
-        // ── 物理 ──
-        let mut physics = PhysicsWorld::new();
-        let physics_scene_id = physics.create_scene(PhyVec3::new(0.0, -9.81, 0.0));
+        // ── 物理（独立线程）──
+        let physics = PhysicsService::spawn([0.0, -9.81, 0.0]);
 
         // ── 摄像机 ──
         let camera = GameCamera::new(size.width as f32 / size.height.max(1) as f32);
@@ -764,7 +768,6 @@ impl GameState {
             scene,
             base_materials,
             physics,
-            physics_scene_id,
             camera,
             depth_texture,
             depth_view,
@@ -843,9 +846,10 @@ impl GameState {
     }
 
     pub fn update(&mut self, dt: f32) {
-        if let Some(scene) = self.physics.scene_mut(self.physics_scene_id) {
-            scene.step(dt);
-        }
+        // 物理在独立线程：每个逻辑 tick 提交一次 step 请求（本路径没有物理命令）。
+        let physics = self.physics.client();
+        physics.request_step(dt);
+        physics.commit_tick();
         // 事件组件：评估 → 消费触发事件（调试日志）→ flush 事件总线
         self.scene.evaluate_event_components();
         for (entity_id, response) in self.scene.drain_triggered_events() {
@@ -994,9 +998,8 @@ impl GameState {
                     .as_ref()
                     .map(|def| TerrainRuntime::new(&self.device, self.config.format, def));
                 self.vfx = VfxRuntime::new(&self.device, self.config.format, &loaded.vfx);
-                // 物理世界跟随新场景重建（相机/窗口状态不动）。
-                self.physics = PhysicsWorld::new();
-                self.physics_scene_id = self.physics.create_scene(PhyVec3::new(0.0, -9.81, 0.0));
+                // 物理线程 / 世界跟随新场景重建（相机/窗口状态不动）。
+                self.physics = PhysicsService::spawn([0.0, -9.81, 0.0]);
                 self.renderer.clear_resource_cache();
                 log::info!(
                     "[hot-reload] 场景已重载：{} 个对象，{} 个节点（相机状态保留）",

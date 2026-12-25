@@ -4,22 +4,20 @@
 //! 不包含任何游戏特定逻辑。具体游戏通过 Python 脚本调用这些 API 实现。
 
 use std::f32::consts::PI;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use cgmath::{Point3, Quaternion, Vector3};
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
-use slotmap::Key;
 
 use avatar::{SceneNode, Transform};
 use camera::{Camera, CameraMode};
 use input::{InputState, KeyCode};
-use physics::handles::{BodyHandle, SceneId};
 use physics::math::{Iso3, Quat, Vec3};
-use physics::scene::PhysicsScene;
 use physics::shapes::ShapeDesc;
 use physics::world::{BodyDesc, BodyKind};
+use physics::worker::{BodyId, PhysicsClient, PhysicsCommand};
 use render::{AlphaMode, Light, Material, MeshFlags, ModelMesh, Vertex};
 use scene::Scene;
 
@@ -77,34 +75,18 @@ pub fn get_lights() -> (Vec<Light>, [f32; 3]) {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// BodyHandle <-> u64 编解码
-// ═══════════════════════════════════════════════════════════════════════════
-
-fn encode_body_handle(h: BodyHandle) -> u64 {
-    let scene_ffi = h.scene().data().as_ffi();
-    let (idx, generation) = h.raw().into_raw_parts();
-    ((scene_ffi as u64) << 48) | ((idx as u64) << 16) | (generation as u64)
-}
-
-fn decode_body_handle(v: u64) -> BodyHandle {
-    let scene_ffi = (v >> 48) as u32;
-    let idx = ((v >> 16) & 0xFFFF_FFFF) as u32;
-    let generation = (v & 0xFFFF) as u32;
-    let scene_id = SceneId::from(slotmap::KeyData::from_ffi(scene_ffi as u64));
-    let raw = rapier3d::prelude::RigidBodyHandle::from_raw_parts(idx, generation);
-    BodyHandle::new(scene_id, raw)
-}
-
-// ═══════════════════════════════════════════════════════════════════════════
 // EngineBridge — 帧局部桥接对象
 // ═══════════════════════════════════════════════════════════════════════════
 
-/// 每帧由 Rust 主循环创建，持有引擎子系统的裸指针。
-/// 仅在帧回调期间有效，帧结束后指针失效。
+/// 每帧由 Rust 主循环创建。
+///
+/// Scene / Input / Camera 仍由主循环直接持有（裸指针仅在本帧回调期间有效）；
+/// 物理侧已拆到独立线程：这里只持有 [`PhysicsClient`]（Arc 代理），Python 的
+/// 物理调用全部变成入队命令 / 读最近快照，不再直接接触 `PhysicsScene`。
 #[pyclass]
 pub struct EngineBridge {
     scene: *mut Scene,
-    physics: *mut PhysicsScene,
+    physics: Arc<PhysicsClient>,
     input: *const InputState,
     camera: *mut Camera,
 }
@@ -117,7 +99,7 @@ impl EngineBridge {
     /// 创建帧局部桥接对象。指针仅在帧回调期间有效。
     pub fn new(
         scene: *mut Scene,
-        physics: *mut PhysicsScene,
+        physics: Arc<PhysicsClient>,
         input: *const InputState,
         camera: *mut Camera,
     ) -> Self {
@@ -126,9 +108,6 @@ impl EngineBridge {
 
     unsafe fn scene(&self) -> &mut Scene {
         unsafe { &mut *self.scene }
-    }
-    unsafe fn physics(&self) -> &mut PhysicsScene {
-        unsafe { &mut *self.physics }
     }
     unsafe fn input(&self) -> &InputState {
         unsafe { &*self.input }
@@ -371,7 +350,10 @@ impl EngineBridge {
 
     // ── 物理 ──────────────────────────────────────────────
 
-    /// 创建刚体，返回 (body_handle_u64, collider_handle_u64)。
+    /// 创建刚体，返回逻辑侧 [`BodyId`] 的 u64 值（第二个返回值保留为 0）。
+    ///
+    /// 刚体在物理线程处理下一批命令时才真正创建；对该 id 的查询在更晚的
+    /// 快照里才可见（至多一 tick 延迟）。
     fn physics_add_body(
         &self,
         kind: &str,
@@ -410,88 +392,85 @@ impl EngineBridge {
             _ => return Err(PyRuntimeError::new_err(format!("Unknown shape: {shape_type}"))),
         };
 
-        let (bh, ch) = unsafe {
-            self.physics()
-                .add_body(desc, shape)
-                .map_err(|e| PyRuntimeError::new_err(e))?
-        };
-        Ok((encode_body_handle(bh), 0u64))
+        let id = self.physics.alloc_body_id();
+        self.physics.push(PhysicsCommand::AddBody { id, desc, shape });
+        Ok((id.raw(), 0u64))
     }
 
     fn physics_remove_body(&self, handle: u64) {
-        let bh = decode_body_handle(handle);
-        unsafe { self.physics().remove_body(bh); };
+        self.physics
+            .push(PhysicsCommand::RemoveBody { id: BodyId(handle) });
     }
 
     fn physics_apply_impulse(&self, handle: u64, ix: f32, iy: f32, iz: f32) {
-        let bh = decode_body_handle(handle);
-        unsafe {
-            self.physics()
-                .apply_impulse(bh, Vec3::new(ix, iy, iz), true);
-        };
+        self.physics.push(PhysicsCommand::ApplyImpulse {
+            id: BodyId(handle),
+            impulse: [ix, iy, iz],
+            wake_up: true,
+        });
     }
 
+    /// 读最近一份物理快照中的位置（不是实时值）。
     fn physics_get_position(&self, handle: u64) -> (f32, f32, f32) {
-        let bh = decode_body_handle(handle);
-        unsafe {
-            self.physics()
-                .body_isometry(bh)
-                .map(|iso| {
-                    (iso.translation.x as f32, iso.translation.y as f32, iso.translation.z as f32)
-                })
-                .unwrap_or((0.0, 0.0, 0.0))
-        }
+        self.physics
+            .body_state(BodyId(handle))
+            .map(|state| {
+                (
+                    state.translation[0],
+                    state.translation[1],
+                    state.translation[2],
+                )
+            })
+            .unwrap_or((0.0, 0.0, 0.0))
     }
 
     fn physics_set_translation(&self, handle: u64, x: f32, y: f32, z: f32) {
-        let bh = decode_body_handle(handle);
-        unsafe {
-            self.physics()
-                .set_translation(bh, Vec3::new(x, y, z), true);
-        };
+        self.physics.push(PhysicsCommand::SetTranslation {
+            id: BodyId(handle),
+            translation: [x, y, z],
+            wake_up: true,
+        });
     }
 
     fn physics_set_linvel(&self, handle: u64, vx: f32, vy: f32, vz: f32) {
-        let bh = decode_body_handle(handle);
-        unsafe {
-            self.physics()
-                .set_linvel(bh, Vec3::new(vx, vy, vz), true);
-        };
+        self.physics.push(PhysicsCommand::SetLinVel {
+            id: BodyId(handle),
+            velocity: [vx, vy, vz],
+            wake_up: true,
+        });
     }
 
     fn physics_get_linvel(&self, handle: u64) -> (f32, f32, f32) {
-        let bh = decode_body_handle(handle);
-        unsafe {
-            self.physics()
-                .body_linvel(bh)
-                .map(|v| (v.x as f32, v.y as f32, v.z as f32))
-                .unwrap_or((0.0, 0.0, 0.0))
-        }
+        self.physics
+            .body_state(BodyId(handle))
+            .map(|state| {
+                (
+                    state.linear_velocity[0],
+                    state.linear_velocity[1],
+                    state.linear_velocity[2],
+                )
+            })
+            .unwrap_or((0.0, 0.0, 0.0))
     }
 
+    /// 请求本逻辑 tick 结束时让物理线程执行一次 `step(dt)`。
+    ///
+    /// 不再是同步步进：本次 update 里随后的位置查询读到的仍是上一份快照。
     fn physics_step(&self, dt: f32) {
-        unsafe { self.physics().step(dt) };
+        self.physics.request_step(dt);
     }
 
     /// 从胶囊体底部向下射线检测地面。
+    ///
+    /// 探测请求发给物理线程，返回值是**上一次**探测的结果（首帧为 false）。
     fn physics_check_ground(&self, body_handle: u64, half_height: f32, radius: f32) -> bool {
-        let bh = decode_body_handle(body_handle);
-        unsafe {
-            let ps = self.physics();
-            let Some(iso) = ps.body_isometry(bh) else {
-                return false;
-            };
-            let origin = Vec3::new(
-                iso.translation.x,
-                iso.translation.y - half_height - radius - 0.02,
-                iso.translation.z,
-            );
-            let dir = Vec3::new(0.0, -1.0, 0.0);
-            match ps.cast_ray_excluding(origin, dir, 0.3, true, bh) {
-                Some(hit) => hit.normal.1 > 0.5,
-                None => false,
-            }
-        }
+        let id = BodyId(body_handle);
+        self.physics.push(PhysicsCommand::ProbeGround {
+            id,
+            half_height,
+            radius,
+        });
+        self.physics.grounded(id)
     }
 
     // ── 玩家创建辅助 ──────────────────────────────────────
@@ -513,11 +492,8 @@ impl EngineBridge {
         };
         let shape = ShapeDesc::Capsule { half_height, radius };
 
-        let (bh, _ch) = unsafe {
-            self.physics()
-                .add_body(desc, shape)
-                .map_err(|e| PyRuntimeError::new_err(e))?
-        };
+        let id = self.physics.alloc_body_id();
+        self.physics.push(PhysicsCommand::AddBody { id, desc, shape });
 
         let node_idx = unsafe { self.scene().nodes.len() };
         let transform = Transform {
@@ -529,7 +505,7 @@ impl EngineBridge {
         node.id = node_idx;
         unsafe { self.scene().nodes.push(node) };
 
-        Ok((encode_body_handle(bh), node_idx))
+        Ok((id.raw(), node_idx))
     }
 
     // ── 网格构建 ──────────────────────────────────────────
@@ -628,11 +604,11 @@ impl EngineBridge {
 
     // ── 物理配置 ──────────────────────────────────────────
 
-    /// 设置物理场景重力。
+    /// 设置物理场景重力（入队命令，下一批生效）。
     fn physics_set_gravity(&self, x: f32, y: f32, z: f32) {
-        unsafe {
-            self.physics().set_gravity(Vec3::new(x, y, z));
-        }
+        self.physics.push(PhysicsCommand::SetGravity {
+            gravity: [x, y, z],
+        });
     }
 
     // ── 摄像机增强 ──────────────────────────────────────────

@@ -8,6 +8,7 @@ pub mod joints;
 pub mod math;
 pub mod scene;
 pub mod shapes;
+pub mod worker;
 pub mod world;
 
 pub use handles::{BodyHandle, ColliderHandle, SceneId};
@@ -16,6 +17,9 @@ pub use math::{Iso3, Quat, Vec3};
 pub use scene::{CollisionEvent, ContactForceEvent, PhysicsScene, RayHit};
 pub use shapes::ShapeDesc;
 pub use world::{BodyDesc, BodyKind, PhysicsWorld};
+pub use worker::{
+    BodyId, BodyState, PhysicsBatch, PhysicsClient, PhysicsCommand, PhysicsService, PhysicsView,
+};
 
 #[cfg(feature = "scene-builder")]
 pub mod scene_builder;
