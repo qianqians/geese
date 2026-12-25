@@ -69,11 +69,11 @@ impl SceneDoc {
         let text = fs::read_to_string(&path)
             .map_err(|e| format!("读取 {} 失败：{e}", path.display()))?;
         Ok(Self {
-            text,
+            text: text.clone(),
             path: Some(path),
             attempted: String::new(),
             changed_at: None,
-            saved_text: String::new(),
+            saved_text: text,
             force: true,
         })
     }
@@ -453,6 +453,24 @@ mod tests {
         let attempt = doc.take_attempt();
         assert_eq!(attempt, doc.text);
         assert!(!doc.due(now + APPLY_DEBOUNCE * 4), "同一份文本不重复应用");
+    }
+
+    #[test]
+    fn open_marks_clean_and_reverting_text_clears_dirty() {
+        let dir = tmp_dir("open-dirty");
+        let path = dir.join("a.scene.json");
+        let text = pretty(&manifest_to_value(&SceneManifest::empty("t")));
+        fs::write(&path, &text).unwrap();
+
+        let mut doc = SceneDoc::open(path).unwrap();
+        assert!(!doc.is_dirty(), "刚打开、未修改的场景应显示已保存");
+
+        doc.set_text(text.replace("\"t\"", "\"u\""), Instant::now());
+        assert!(doc.is_dirty());
+
+        doc.set_text(text, Instant::now());
+        assert!(!doc.is_dirty(), "文本改回与磁盘一致后应恢复已保存");
+        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

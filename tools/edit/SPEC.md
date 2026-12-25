@@ -89,7 +89,12 @@ references: [render-gpu-cache]
 用法 `scene --workdir <工作目录>`（包 `edit-scene`），记录键 `scene`，记录的是上次编辑的场景文件。三栏：左可选模型、中场景预览、右场景 JSON。
 
 - **输入**：左栏递归扫 `<工作目录>/assets/models` 的 `.gltf`/`.glb`（跳过隐藏目录与符号链接、深度上限 8，按子目录分组）；场景文件从记录/本工作目录下的 `assets/scenes` 选，`新建` 从 `SceneManifest::empty` 开一个无路径的文档。
-- **层级大纲**（左栏第一列）：从当前 JSON 文本构建 `models`/`objects`/`prefab_instances` 树——`parent` 字段引用另一条目的 `id`（`ModelRef.parent`、`SceneObjectDef.{id,parent}` 都是清单可选字段；旧文件对象无 id 时显示 `#下标`）。支持搜索过滤（命中项保留祖先）、点击选中（与视口/Inspector 共用选中状态）、`+cube/sphere/cylinder/plane` 新增（选中 model/object 时挂到它下面，缺 id 先自动补）、复制（`<id>_copy` 去重）、删除（清理指向被删条目的 `parent`）、ComboBox 改父级（校验父级存在、不自引用、不成环）。所有改动走 JSON 文本真源并自动应用/保存。预览里用黄色方框标出选中条目的本地平移位置。
+- **层级大纲**（左栏第一列）：从当前 JSON 文本构建 `models`/`objects`/`prefab_instances` 树——`parent` 字段引用另一条目的 `id`（`ModelRef.parent`、`SceneObjectDef.{id,parent}` 都是清单可选字段；旧文件对象无 id 时显示 `#下标`）。支持搜索过滤（命中项保留祖先）、点击选中（与视口/Inspector 共用选中状态）、`+cube/sphere/cylinder/plane` 新增（选中 model/object 时挂到它下面，缺 id 先自动补）、复制（`<id>_copy` 去重）、删除（清理指向被删条目的 `parent`）、ComboBox 改父级（校验父级存在、不自引用、不成环）。所有改动走 JSON 文本真源并自动应用/保存。预览里用黄色方框标出选中条目的世界位置（含父级层级变换）。
+- **视口交互**：单击（未拖拽相机）用相机射线拾取运行时 `SceneObject` 的 AABB，命中映射回清单条目——程序化物体按 `manifest.objects` 顺序，模型按根对象（`entity_type == "model"` 且节点无父级）出现顺序；Shift/Ctrl/Command 点击切换多选，点空白清空。选中项叠画蓝色 AABB 线框。左键拖拽旋转轨道相机、中键平移、滚轮缩放；Gizmo 拖拽期间相机不跟随旋转。
+- **Transform Gizmo**：主选中条目上画世界轴手柄，工具栏/快捷键切换模式与坐标系——`W` 移动（轴线段+圆头）、`E` 旋转（三环）、`R` 缩放（轴线段+方块）；`X` 切换世界/本地轴（本地轴取条目世界矩阵列方向归一化）；工具栏「吸附」开关让平移按 0.25、旋转按 15°、缩放按 0.1 步进。平移同时移动多选条目（通过 `local_translation_for_world` 换算本地平移保留父级世界增量），旋转/缩放只作用于主选中。拖拽期间每帧从开始快照重算并只改文本不重建，松手才 `request_apply` 触发场景重建。`F` 聚焦主选中（轨道焦点移到条目世界位置），`Delete`/`Backspace` 删除选中并自动压快照。
+- **撤销/重做**：基于场景 JSON 文本快照（上限 100 步），层级新增/复制/删除/改父级、Gizmo 拖拽与 Inspector 修改前压栈；`Ctrl+Z` 撤销、`Ctrl+Shift+Z`/`Ctrl+Y` 重做，工具栏也有「撤销」「重做」。文本输入框聚焦时不拦截快捷键。
+- **Inspector 表单**（右侧场景 JSON 上方的可调高度面板）：编辑主选中条目——`id` 与父级 ComboBox（Prefab 不支持父级）；位置/旋转/缩放三轴 DragValue；物件额外有类型（plane/cube/sphere/cylinder）、颜色拾色器、tag；模型可改 path；Prefab 可改 prefab_uuid；只读显示脚本数量。逻辑在 `inspector.rs`：`read_entry` 读出字段，`apply_edit` 只写 `before` → `after` 变化的字段，id 改名会同步改写所有子条目的 `parent` 并校验唯一/非空/被引用不能清空，父级改动复用 `hierarchy::set_parent` 校验成环。Inspector 修改走 400ms 防抖重建（拖动数值不会每帧重建），按 700ms 合并一次撤销快照；多选时只编辑主选中项。
+- **脏状态**：`SceneDoc` 记录最近一次成功写入磁盘的文本（`open` 时即等于文件内容，不再把刚打开的文件误判为未保存）；工具栏 `● 未保存` 与自动保存都按 `text != saved_text` 判断，撤销回磁盘文本时会恢复「已保存」。
 - **场景层级加载**：`crates/scene` 的 loader 在所有节点建好后按 `id` 解析 `parent`（跳过缺失父级/自引用/成环），把子根节点挂到父节点 `children` 上，再由 `update_world_transforms` 传播世界变换。
 - **预览**：`scene::load_scene_from_manifest(..., database = None)` → `Scene::render_queue(&renderer, None)`，与运行时的加载路径一致；环境光/方向光取自 manifest 的 `environment`，空光照时给一盏默认方向光。相机是轨道相机，取景用**各对象 aabb 的并集**（`Scene::bounds` 在空场景/微小场景下是 ± 100 默认盒或含模型导入的畸形边界，会给出离谱距离），距离下限 2.5。
 - **拖入模型**：从左侧按住拖到中间，落点 = 光标射线与 `y = 0` 平面的交点（接近水平时截断在 1000 单位）；松手往 `models` 末尾追加 `{id, path, transform.translation}`——`id` 由文件名净化后去重，`path` 相对场景文件目录（无法相对化时写绝对路径），`translation` 保留两位小数。写入方式是「解析 → 改值 → 2 空格 pretty → 整段替换」，因此光标位置会丢；当前文本解析失败时**拒绝拖入**并提示先修 JSON。落点写完后相机焦点挪到该点。
@@ -128,6 +133,7 @@ references: [render-gpu-cache]
 
 ## 已知限制
 
+- 场景编辑器视口拾取只做 AABB 求交（不做三角形级精确拾取、不穿透被遮挡的最近命中之外的筛选）；多选旋转/缩放与 Inspector 只作用于主选中；Gizmo 尺寸按相机距离线性缩放，未做屏幕空间恒定像素补偿；层级拖拽（DnD 改父级）未实现，目前用下拉框。Inspector 只覆盖条目基础字段与变换；script / physics / navmesh / events 等组件仍在右侧 JSON 里编辑，Inspector 对 id 的非法中间输入（如清空必填 id/改重名）会报错并回退到 JSON 原值。
 - `render::MAX_JOINTS = 32`：单个蒙皮超过 32 个关节时，多出的关节被静默丢弃、网格扭曲。`animation-preview` 因此在状态栏常驻 `关节 N / 32` 并对超限标黄——让人能区分「模型/引擎上限」与「工具坏了」。修上限属于渲染器层的另一个任务。
 - **蒙皮阴影已支持**：WESL 变体系统把阴影作为单独变体（`ShaderVariant::for_shadow`：蒙皮网格置 `skin` + `shadow`，其余走 base），`shadow_pass.rs` 按 `(variant, vertex_layout)` 选择 pipeline，蒙皮网格投出的阴影跟随真实动画姿势。旧实现「`shadow_depth.wgsl` 不处理 skin、阴影停在绑定姿势」的限制已解除。
 - 预览工具按目录独立构建，没有共享的构建脚本或 CI 目标；没有 glTF 测试资源，蒙皮效果靠本地实跑验证。

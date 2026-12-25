@@ -9,6 +9,7 @@
 mod app;
 mod doc;
 mod hierarchy;
+mod inspector;
 mod models;
 mod pick;
 
@@ -322,7 +323,7 @@ impl EditorState {
         // 正在从左栏拖模型时左键属于「拖放」，不转相机。
         let dragging = egui::DragAndDrop::has_any_payload(&self.egui_ctx);
 
-        if primary && !dragging {
+        if primary && !dragging && !self.app.gizmo_dragging() {
             self.app.orbit(delta.x, delta.y);
         }
         if middle {

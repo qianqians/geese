@@ -83,6 +83,49 @@ pub fn ground_point(
     intersect_y0(origin, direction)
 }
 
+/// 视口像素坐标 → 世界空间射线 `(origin, direction)`。
+pub fn screen_ray(
+    screen: [f32; 2],
+    viewport: [f32; 2],
+    view_projection: &Matrix4<f32>,
+) -> Option<([f32; 3], [f32; 3])> {
+    let ndc = ndc_from_screen(screen, viewport)?;
+    Some(ray_from_ndc(ndc, view_projection))
+}
+
+/// 射线与轴对齐包围盒求交（slab 法）；返回进入命中距离 `t >= 0`。
+pub fn ray_aabb(
+    origin: [f32; 3],
+    direction: [f32; 3],
+    min: [f32; 3],
+    max: [f32; 3],
+) -> Option<f32> {
+    let mut t_min = 0.0f32;
+    let mut t_max = f32::INFINITY;
+    for axis in 0..3 {
+        let d = direction[axis];
+        let o = origin[axis];
+        if d.abs() < 1e-7 {
+            if o < min[axis] || o > max[axis] {
+                return None;
+            }
+            continue;
+        }
+        let inv = 1.0 / d;
+        let mut t1 = (min[axis] - o) * inv;
+        let mut t2 = (max[axis] - o) * inv;
+        if t1 > t2 {
+            std::mem::swap(&mut t1, &mut t2);
+        }
+        t_min = t_min.max(t1);
+        t_max = t_max.min(t2);
+        if t_min > t_max {
+            return None;
+        }
+    }
+    Some(t_min)
+}
+
 /// 世界空间点 → 视口像素坐标；点在相机后方时返回 `None`。
 pub fn project_to_screen(
     point: [f32; 3],
@@ -190,5 +233,36 @@ mod tests {
             eye.z * 2.0 + 0.5,
         ];
         assert!(project_to_screen(back, [1280.0, 720.0], &vp).is_none());
+    }
+
+    #[test]
+    fn ray_aabb_hits_and_misses() {
+        let min = [-1.0, -1.0, -1.0];
+        let max = [1.0, 1.0, 1.0];
+        // 从 -z 射向原点
+        let t = ray_aabb([0.0, 0.0, -5.0], [0.0, 0.0, 1.0], min, max).unwrap();
+        assert!((t - 4.0).abs() < 1e-5);
+        // 偏出盒子
+        assert!(ray_aabb([2.0, 0.0, -5.0], [0.0, 0.0, 1.0], min, max).is_none());
+        // 朝反方向
+        assert!(ray_aabb([0.0, 0.0, -5.0], [0.0, 0.0, -1.0], min, max).is_none());
+        // 射线从盒内出发
+        let t = ray_aabb([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], min, max).unwrap();
+        assert!(t.abs() < 1e-6);
+    }
+
+    #[test]
+    fn screen_ray_through_projected_point_hits_it() {
+        let camera = orbit_camera();
+        let vp = camera.view_projection_matrix();
+        let viewport = [1280.0, 720.0];
+        let target = [0.5, 0.0, -0.5];
+        let screen = project_to_screen(target, viewport, &vp).unwrap();
+        let (origin, direction) = screen_ray(screen, viewport, &vp).unwrap();
+        // 射线上应经过目标点附近（投影/反投影闭环）
+        let to_target = [target[0] - origin[0], target[1] - origin[1], target[2] - origin[2]];
+        let dist = (to_target[0] * to_target[0] + to_target[1] * to_target[1] + to_target[2] * to_target[2]).sqrt();
+        let dot = (to_target[0] * direction[0] + to_target[1] * direction[1] + to_target[2] * direction[2]) / dist;
+        assert!(dot > 0.999, "射线应指向目标点：dot={dot}");
     }
 }

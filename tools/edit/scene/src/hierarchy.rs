@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use cgmath::{Euler, Matrix4, Point3, Quaternion, Rad, Rotation3, SquareMatrix, Transform, Vector3};
 use serde_json::{Map, Value};
 
 use crate::doc::{self, DocError};
@@ -595,6 +596,262 @@ pub fn entry_translation(root: &Value, kind: EntryKind, index: usize) -> Option<
     ])
 }
 
+// ---------------------------------------------------------------------------
+// 变换（层级世界矩阵 / 本地平移换算）
+// ---------------------------------------------------------------------------
+
+/// 条目本地变换（旋转用欧拉角度数，与场景清单一致）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EntryTransform {
+    pub translation: [f32; 3],
+    pub rotation_deg: [f32; 3],
+    pub scale: [f32; 3],
+}
+
+impl Default for EntryTransform {
+    fn default() -> Self {
+        Self {
+            translation: [0.0; 3],
+            rotation_deg: [0.0; 3],
+            scale: [1.0; 3],
+        }
+    }
+}
+
+fn parse_vec3(value: Option<&Value>, default: [f32; 3]) -> Option<[f32; 3]> {
+    match value {
+        None => Some(default),
+        Some(value) => {
+            let array = value.as_array()?;
+            if array.len() < 3 {
+                return None;
+            }
+            Some([
+                array[0].as_f64()? as f32,
+                array[1].as_f64()? as f32,
+                array[2].as_f64()? as f32,
+            ])
+        }
+    }
+}
+
+/// 读取条目的本地变换（物件读 `position`/`rotation_euler`/`scale`；模型/Prefab 读 `transform.*`）。
+pub fn entry_local_transform(
+    root: &Value,
+    kind: EntryKind,
+    index: usize,
+) -> Option<EntryTransform> {
+    let value = entry_array(root, kind.array_key()).get(index)?;
+    match kind {
+        EntryKind::Object => Some(EntryTransform {
+            translation: parse_vec3(value.get("position"), [0.0; 3])?,
+            rotation_deg: parse_vec3(value.get("rotation_euler"), [0.0; 3])?,
+            scale: parse_vec3(value.get("scale"), [1.0; 3])?,
+        }),
+        EntryKind::Model | EntryKind::Prefab => {
+            let transform = value.get("transform");
+            Some(EntryTransform {
+                translation: parse_vec3(
+                    transform.and_then(|t| t.get("translation")),
+                    [0.0; 3],
+                )?,
+                rotation_deg: parse_vec3(
+                    transform.and_then(|t| t.get("rotation")),
+                    [0.0; 3],
+                )?,
+                scale: parse_vec3(transform.and_then(|t| t.get("scale")), [1.0; 3])?,
+            })
+        }
+    }
+}
+
+/// 构造条目的本地矩阵（与 loader 的约定一致：T * R * S；对象旋转走 cgmath Euler）。
+fn local_matrix(kind: EntryKind, tf: &EntryTransform) -> Matrix4<f32> {
+    let translation = Matrix4::from_translation(Vector3::new(
+        tf.translation[0],
+        tf.translation[1],
+        tf.translation[2],
+    ));
+    let rotation: Quaternion<f32> = match kind {
+        EntryKind::Object => Euler::new(
+            Rad(tf.rotation_deg[0].to_radians()),
+            Rad(tf.rotation_deg[1].to_radians()),
+            Rad(tf.rotation_deg[2].to_radians()),
+        )
+        .into(),
+        EntryKind::Model | EntryKind::Prefab => {
+            Quaternion::from_angle_y(Rad(tf.rotation_deg[1].to_radians()))
+                * Quaternion::from_angle_x(Rad(tf.rotation_deg[0].to_radians()))
+                * Quaternion::from_angle_z(Rad(tf.rotation_deg[2].to_radians()))
+        }
+    };
+    let scale = Matrix4::from_nonuniform_scale(tf.scale[0], tf.scale[1], tf.scale[2]);
+    translation * Matrix4::from(rotation) * scale
+}
+
+/// 按 id 找条目（models 优先于 objects）。
+pub fn find_entry_by_id(root: &Value, id: &str) -> Option<(EntryKind, usize)> {
+    for kind in [EntryKind::Model, EntryKind::Object] {
+        for (index, value) in entry_array(root, kind.array_key()).iter().enumerate() {
+            if entry_id(kind, value).as_deref() == Some(id) {
+                return Some((kind, index));
+            }
+        }
+    }
+    None
+}
+
+fn world_matrix_inner(
+    root: &Value,
+    kind: EntryKind,
+    index: usize,
+    depth: usize,
+    visited: &mut HashSet<(EntryKind, usize)>,
+) -> Option<Matrix4<f32>> {
+    if depth > 64 || !visited.insert((kind, index)) {
+        return None;
+    }
+    let tf = entry_local_transform(root, kind, index)?;
+    let local = local_matrix(kind, &tf);
+    let parent = entry_array(root, kind.array_key())
+        .get(index)
+        .and_then(|value| str_field(value, "parent"))
+        .and_then(|parent_id| find_entry_by_id(root, parent_id));
+    match parent {
+        Some((parent_kind, parent_index)) if (parent_kind, parent_index) != (kind, index) => {
+            match world_matrix_inner(root, parent_kind, parent_index, depth + 1, visited) {
+                Some(parent_world) => Some(parent_world * local),
+                None => Some(local),
+            }
+        }
+        _ => Some(local),
+    }
+}
+
+/// 条目在世界空间的变换矩阵（沿 parent 链累乘；成环/缺失父级时退化为本地矩阵）。
+pub fn world_matrix(root: &Value, kind: EntryKind, index: usize) -> Option<Matrix4<f32>> {
+    let mut visited = HashSet::new();
+    world_matrix_inner(root, kind, index, 0, &mut visited)
+}
+
+/// 条目原点的世界坐标。
+pub fn entry_world_translation(root: &Value, kind: EntryKind, index: usize) -> Option<[f32; 3]> {
+    let matrix = world_matrix(root, kind, index)?;
+    let position = matrix.transform_point(Point3::new(0.0, 0.0, 0.0));
+    Some([position.x, position.y, position.z])
+}
+
+/// 把世界坐标换算成条目的本地平移（考虑父级世界变换；根节点原样返回）。
+pub fn local_translation_for_world(
+    root: &Value,
+    kind: EntryKind,
+    index: usize,
+    world: [f32; 3],
+) -> Option<[f32; 3]> {
+    let parent_id = entry_array(root, kind.array_key())
+        .get(index)
+        .and_then(|value| str_field(value, "parent"));
+    let point = Point3::new(world[0], world[1], world[2]);
+    let local_point = match parent_id.and_then(|id| find_entry_by_id(root, id)) {
+        Some((parent_kind, parent_index)) => {
+            let parent_matrix = world_matrix(root, parent_kind, parent_index)?;
+            let inverse = parent_matrix.invert()?;
+            inverse.transform_point(point)
+        }
+        None => point,
+    };
+    Some([local_point.x, local_point.y, local_point.z])
+}
+
+fn round4(value: f32) -> f64 {
+    let rounded = (value as f64 * 10_000.0).round() / 10_000.0;
+    if rounded == 0.0 { 0.0 } else { rounded }
+}
+
+fn vec3_value(values: [f32; 3]) -> Value {
+    Value::Array(values.iter().map(|v| Value::from(round4(*v))).collect())
+}
+
+/// 写回条目的本地变换（规范化 pretty 文本）。
+pub fn set_local_transform(
+    text: &str,
+    kind: EntryKind,
+    index: usize,
+    transform: &EntryTransform,
+) -> Result<String, DocError> {
+    let mut root = parse_root(text)?;
+    let entries = entries_mut(&mut root, kind)?;
+    let map = entries
+        .get_mut(index)
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| DocError {
+            message: format!("{} 下标 {index} 不存在", kind.label_prefix()),
+            line: None,
+        })?;
+    match kind {
+        EntryKind::Object => {
+            map.insert("position".to_string(), vec3_value(transform.translation));
+            map.insert(
+                "rotation_euler".to_string(),
+                vec3_value(transform.rotation_deg),
+            );
+            map.insert("scale".to_string(), vec3_value(transform.scale));
+        }
+        EntryKind::Model | EntryKind::Prefab => {
+            let transform_value = map
+                .entry("transform".to_string())
+                .or_insert_with(|| Value::Object(Map::new()));
+            let transform_map = transform_value.as_object_mut().ok_or_else(|| DocError {
+                message: "`transform` 必须是对象".to_string(),
+                line: None,
+            })?;
+            transform_map.insert("translation".to_string(), vec3_value(transform.translation));
+            transform_map.insert("rotation".to_string(), vec3_value(transform.rotation_deg));
+            transform_map.insert("scale".to_string(), vec3_value(transform.scale));
+        }
+    }
+    Ok(doc::pretty(&root))
+}
+
+/// 通用条目编辑：解析 → 对目标条目的 JSON 对象执行 `edit` → pretty 写回。
+pub fn edit_entry(
+    text: &str,
+    kind: EntryKind,
+    index: usize,
+    edit: impl FnOnce(&mut Map<String, Value>),
+) -> Result<String, DocError> {
+    let mut root = parse_root(text)?;
+    let entries = entries_mut(&mut root, kind)?;
+    let map = entries
+        .get_mut(index)
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| DocError {
+            message: format!("{} 下标 {index} 不存在", kind.label_prefix()),
+            line: None,
+        })?;
+    edit(map);
+    Ok(doc::pretty(&root))
+}
+
+/// 通用文档编辑：解析 → 对顶层对象执行 `edit` → pretty 写回。
+pub fn edit_document(
+    text: &str,
+    edit: impl FnOnce(&mut Map<String, Value>),
+) -> Result<String, DocError> {
+    let mut root = parse_root(text)?;
+    let map = root.as_object_mut().ok_or_else(|| DocError {
+        message: "场景 JSON 的顶层必须是对象".to_string(),
+        line: None,
+    })?;
+    edit(map);
+    Ok(doc::pretty(&root))
+}
+
+/// 读取条目的 JSON 对象引用（只读）。
+pub fn entry_value(root: &Value, kind: EntryKind, index: usize) -> Option<&Value> {
+    entry_array(root, kind.array_key()).get(index)
+}
+
 /// 详情摘要（给状态栏/测试用）：条目的 `parent` 原样返回 None / Some。
 pub fn parent_of(root: &Value, kind: EntryKind, index: usize) -> Option<String> {
     entry_array(root, kind.array_key())
@@ -746,5 +1003,59 @@ mod tests {
         });
         let rows = build_rows(&root);
         assert_eq!(rows.len(), 2);
+    }
+
+    #[test]
+    fn world_matrix_composes_parent_translation_and_local_transform_roundtrip() {
+        let root = sample();
+        let car = world_matrix(&root, EntryKind::Model, 0).unwrap();
+        let car_pos = car.transform_point(Point3::new(0.0, 0.0, 0.0));
+        assert!((car_pos.x).abs() < 1e-6);
+
+        let mut text = doc::pretty(&root);
+        let tf = EntryTransform {
+            translation: [2.0, 0.0, 0.0],
+            rotation_deg: [0.0, 90.0, 0.0],
+            scale: [1.0, 1.0, 1.0],
+        };
+        text = set_local_transform(&text, EntryKind::Model, 0, &tf).unwrap();
+        let updated: Value = serde_json::from_str(&text).unwrap();
+        let car_world = world_matrix(&updated, EntryKind::Model, 0).unwrap();
+        let car_pos = car_world.transform_point(Point3::new(0.0, 0.0, 0.0));
+        assert!((car_pos.x - 2.0).abs() < 1e-3);
+        let read_back = entry_local_transform(&updated, EntryKind::Model, 0).unwrap();
+        assert!((read_back.translation[0] - 2.0).abs() < 1e-4);
+        assert!((read_back.rotation_deg[1] - 90.0).abs() < 1e-4);
+
+        let child = EntryTransform {
+            translation: [0.0, 1.0, 0.0],
+            ..EntryTransform::default()
+        };
+        let text = set_local_transform(&text, EntryKind::Model, 1, &child).unwrap();
+        let updated: Value = serde_json::from_str(&text).unwrap();
+        let wheel_world = entry_world_translation(&updated, EntryKind::Model, 1).unwrap();
+        assert!((wheel_world[0] - 2.0).abs() < 1e-3, "world={wheel_world:?}");
+        let back = local_translation_for_world(&updated, EntryKind::Model, 1, wheel_world).unwrap();
+        assert!(
+            (back[0]).abs() < 1e-3 && (back[1] - 1.0).abs() < 1e-3 && back[2].abs() < 1e-3,
+            "back={back:?}"
+        );
+    }
+
+    #[test]
+    fn edit_entry_and_document_patch_json() {
+        let text = doc::pretty(&sample());
+        let edited = edit_entry(&text, EntryKind::Object, 0, |map| {
+            map.insert("tag".to_string(), Value::String("hero".to_string()));
+        })
+        .unwrap();
+        let value: Value = serde_json::from_str(&edited).unwrap();
+        assert_eq!(value["objects"][0]["tag"], "hero");
+        let edited = edit_document(&edited, |root| {
+            root.insert("name".to_string(), Value::String("renamed".to_string()));
+        })
+        .unwrap();
+        let value: Value = serde_json::from_str(&edited).unwrap();
+        assert_eq!(value["name"], "renamed");
     }
 }
