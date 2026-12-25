@@ -1,6 +1,6 @@
 from threading import Timer
 from collections.abc import Callable
-from enum import Enum
+from enum import *
 from .engine import *
 from .engine.msgpack import *
 from .physics_common_svr import *
@@ -32,7 +32,7 @@ class physics_cast_ray_rsp(session):
             return
         self.is_rsp = True
 
-        _argv_06ebe4c8_7335_313c_95d3_2e2cd950ba2f = [self.uuid_5b9b2c5e_7009_3cca_bb95_22fd524deeda]
+        _argv_06ebe4c8_7335_313c_95d3_2e2cd950ba2f = []
         _argv_06ebe4c8_7335_313c_95d3_2e2cd950ba2f.append(err)
         self.entity.call_client_response_error(self.source, self.conn_id, self.msg_cb_id, dumps(_argv_06ebe4c8_7335_313c_95d3_2e2cd950ba2f))
 

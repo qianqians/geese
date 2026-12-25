@@ -19,7 +19,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libasound2-dev
+          sudo apt-get install -y pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libasound2-dev thrift-compiler
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.96.0
@@ -40,7 +40,7 @@ jobs:
       - name: Install Linux system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libasound2-dev
+          sudo apt-get install -y pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libasound2-dev thrift-compiler
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.96.0
@@ -60,5 +60,11 @@ jobs:
           "$GEESE" validate
           "$GEESE" cook
           "$GEESE" cook --check
+      - name: Check RPC generated code consistency
+        run: python3 scripts/check_rpc_gen.py
+      - name: Install thrift-typescript dependencies
+        run: npm ci --prefix crates/proto --no-audit --no-fund
+      - name: Check Thrift generated code consistency
+        run: python3 scripts/check_thrift_gen.py
       - name: Python generators syntax check
         run: python3 -m compileall -q rpc

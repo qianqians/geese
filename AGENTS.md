@@ -98,6 +98,7 @@ server/ & client/ ← 游戏运行时（网络层）
 **RPC 系统**（`rpc/`）：
 - Python 脚本工具链，从 Thrift/自定义 IDL 生成 Python/TypeScript 的 RPC stub 和数据类
 - `rpc/gen/` — 代码生成器：`client_call_hub`、`hub_call_client`、`common`，每个目录下分别有 `python/` 和 `ts/` 目标
+- 生成一致性检查：`scripts/check_rpc_gen.py`（重新生成 `.juggle` 输出到临时目录并逐字节比对）与 `scripts/check_thrift_gen.py`（Thrift 0.19.0 生成 Rust/TS 到临时目录并比对），CI 强制运行；修改 IDL/生成器后需同步提交生成文件
 
 ### 关键设计约定
 

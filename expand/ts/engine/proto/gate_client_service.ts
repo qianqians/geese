@@ -13,6 +13,7 @@ import * as client_call_hub_rsp from "./client_call_hub_rsp";
 import * as client_call_hub_err from "./client_call_hub_err";
 import * as client_call_hub_ntf from "./client_call_hub_ntf";
 import * as client_call_gate_heartbeats from "./client_call_gate_heartbeats";
+import * as version_handshake from "./version_handshake";
 export interface Igate_client_serviceArgs {
     login?: client_request_hub_login.client_request_hub_login;
     reconnect?: client_request_hub_reconnect.client_request_hub_reconnect;
@@ -22,6 +23,7 @@ export interface Igate_client_serviceArgs {
     call_err?: client_call_hub_err.client_call_hub_err;
     call_ntf?: client_call_hub_ntf.client_call_hub_ntf;
     heartbeats?: client_call_gate_heartbeats.client_call_gate_heartbeats;
+    handshake?: version_handshake.version_handshake;
 }
 export class gate_client_service {
     public login?: client_request_hub_login.client_request_hub_login;
@@ -32,6 +34,7 @@ export class gate_client_service {
     public call_err?: client_call_hub_err.client_call_hub_err;
     public call_ntf?: client_call_hub_ntf.client_call_hub_ntf;
     public heartbeats?: client_call_gate_heartbeats.client_call_gate_heartbeats;
+    public handshake?: version_handshake.version_handshake;
     constructor(args?: Igate_client_serviceArgs) {
         let _fieldsSet: number = 0;
         if (args != null) {
@@ -67,6 +70,10 @@ export class gate_client_service {
                 _fieldsSet++;
                 this.heartbeats = args.heartbeats;
             }
+            if (args.handshake != null) {
+                _fieldsSet++;
+                this.handshake = args.handshake;
+            }
             if (_fieldsSet > 1) {
                 throw new thrift.Thrift.TProtocolException(thrift.Thrift.TProtocolExceptionType.INVALID_DATA, "Cannot read a TUnion with more than one set value!");
             }
@@ -98,6 +105,9 @@ export class gate_client_service {
     }
     public static fromHeartbeats(heartbeats: client_call_gate_heartbeats.client_call_gate_heartbeats): gate_client_service {
         return new gate_client_service({ heartbeats });
+    }
+    public static fromHandshake(handshake: version_handshake.version_handshake): gate_client_service {
+        return new gate_client_service({ handshake });
     }
     public write(output: thrift.TProtocol): void {
         output.writeStructBegin("gate_client_service");
@@ -139,6 +149,11 @@ export class gate_client_service {
         if (this.heartbeats != null) {
             output.writeFieldBegin("heartbeats", thrift.Thrift.Type.STRUCT, 8);
             this.heartbeats.write(output);
+            output.writeFieldEnd();
+        }
+        if (this.handshake != null) {
+            output.writeFieldBegin("handshake", thrift.Thrift.Type.STRUCT, 9);
+            this.handshake.write(output);
             output.writeFieldEnd();
         }
         output.writeFieldStop();
@@ -232,6 +247,16 @@ export class gate_client_service {
                         _fieldsSet++;
                         const value_8: client_call_gate_heartbeats.client_call_gate_heartbeats = client_call_gate_heartbeats.client_call_gate_heartbeats.read(input);
                         _returnValue = gate_client_service.fromHeartbeats(value_8);
+                    }
+                    else {
+                        input.skip(fieldType);
+                    }
+                    break;
+                case 9:
+                    if (fieldType === thrift.Thrift.Type.STRUCT) {
+                        _fieldsSet++;
+                        const value_9: version_handshake.version_handshake = version_handshake.version_handshake.read(input);
+                        _returnValue = gate_client_service.fromHandshake(value_9);
                     }
                     else {
                         input.skip(fieldType);

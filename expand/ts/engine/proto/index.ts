@@ -45,6 +45,7 @@ export * from "./client_call_hub_rsp";
 export * from "./client_call_hub_err";
 export * from "./client_call_hub_ntf";
 export * from "./client_call_gate_heartbeats";
+export * from "./version_handshake";
 export * from "./client_service";
 export * from "./gate_hub_service";
 export * from "./gate_client_service";
