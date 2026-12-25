@@ -170,6 +170,9 @@ pub struct ModelRef {
     pub id: String,
     /// 相对于项目根目录的 GLTF 文件路径
     pub path: String,
+    /// 父节点 id（同一场景里的 model.id 或 object.id；None = 根节点）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
     /// 应用到模型根节点的变换
     #[serde(default)]
     pub transform: TransformDef,
@@ -407,6 +410,12 @@ impl CharacterControllerDef {
 /// 程序化内联对象定义（不依赖外部 glTF 文件）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SceneObjectDef {
+    /// 对象标识（层级父级引用/编辑器稳定选中用）；None = 旧文件里未命名对象。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// 父节点 id（model.id 或 object.id）；None = 根节点。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
     /// 对象类型: "plane" | "cube" | "sphere" | "cylinder"
     pub object_type: String,
     /// 世界位置

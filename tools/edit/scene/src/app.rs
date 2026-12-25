@@ -16,6 +16,7 @@ use scene::Scene;
 use scene::manifest::Environment;
 
 use crate::doc::{self, DocError, SceneDoc};
+use crate::hierarchy::{self, EntryKind, HierarchyRow};
 use crate::models::{self, ModelEntry, ModelGroup};
 use crate::pick;
 
@@ -53,6 +54,47 @@ enum Action {
     Save,
 }
 
+/// 场景层级选中项（对应场景清单里的 models/objects/prefab_instances 下标）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Selection {
+    Model(usize),
+    Object(usize),
+    Prefab(usize),
+}
+
+impl Selection {
+    fn from_row(row: &HierarchyRow) -> Self {
+        match row.kind {
+            EntryKind::Model => Selection::Model(row.index),
+            EntryKind::Object => Selection::Object(row.index),
+            EntryKind::Prefab => Selection::Prefab(row.index),
+        }
+    }
+
+    pub fn kind(self) -> EntryKind {
+        match self {
+            Selection::Model(_) => EntryKind::Model,
+            Selection::Object(_) => EntryKind::Object,
+            Selection::Prefab(_) => EntryKind::Prefab,
+        }
+    }
+
+    pub fn index(self) -> usize {
+        match self {
+            Selection::Model(index) | Selection::Object(index) | Selection::Prefab(index) => index,
+        }
+    }
+}
+
+/// 层级面板里收集、离开闭包后执行的动作。
+enum HierarchyAction {
+    Select(Selection),
+    Add(&'static str),
+    Duplicate,
+    Delete,
+    SetParent(Option<String>),
+}
+
 pub struct SceneApp {
     /// 启动参数指定的工作目录；记录、模型列表、文件对话框都围绕它。
     workdir: PathBuf,
@@ -78,6 +120,10 @@ pub struct SceneApp {
     show_agent: bool,
     /// glTF 导入缓存：跨重建复用未变化的模型导入结果（按内容哈希失效）。
     import_cache: scene::loader::GltfImportCache,
+    /// 层级大纲里的选中项（与后续视口拾取/Gizmo/Inspector 共用）。
+    selected: Option<Selection>,
+    /// 层级大纲搜索过滤文本。
+    hierarchy_filter: String,
 }
 
 impl SceneApp {
@@ -112,6 +158,8 @@ impl SceneApp {
             show_agent: false,
             workdir,
             import_cache: scene::loader::GltfImportCache::new(),
+            selected: None,
+            hierarchy_filter: String::new(),
         }
     }
 
@@ -224,6 +272,17 @@ impl SceneApp {
                 if self.frame_on_next_build {
                     self.frame_scene();
                     self.frame_on_next_build = false;
+                }
+                // 选中项越界（删条目/打开别的场景）时清空
+                if let Some(selected) = self.selected {
+                    let count = match selected {
+                        Selection::Model(_) => manifest.models.len(),
+                        Selection::Object(_) => manifest.objects.len(),
+                        Selection::Prefab(_) => manifest.prefab_instances.len(),
+                    };
+                    if selected.index() >= count {
+                        self.selected = None;
+                    }
                 }
                 self.autosave();
             }
@@ -362,6 +421,110 @@ impl SceneApp {
         }
     }
 
+    // ── 层级大纲操作（全部通过 JSON 文本真源改动）──
+
+    /// 当前选中条目的 id（解析当前 JSON 文本；无 id/解析失败返回 None）。
+    fn selected_id(&self) -> Option<String> {
+        let selected = self.selected?;
+        let value = doc::parse_value(&self.doc.text).ok()?;
+        hierarchy::entry_id_at(&value, selected.kind(), selected.index())
+    }
+
+    fn add_object(&mut self, object_type: &str) {
+        let mut text = self.doc.text.clone();
+        let parent = if let Some(selected) = self
+            .selected
+            .filter(|selection| selection.kind() != EntryKind::Prefab)
+        {
+            // 选中项没有 id 时先补一个，保证新物体能挂在它下面。
+            match hierarchy::ensure_entry_id(&text, selected.kind(), selected.index()) {
+                Ok((updated, id)) => {
+                    text = updated;
+                    Some(id)
+                }
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+        match hierarchy::insert_object(&text, object_type, parent.as_deref()) {
+            Ok((updated, index)) => {
+                self.doc.set_text(updated, Instant::now());
+                self.doc.request_apply();
+                self.selected = Some(Selection::Object(index));
+                self.error = None;
+                self.status = Some(format!("已添加 {object_type}"));
+                self.prompted_text = None;
+            }
+            Err(err) => self.error = Some(err),
+        }
+    }
+
+    fn duplicate_selected(&mut self) {
+        let Some(selected) = self.selected else {
+            return;
+        };
+        match hierarchy::duplicate_entry(&self.doc.text, selected.kind(), selected.index()) {
+            Ok((text, index, id)) => {
+                self.doc.set_text(text, Instant::now());
+                self.doc.request_apply();
+                self.selected = Some(match selected.kind() {
+                    EntryKind::Model => Selection::Model(index),
+                    EntryKind::Object => Selection::Object(index),
+                    EntryKind::Prefab => Selection::Prefab(index),
+                });
+                self.error = None;
+                self.status = Some(format!("已复制为 {id}"));
+                self.prompted_text = None;
+            }
+            Err(err) => self.error = Some(err),
+        }
+    }
+
+    fn delete_selected(&mut self) {
+        let Some(selected) = self.selected else {
+            return;
+        };
+        match hierarchy::delete_entry(&self.doc.text, selected.kind(), selected.index()) {
+            Ok(text) => {
+                self.doc.set_text(text, Instant::now());
+                self.doc.request_apply();
+                self.selected = None;
+                self.error = None;
+                self.status = Some("已删除选中条目".to_string());
+                self.prompted_text = None;
+            }
+            Err(err) => self.error = Some(err),
+        }
+    }
+
+    fn set_selected_parent(&mut self, parent: Option<String>) {
+        let Some(selected) = self.selected else {
+            return;
+        };
+        if selected.kind() == EntryKind::Prefab {
+            return;
+        }
+        match hierarchy::set_parent(
+            &self.doc.text,
+            selected.kind(),
+            selected.index(),
+            parent.as_deref(),
+        ) {
+            Ok(text) => {
+                self.doc.set_text(text, Instant::now());
+                self.doc.request_apply();
+                self.error = None;
+                self.status = Some(match parent {
+                    Some(id) => format!("父级设为 {id}"),
+                    None => "已设为根节点".to_string(),
+                });
+                self.prompted_text = None;
+            }
+            Err(err) => self.error = Some(err),
+        }
+    }
+
     fn apply_environment(&mut self, environment: &Environment) {
         self.ambient = environment.ambient;
         self.lights.clear();
@@ -428,10 +591,15 @@ impl SceneApp {
 
         egui::TopBottomPanel::top("scene_toolbar").show(ctx, |ui| self.toolbar_ui(ui));
         egui::TopBottomPanel::bottom("scene_status").show(ctx, |ui| self.status_ui(ui));
+        egui::SidePanel::left("scene_hierarchy")
+            .resizable(true)
+            .default_width(260.0)
+            .width_range(210.0..=520.0)
+            .show(ctx, |ui| self.hierarchy_ui(ui));
         egui::SidePanel::left("scene_models")
             .resizable(true)
-            .default_width(230.0)
-            .width_range(160.0..=460.0)
+            .default_width(200.0)
+            .width_range(150.0..=420.0)
             .show(ctx, |ui| self.models_ui(ui));
         egui::SidePanel::right("scene_json")
             .resizable(true)
@@ -530,6 +698,129 @@ impl SceneApp {
                 ui.label(RichText::new("左键旋转 · 中键平移 · 滚轮缩放").color(DIM));
             });
         });
+    }
+
+    fn hierarchy_ui(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("层级").strong());
+        });
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label("搜索");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.hierarchy_filter)
+                    .desired_width(150.0)
+                    .hint_text("id / 类型"),
+            );
+        });
+
+        let mut action: Option<HierarchyAction> = None;
+        ui.horizontal_wrapped(|ui| {
+            for object_type in ["cube", "sphere", "cylinder", "plane"] {
+                if ui.small_button(format!("+ {object_type}")).clicked() {
+                    action = Some(HierarchyAction::Add(object_type));
+                }
+            }
+        });
+
+        let parsed = doc::parse_value(&self.doc.text);
+        let root = parsed.as_ref().ok();
+
+        if let Some(selected) = self.selected {
+            ui.separator();
+            ui.horizontal(|ui| {
+                let label = match selected {
+                    Selection::Model(index) => format!("模型 #{index}"),
+                    Selection::Object(index) => format!("物件 #{index}"),
+                    Selection::Prefab(index) => format!("Prefab #{index}"),
+                };
+                ui.label(RichText::new(label).color(DIM));
+                if ui.small_button("复制").clicked() {
+                    action = Some(HierarchyAction::Duplicate);
+                }
+                if ui.small_button("删除").clicked() {
+                    action = Some(HierarchyAction::Delete);
+                }
+            });
+            if selected.kind() != EntryKind::Prefab {
+                if let Some(root) = root {
+                    let current_parent =
+                        hierarchy::parent_of(root, selected.kind(), selected.index());
+                    let candidates =
+                        hierarchy::parent_candidates(root, selected.kind(), selected.index());
+                    let current_text = current_parent
+                        .clone()
+                        .unwrap_or_else(|| "根节点".to_string());
+                    egui::ComboBox::from_id_salt("scene_hierarchy_parent")
+                        .selected_text(format!("父级：{current_text}"))
+                        .width(230.0)
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_label(current_parent.is_none(), "根节点")
+                                .clicked()
+                                && current_parent.is_some()
+                            {
+                                action = Some(HierarchyAction::SetParent(None));
+                            }
+                            for (id, label) in &candidates {
+                                let is_current = current_parent.as_deref() == Some(id.as_str());
+                                if ui
+                                    .selectable_label(is_current, format!("{label} [{id}]"))
+                                    .clicked()
+                                    && !is_current
+                                {
+                                    action = Some(HierarchyAction::SetParent(Some(id.clone())));
+                                }
+                            }
+                        });
+                }
+            }
+        }
+
+        ui.separator();
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let Some(root) = root else {
+                    ui.label(
+                        RichText::new("JSON 解析失败，层级大纲暂不可用").color(ERR).small(),
+                    );
+                    return;
+                };
+                let rows = hierarchy::build_rows(root);
+                let visible = hierarchy::filter_rows(&rows, &self.hierarchy_filter);
+                if visible.is_empty() {
+                    ui.label(RichText::new("（空 / 无匹配条目）").small().color(DIM));
+                    return;
+                }
+                for row in &visible {
+                    let selection = Selection::from_row(row);
+                    let is_selected = self.selected == Some(selection);
+                    ui.horizontal(|ui| {
+                        ui.add_space(row.depth as f32 * 14.0);
+                        let prefix = if row.has_children { "▾ " } else { "· " };
+                        if ui
+                            .selectable_label(is_selected, format!("{prefix}{}", row.label))
+                            .clicked()
+                            && !is_selected
+                        {
+                            action = Some(HierarchyAction::Select(selection));
+                        }
+                    });
+                }
+            });
+
+        match action {
+            Some(HierarchyAction::Select(selection)) => {
+                self.selected = Some(selection);
+                self.status = Some(format!("已选中 {:?}", selection));
+            }
+            Some(HierarchyAction::Add(object_type)) => self.add_object(object_type),
+            Some(HierarchyAction::Duplicate) => self.duplicate_selected(),
+            Some(HierarchyAction::Delete) => self.delete_selected(),
+            Some(HierarchyAction::SetParent(parent)) => self.set_selected_parent(parent),
+            None => {}
+        }
     }
 
     fn models_ui(&mut self, ui: &mut egui::Ui) {
@@ -709,6 +1000,26 @@ impl SceneApp {
                         egui::FontId::proportional(12.0),
                         Color32::WHITE,
                     );
+                }
+            }
+
+            if let Some(selected) = self.selected {
+                if let Ok(value) = doc::parse_value(&self.doc.text) {
+                    if let Some(position) =
+                        hierarchy::entry_translation(&value, selected.kind(), selected.index())
+                    {
+                        if let Some(screen_pos) =
+                            pick::project_to_screen(position, viewport, &view_projection)
+                        {
+                            let center = egui::pos2(screen_pos[0], screen_pos[1]);
+                            let stroke = egui::Stroke::new(2.0, Color32::from_rgb(0xff, 0xd0, 0x50));
+                            painter.rect_stroke(
+                                egui::Rect::from_center_size(center, egui::vec2(16.0, 16.0)),
+                                0.0,
+                                stroke,
+                            );
+                        }
+                    }
                 }
             }
 

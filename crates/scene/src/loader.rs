@@ -168,6 +168,10 @@ pub fn load_scene_from_manifest_cached(
         Point3::new(std::f32::MIN, std::f32::MIN, std::f32::MIN),
     );
 
+    // 层级：model/object 的 id → 根节点下标；parent 待所有节点建好后统一应用。
+    let mut id_to_root: HashMap<String, usize> = HashMap::new();
+    let mut parent_edges: Vec<(String, Vec<usize>)> = Vec::new();
+
     // 1. 加载每个 GLTF 模型
     for model in &manifest.models {
         let gltf_path = format!("{}/{}", base_path, model.path);
@@ -182,6 +186,23 @@ pub fn load_scene_from_manifest_cached(
         let material_offset = all_materials.materials.len();
 
         let transform_matrix = build_transform_matrix(&model.transform);
+
+        // 记录该模型的根节点（glTF 文档可能有多个根）；parent 在最后统一应用。
+        let model_roots: Vec<usize> = imported
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, node)| node.parent.is_none())
+            .map(|(index, _)| node_offset + index)
+            .collect();
+        if let Some(&first_root) = model_roots.first() {
+            id_to_root.entry(model.id.clone()).or_insert(first_root);
+        }
+        if let Some(parent_id) = &model.parent {
+            if !model_roots.is_empty() {
+                parent_edges.push((parent_id.clone(), model_roots.clone()));
+            }
+        }
 
         // 对根节点应用变换 + 偏移所有索引引用
         for node in &mut imported.nodes {
@@ -319,6 +340,17 @@ pub fn load_scene_from_manifest_cached(
         let mut obj_mesh = mesh;
         obj_mesh.material = Some(render::MaterialHandle(material_idx));
 
+        let node_index = scene.nodes.len();
+        if let Some(id) = &obj_def.id {
+            if !id.trim().is_empty() {
+                id_to_root.entry(id.clone()).or_insert(node_index);
+            }
+        }
+        if let Some(parent_id) = &obj_def.parent {
+            if !parent_id.trim().is_empty() {
+                parent_edges.push((parent_id.clone(), vec![node_index]));
+            }
+        }
         let entity_id = add_procedural_object(
             &mut scene.nodes,
             &mut scene.objects,
@@ -349,6 +381,37 @@ pub fn load_scene_from_manifest_cached(
 
     // 3. 处理环境光照
     setup_environment(&manifest.environment, &mut scene.nodes, &mut scene.objects);
+
+    // 3.5 应用 model/object 的 parent 引用（引用 id 映射到根节点；跳过自引用/循环/缺失父级）
+    for (parent_id, children) in &parent_edges {
+        let Some(&parent_node) = id_to_root.get(parent_id) else {
+            log::warn!("[loader] parent `{parent_id}` 不存在，忽略该父子关系");
+            continue;
+        };
+        for &child in children {
+            if child == parent_node || child >= scene.nodes.len() || parent_node >= scene.nodes.len() {
+                continue;
+            }
+            // 向上走父链，若遇到 child 成环则拒绝
+            let mut cursor = Some(parent_node);
+            let mut cycle = false;
+            while let Some(index) = cursor {
+                if index == child {
+                    cycle = true;
+                    break;
+                }
+                cursor = scene.nodes.get(index).and_then(|node| node.parent);
+            }
+            if cycle {
+                log::warn!("[loader] 父子关系成环（child {child} -> parent {parent_node}），已忽略");
+                continue;
+            }
+            scene.nodes[child].parent = Some(parent_node);
+            if !scene.nodes[parent_node].children.contains(&child) {
+                scene.nodes[parent_node].children.push(child);
+            }
+        }
+    }
 
     // 4. 如果没有任何内容，使用默认 bounds
     if scene.bounds.min.x == std::f32::MAX {
@@ -571,6 +634,8 @@ mod tests {
     fn load_manifest_with_procedural_objects() {
         let mut manifest = SceneManifest::empty("ProcTest");
         manifest.objects.push(SceneObjectDef {
+            id: None,
+            parent: None,
             object_type: "plane".into(),
             position: [0.0, 0.0, 0.0],
             scale: [10.0, 1.0, 10.0],
@@ -585,6 +650,8 @@ mod tests {
             _body_kind: None,
         });
         manifest.objects.push(SceneObjectDef {
+            id: None,
+            parent: None,
             object_type: "cube".into(),
             position: [5.0, 0.5, -3.0],
             scale: [1.0, 1.0, 1.0],
@@ -609,6 +676,8 @@ mod tests {
     fn manifest_events_register_on_scene_and_trigger() {
         let mut manifest = SceneManifest::empty("EventTest");
         manifest.objects.push(SceneObjectDef {
+            id: None,
+            parent: None,
             object_type: "cube".into(),
             position: [0.0, 0.0, 0.0],
             scale: [1.0, 1.0, 1.0],
@@ -646,6 +715,8 @@ mod tests {
             ("plane", [10.0, 1.0, 10.0]),
         ] {
             manifest.objects.push(SceneObjectDef {
+                id: None,
+                parent: None,
                 object_type: object_type.into(),
                 position: [0.0, 0.0, 0.0],
                 scale,
@@ -706,6 +777,61 @@ mod tests {
   ]
 }"#;
         std::fs::write(dir.join("tri.gltf"), gltf).unwrap();
+    }
+
+    #[test]
+    fn manifest_parent_links_objects_and_model_roots() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-artifacts")
+            .join("manifest_parent_links");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        write_triangle_gltf(&root);
+
+        let manifest: SceneManifest = serde_json::from_str(
+            r#"{
+              "version": "1.0", "name": "parent",
+              "models": [ { "id": "parent_model", "path": "tri.gltf",
+                             "transform": { "translation": [5.0, 0.0, 0.0] } } ],
+              "objects": [
+                { "id": "parent_obj", "object_type": "cube", "position": [2.0, 0.0, 0.0], "scale": [1,1,1] },
+                { "id": "child_obj", "parent": "parent_obj", "object_type": "sphere",
+                  "position": [1.0, 0.0, 0.0], "scale": [1,1,1] },
+                { "id": "model_child", "parent": "parent_model", "object_type": "plane",
+                  "position": [1.0, 0.0, 0.0], "scale": [1,1,1] }
+              ]
+            }"#,
+        )
+        .unwrap();
+        let base = root.to_string_lossy().to_string();
+        let mut scene = load_scene_from_manifest(&manifest, &base, 100, 8, None).unwrap();
+        scene.update_world_transforms();
+
+        // parent_obj 的世界位置 [2,0,0]；child_obj 相对它 [1,0,0] → [3,0,0]
+        let child = scene
+            .objects()
+            .iter()
+            .find(|object| object.entity_type == "sphere")
+            .expect("应有 sphere 对象");
+        assert!(
+            (child.aabb.center().x - 3.0).abs() < 1e-3,
+            "child_obj 世界中心应继承父级平移：{:?}",
+            child.aabb.center()
+        );
+
+        // parent_model 根节点平移 [5,0,0]；model_child 相对它 [1,0,0] → [6,0,0]
+        let model_child = scene
+            .objects()
+            .iter()
+            .find(|object| object.entity_type == "plane")
+            .expect("应有 plane 对象");
+        assert!(
+            (model_child.aabb.center().x - 6.0).abs() < 1e-3,
+            "model_child 世界中心应继承模型根节点平移：{:?}",
+            model_child.aabb.center()
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

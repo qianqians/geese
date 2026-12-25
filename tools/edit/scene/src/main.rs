@@ -8,6 +8,7 @@
 
 mod app;
 mod doc;
+mod hierarchy;
 mod models;
 mod pick;
 

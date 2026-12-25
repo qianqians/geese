@@ -1935,6 +1935,8 @@ mod tests {
     fn navmesh_path_finds_route_on_plane() {
         let mut manifest = scene::manifest::SceneManifest::empty("nav");
         manifest.objects.push(scene::manifest::SceneObjectDef {
+            id: None,
+            parent: None,
             object_type: "plane".into(),
             position: [0.0, 0.0, 0.0],
             scale: [10.0, 1.0, 10.0],
