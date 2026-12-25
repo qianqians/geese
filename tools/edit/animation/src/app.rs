@@ -95,6 +95,10 @@ pub struct PreviewApp {
     new_channel_interpolation: Interpolation,
     /// 等待二次确认删除的通道下标。
     pending_delete_channel: Option<usize>,
+    /// 等待二次确认改绑的 (通道下标, 目标节点下标)。
+    pending_rebind_channel: Option<(usize, usize)>,
+    /// 最近一次成功改绑的提示（切换剪辑/重开模型时清除）。
+    action_notice: Option<String>,
     prefs: Prefs,
     last_frame: Instant,
     pub lights: Vec<Light>,
@@ -140,6 +144,8 @@ impl PreviewApp {
             new_channel_property: AnimatedProperty::Translation,
             new_channel_interpolation: Interpolation::Linear,
             pending_delete_channel: None,
+            pending_rebind_channel: None,
+            action_notice: None,
             prefs,
             last_frame: Instant::now(),
             lights: vec![
@@ -200,6 +206,8 @@ impl PreviewApp {
                 self.new_channel_property = AnimatedProperty::Translation;
                 self.new_channel_interpolation = Interpolation::Linear;
                 self.pending_delete_channel = None;
+                self.pending_rebind_channel = None;
+                self.action_notice = None;
                 self.prefs.set(PREFS_KEY, name, path);
             }
             Err(err) => {
@@ -282,6 +290,7 @@ impl PreviewApp {
 
         self.source_picker_window(ctx, &mut actions);
         self.delete_channel_confirm_window(ctx, &mut actions);
+        self.rebind_confirm_window(ctx, &mut actions);
 
         for action in actions {
             match action {
@@ -295,6 +304,8 @@ impl PreviewApp {
                     self.selected_channel = 0;
                     self.selected_key = None;
                     self.pending_delete_channel = None;
+                    self.pending_rebind_channel = None;
+                    self.action_notice = None;
                     self.trim_start = 0.0;
                     self.trim_end = duration;
                     self.playing = true;
@@ -340,6 +351,8 @@ impl PreviewApp {
                     }
                     self.selected_channel = 0;
                     self.selected_key = None;
+                    self.pending_rebind_channel = None;
+                    self.action_notice = None;
                     self.trim_start = 0.0;
                     self.trim_end = duration;
                     self.sidecar_status = None;
@@ -355,6 +368,8 @@ impl PreviewApp {
                             let duration = model.duration();
                             self.selected_channel = 0;
                             self.selected_key = None;
+                            self.pending_rebind_channel = None;
+                            self.action_notice = None;
                             self.trim_start = 0.0;
                             self.trim_end = duration;
                             self.sidecar_status = None;
@@ -379,6 +394,8 @@ impl PreviewApp {
                     if success {
                         self.selected_channel = 0;
                         self.selected_key = None;
+                        self.pending_rebind_channel = None;
+                        self.action_notice = None;
                         self.trim_start = 0.0;
                         self.trim_end = duration;
                         self.sidecar_status = None;
@@ -405,6 +422,8 @@ impl PreviewApp {
                                     let duration = model.duration();
                                     self.selected_channel = 0;
                                     self.selected_key = None;
+                                    self.pending_rebind_channel = None;
+                                    self.action_notice = None;
                                     self.trim_start = 0.0;
                                     self.trim_end = duration;
                                     self.sidecar_status = None;
@@ -752,12 +771,25 @@ impl PreviewApp {
                 }
                 Action::RebindChannel { channel, node } => {
                     let mut edit_error = None;
-                    let mut rebound = false;
+                    let mut notice = None;
                     if let Some(model) = &mut self.model {
                         if node >= model.scene.nodes.len() {
                             edit_error = Some(format!("场景节点 #{node} 不存在"));
                         } else {
                             let clip_index = model.current_clip();
+                            let old = model
+                                .scene
+                                .animations
+                                .get(clip_index)
+                                .and_then(|clip| clip.channels.get(channel))
+                                .map(|target| (target.target_node, target.property));
+                            let Some((old_node, property)) = old else {
+                                edit_error = Some(format!("通道下标 {channel} 不存在"));
+                                self.error = edit_error;
+                                self.action_notice = None;
+                                self.sidecar_status = None;
+                                continue;
+                            };
                             let result = model
                                 .scene
                                 .animations
@@ -765,15 +797,31 @@ impl PreviewApp {
                                 .ok_or_else(|| "当前没有剪辑".to_string())
                                 .and_then(|clip| edit::rebind_channel(clip, channel, node));
                             match result {
-                                Ok(()) => rebound = true,
+                                Ok(()) => {
+                                    let label = |index: usize| {
+                                        model
+                                            .scene
+                                            .nodes
+                                            .get(index)
+                                            .and_then(|node| node.name.clone())
+                                            .filter(|name| !name.is_empty())
+                                            .map(|name| format!("{name} (#{index})"))
+                                            .unwrap_or_else(|| format!("#{index}"))
+                                    };
+                                    let old_label = label(old_node);
+                                    let new_label = label(node);
+                                    model.mark_clips_edited();
+                                    notice = Some(format!(
+                                        "已改绑 {}：{old_label} → {new_label}",
+                                        edit::property_label(property)
+                                    ));
+                                }
                                 Err(err) => edit_error = Some(err),
                             }
                         }
-                        if rebound {
-                            model.mark_clips_edited();
-                        }
                     }
                     self.error = edit_error;
+                    self.action_notice = notice;
                     self.sidecar_status = None;
                 }
             }
@@ -834,6 +882,79 @@ impl PreviewApp {
         }
     }
 
+    fn rebind_confirm_window(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        let Some((channel_index, target_node)) = self.pending_rebind_channel else {
+            return;
+        };
+        let Some(model) = &self.model else {
+            self.pending_rebind_channel = None;
+            return;
+        };
+        let clip_index = model.current_clip();
+        let Some(channel) = model
+            .scene
+            .animations
+            .get(clip_index)
+            .and_then(|clip| clip.channels.get(channel_index))
+        else {
+            self.pending_rebind_channel = None;
+            return;
+        };
+        let node_label = |index: usize| {
+            model
+                .scene
+                .nodes
+                .get(index)
+                .and_then(|node| node.name.clone())
+                .filter(|name| !name.is_empty())
+                .map(|name| format!("{name} (#{index})"))
+                .unwrap_or_else(|| format!("#{index}"))
+        };
+        let old_label = node_label(channel.target_node);
+        let new_label = node_label(target_node);
+        let label = edit::channel_label(
+            channel,
+            model
+                .scene
+                .nodes
+                .get(channel.target_node)
+                .and_then(|node| node.name.as_deref()),
+        );
+        let mut open = true;
+        let mut confirm = false;
+        let mut cancel = false;
+        egui::Window::new("改绑节点？")
+            .collapsible(false)
+            .resizable(false)
+            .default_width(440.0)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label(format!(
+                    "将通道 `{label}` 从 `{old_label}` 改绑到 `{new_label}`？"
+                ));
+                ui.label("全部关键帧时间与数值保持原样。");
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("取消").clicked() {
+                        cancel = true;
+                    }
+                    if ui.button("确认改绑").clicked() {
+                        confirm = true;
+                    }
+                });
+            });
+        if confirm {
+            actions.push(Action::RebindChannel {
+                channel: channel_index,
+                node: target_node,
+            });
+            self.pending_rebind_channel = None;
+        } else if cancel || !open {
+            self.pending_rebind_channel = None;
+        }
+    }
+
     fn editor_panel(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         let Some(model) = &self.model else {
             ui.label(egui::RichText::new("先加载一个 glTF/GLB 模型").weak());
@@ -863,6 +984,13 @@ impl PreviewApp {
                 .weak()
                 .small(),
         );
+        if let Some(notice) = &self.action_notice {
+            ui.label(
+                egui::RichText::new(notice)
+                    .small()
+                    .color(Color32::from_rgb(0x7f, 0xd0, 0x8a)),
+            );
+        }
         if let Some(status) = &self.sidecar_status {
             ui.label(egui::RichText::new(status).weak().small());
         }
@@ -1088,10 +1216,29 @@ impl PreviewApp {
                                     .clicked()
                                     && node_index != channel.target_node
                                 {
-                                    actions.push(Action::RebindChannel {
-                                        channel: self.selected_channel,
-                                        node: node_index,
-                                    });
+                                    let property = channel.property;
+                                    let duplicate = clip_data
+                                        .channels
+                                        .iter()
+                                        .enumerate()
+                                        .find_map(|(other_index, other)| {
+                                            (other_index != self.selected_channel
+                                                && other.target_node == node_index
+                                                && other.property == property)
+                                                .then_some(other_index)
+                                        });
+                                    if let Some(existing) = duplicate {
+                                        self.pending_rebind_channel = None;
+                                        self.action_notice = None;
+                                        self.error = Some(format!(
+                                            "节点 #{node_index} 已有 {} 通道（下标 {existing}），不能重绑",
+                                            edit::property_label(property)
+                                        ));
+                                    } else {
+                                        self.error = None;
+                                        self.pending_rebind_channel =
+                                            Some((self.selected_channel, node_index));
+                                    }
                                 }
                             }
                         });
