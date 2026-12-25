@@ -293,12 +293,13 @@ pub fn load_scene_from_manifest_cached(
                 let prefab_manifest = prefab_loader::load_prefab_manifest(
                     &prefab_abs_path.to_string_lossy()
                 )?;
-                prefab_loader::instantiate_prefab(
+                prefab_loader::instantiate_prefab_with_overrides(
                     &mut scene,
                     &prefab_manifest,
                     &prefab_def.transform,
                     db,
                     DEFAULT_MAX_PREFAB_DEPTH,
+                    Some(&prefab_def.overrides),
                 )?;
             }
         } else {

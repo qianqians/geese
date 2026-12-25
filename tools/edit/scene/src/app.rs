@@ -3,6 +3,7 @@
 //! 中央的 3D 画面由 `main.rs` 每帧先渲染到这里（面板只是叠在它上面），本模块只负责
 //! UI、输入落点和「什么时候重建场景」。
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -20,6 +21,7 @@ use crate::hierarchy::{self, EntryKind, HierarchyRow};
 use crate::inspector;
 use crate::models::{self, ModelEntry, ModelGroup};
 use crate::pick;
+use crate::prefab_overrides::{self, OverrideField};
 
 /// 记录文件：`<工作目录>/.data/scene.json`。
 const PREFS_APP: &str = "scene";
@@ -108,6 +110,17 @@ enum HierarchyAction {
     SetParent(Option<String>),
 }
 
+/// Inspector 里收集的 Prefab 覆写动作（离开 UI 闭包后统一写回 JSON 文本）。
+enum PrefabAction {
+    SetField {
+        node: String,
+        field: OverrideField,
+        value: [f32; 3],
+    },
+    ClearNode(String),
+    ClearAll,
+}
+
 /// Transform Gizmo 模式。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GizmoMode {
@@ -188,6 +201,10 @@ pub struct SceneApp {
     undo_stack: Vec<String>,
     redo_stack: Vec<String>,
     last_snapshot_at: Option<Instant>,
+    /// 资源数据库扫描出的 Prefab 清单缓存（UUID → 清单，供预览与 Inspector 覆写表使用）。
+    prefab_manifests: HashMap<String, scene::prefab_manifest::PrefabManifest>,
+    /// 读取失败的 Prefab 清单（UUID → 错误说明）。
+    prefab_errors: HashMap<String, String>,
 }
 
 impl SceneApp {
@@ -231,6 +248,8 @@ impl SceneApp {
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             last_snapshot_at: None,
+            prefab_manifests: HashMap::new(),
+            prefab_errors: HashMap::new(),
         }
     }
 
@@ -307,14 +326,40 @@ impl SceneApp {
             }
         };
 
-        match scene::loader::load_scene_from_manifest_cached(
+        // 打开资源数据库（自动补齐缺失的 .meta）并缓存 Prefab 清单：场景里的
+        // prefab_instances 通过 UUID 解析到文件，再由 prefab_loader 实例化预览。
+        let asset_db = match asset::database::AssetDatabase::open(&self.workdir.to_string_lossy()) {
+            Ok(db) => Some(db),
+            Err(err) => {
+                log::warn!("[prefab] 打开资源数据库失败：{err}");
+                None
+            }
+        };
+        self.prefab_manifests.clear();
+        self.prefab_errors.clear();
+        if let Some(db) = &asset_db {
+            for entry in db.entries_of_type(asset::meta::AssetTypeKind::Prefab) {
+                let path = db.project_root().join(&entry.path);
+                match scene::prefab_loader::load_prefab_manifest(&path.to_string_lossy()) {
+                    Ok(prefab) => {
+                        self.prefab_manifests.insert(entry.uuid.clone(), prefab);
+                    }
+                    Err(err) => {
+                        self.prefab_errors
+                            .insert(entry.uuid.clone(), format!("读取 Prefab {} 失败：{err}", entry.path));
+                    }
+                }
+            }
+        }
+        let load_result = scene::loader::load_scene_from_manifest_cached(
             &manifest,
             &base,
             MAX_OBJECTS,
             MAX_DEPTH,
-            None,
+            asset_db.as_ref(),
             Some(&mut self.import_cache),
-        ) {
+        );
+        match load_result {
             Ok(scene) => {
                 let triangle_count = scene
                     .objects
@@ -1065,10 +1110,10 @@ impl SceneApp {
                     if built.prefab_count > 0 {
                         ui.label(
                             RichText::new(format!(
-                                "{} 个 prefab 实例未预览",
+                                "Prefab 实例 {}",
                                 built.prefab_count
                             ))
-                            .color(WARN),
+                            .color(DIM),
                         );
                     }
                 }
@@ -1395,6 +1440,38 @@ impl SceneApp {
         let mut after = before.clone();
         let mut changed = false;
 
+        // Prefab 覆写表数据（全部在闭包外克隆出来，避免与 `self` 的可变借用打架）
+        let mut prefab_actions: Vec<PrefabAction> = Vec::new();
+        let prefab_view = if primary.kind() == EntryKind::Prefab {
+            let uuid = after.prefab_uuid.clone().unwrap_or_default();
+            self.prefab_manifests.get(&uuid).map(|manifest| {
+                (
+                    prefab_overrides::node_entries(manifest),
+                    prefab_overrides::instance_overrides(&root, primary.index())
+                        .unwrap_or_default(),
+                )
+            })
+        } else {
+            None
+        };
+        let prefab_error = if primary.kind() == EntryKind::Prefab && prefab_view.is_none() {
+            let uuid = after.prefab_uuid.clone().unwrap_or_default();
+            Some(
+                self.prefab_errors
+                    .get(&uuid)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        if uuid.trim().is_empty() {
+                            "缺少 prefab_uuid".to_string()
+                        } else {
+                            format!("找不到 Prefab 资源（uuid={uuid}）；确认 assets/ 下有对应 .prefab.json 及其 .meta")
+                        }
+                    }),
+            )
+        } else {
+            None
+        };
+
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -1596,11 +1673,94 @@ impl SceneApp {
                                 }
                                 ui.end_row();
                             });
-                        ui.label(
-                            RichText::new("Prefab 实例暂不参与预览，仅编辑清单字段。")
-                                .small()
-                                .color(DIM),
-                        );
+                        if let Some(error) = &prefab_error {
+                            ui.label(RichText::new(error).color(ERR).small());
+                        } else if let Some((nodes, overrides)) = &prefab_view {
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("覆写表").strong().small());
+                                if !overrides.is_empty()
+                                    && ui.small_button("还原全部").clicked()
+                                {
+                                    prefab_actions.push(PrefabAction::ClearAll);
+                                }
+                            });
+                            if nodes.is_empty() {
+                                ui.label(RichText::new("Prefab 没有可覆写的节点").small().color(DIM));
+                            }
+                            for node in nodes {
+                                let node_override = overrides.get(&node.path);
+                                let has_override = node_override.is_some_and(|entry| {
+                                    entry.translation.is_some()
+                                        || entry.rotation.is_some()
+                                        || entry.scale.is_some()
+                                        || entry.color.is_some()
+                                });
+                                let title = format!("{}  ·  {}", node.path, node.kind);
+                                egui::CollapsingHeader::new(title)
+                                    .id_salt(format!("prefab_node_{}", node.path))
+                                    .default_open(has_override)
+                                    .show(ui, |ui| {
+                                        let mut translation = node_override
+                                            .and_then(|entry| entry.translation)
+                                            .unwrap_or(node.transform.translation);
+                                        if override_vec3_row(ui, "平移", &mut translation, 0.05) {
+                                            prefab_actions.push(PrefabAction::SetField {
+                                                node: node.path.clone(),
+                                                field: OverrideField::Translation,
+                                                value: translation,
+                                            });
+                                        }
+                                        let mut rotation = node_override
+                                            .and_then(|entry| entry.rotation)
+                                            .unwrap_or(node.transform.rotation);
+                                        if override_vec3_row(ui, "旋转", &mut rotation, 0.5) {
+                                            prefab_actions.push(PrefabAction::SetField {
+                                                node: node.path.clone(),
+                                                field: OverrideField::Rotation,
+                                                value: rotation,
+                                            });
+                                        }
+                                        let mut scale = node_override
+                                            .and_then(|entry| entry.scale)
+                                            .unwrap_or(node.transform.scale);
+                                        if override_vec3_row(ui, "缩放", &mut scale, 0.05) {
+                                            prefab_actions.push(PrefabAction::SetField {
+                                                node: node.path.clone(),
+                                                field: OverrideField::Scale,
+                                                value: scale,
+                                            });
+                                        }
+                                        if let Some(base_color) = node.color {
+                                            let mut color = node_override
+                                                .and_then(|entry| entry.color)
+                                                .unwrap_or(base_color);
+                                            ui.horizontal(|ui| {
+                                                ui.label("颜色");
+                                                if ui.color_edit_button_rgb(&mut color).changed() {
+                                                    prefab_actions.push(PrefabAction::SetField {
+                                                        node: node.path.clone(),
+                                                        field: OverrideField::Color,
+                                                        value: color,
+                                                    });
+                                                }
+                                            });
+                                        }
+                                        if has_override
+                                            && ui.small_button("还原该节点").clicked()
+                                        {
+                                            prefab_actions.push(PrefabAction::ClearNode(
+                                                node.path.clone(),
+                                            ));
+                                        }
+                                    });
+                            }
+                            ui.label(
+                                RichText::new("覆写写入 prefab_instances[].overrides，自动重建预览并可撤销。")
+                                    .small()
+                                    .color(DIM),
+                            );
+                        }
                     }
                 }
 
@@ -1632,6 +1792,57 @@ impl SceneApp {
                 }
                 Err(err) => self.error = Some(err),
             }
+        }
+        if !prefab_actions.is_empty() {
+            self.apply_prefab_actions(primary, prefab_actions);
+        }
+    }
+
+    fn apply_prefab_actions(&mut self, primary: Selection, actions: Vec<PrefabAction>) {
+        if primary.kind() != EntryKind::Prefab {
+            return;
+        }
+        let mut text = self.doc.text.clone();
+        let mut immediate = false;
+        for action in actions {
+            let next = match action {
+                PrefabAction::SetField {
+                    node,
+                    field,
+                    value,
+                } => prefab_overrides::set_override(
+                    &text,
+                    primary.index(),
+                    &node,
+                    field,
+                    value,
+                ),
+                PrefabAction::ClearNode(node) => {
+                    immediate = true;
+                    prefab_overrides::clear_node_override(&text, primary.index(), &node)
+                }
+                PrefabAction::ClearAll => {
+                    immediate = true;
+                    prefab_overrides::clear_all_overrides(&text, primary.index())
+                }
+            };
+            match next {
+                Ok(updated) => text = updated,
+                Err(err) => {
+                    self.error = Some(err);
+                    return;
+                }
+            }
+        }
+        if text != self.doc.text {
+            self.push_undo_snapshot(true);
+            self.doc.set_text(text, Instant::now());
+            if immediate {
+                self.doc.request_apply();
+            }
+            self.error = None;
+            self.prompted_text = None;
+            self.status = Some("Prefab 覆写已修改".to_string());
         }
     }
 
@@ -2125,6 +2336,31 @@ fn draw_gizmo(
     painter.circle_stroke(pivot, 4.0, egui::Stroke::new(1.5, Color32::WHITE));
 }
 
+fn override_vec3_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    values: &mut [f32; 3],
+    speed: f32,
+) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.label(label);
+        for value in values.iter_mut() {
+            if ui
+                .add(
+                    egui::DragValue::new(value)
+                        .speed(speed)
+                        .fixed_decimals(3),
+                )
+                .changed()
+            {
+                changed = true;
+            }
+        }
+    });
+    changed
+}
+
 fn inspector_drag_row(
     ui: &mut egui::Ui,
     label: &str,
@@ -2368,6 +2604,93 @@ mod tests {
             });
             assert!(!output.shapes.is_empty(), "Inspector 应产生绘制内容");
         }
+    }
+
+    #[test]
+    fn prefab_inspector_renders_overrides_and_actions_update_json() {
+        let mut app = SceneApp::new(test_workdir("prefab-overrides"));
+        app.doc.set_text(
+            doc::pretty(&serde_json::json!({
+                "version": "1.0",
+                "name": "prefab-test",
+                "models": [],
+                "objects": [],
+                "prefab_instances": [
+                    { "id": "tower_1", "prefab_uuid": "uuid-1", "transform": { "translation": [10.0, 0.0, 0.0] } }
+                ]
+            })),
+            Instant::now(),
+        );
+        use scene::manifest::TransformDef;
+        use scene::prefab_manifest::{PrefabManifest, PrefabMeshDef, PrefabNodeDef};
+        let manifest = PrefabManifest {
+            version: "1.0".into(),
+            name: "tower".into(),
+            nodes: vec![
+                PrefabNodeDef {
+                    name: "Root".into(),
+                    transform: TransformDef::default(),
+                    children: vec![1],
+                    mesh: None,
+                    prefab_ref: None,
+                    overrides: None,
+                    physics: None,
+                    navmesh: None,
+                    character_controller: None,
+                    _body_kind: None,
+                },
+                PrefabNodeDef {
+                    name: "Tower".into(),
+                    transform: TransformDef::default(),
+                    children: vec![],
+                    mesh: Some(PrefabMeshDef::Procedural {
+                        object_type: "cube".into(),
+                        color: [0.5, 0.5, 0.5],
+                        dimensions: [1.0, 1.0, 1.0],
+                    }),
+                    prefab_ref: None,
+                    overrides: None,
+                    physics: None,
+                    navmesh: None,
+                    character_controller: None,
+                    _body_kind: None,
+                },
+            ],
+            root_nodes: vec![0],
+        };
+        app.prefab_manifests.insert("uuid-1".into(), manifest);
+        app.selected = vec![Selection::Prefab(0)];
+
+        app.apply_prefab_actions(
+            Selection::Prefab(0),
+            vec![PrefabAction::SetField {
+                node: "Root/Tower".into(),
+                field: OverrideField::Color,
+                value: [1.0, 0.0, 0.0],
+            }],
+        );
+        let root = doc::parse_value(&app.doc.text).unwrap();
+        assert_eq!(
+            root["prefab_instances"][0]["overrides"]["Root/Tower"]["color"],
+            serde_json::json!([1.0, 0.0, 0.0])
+        );
+        app.apply_prefab_actions(Selection::Prefab(0), vec![PrefabAction::ClearAll]);
+        let root = doc::parse_value(&app.doc.text).unwrap();
+        assert!(root["prefab_instances"][0].get("overrides").is_none());
+
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        let output = ctx.run(input, |ctx| {
+            egui::SidePanel::left("test_prefab_inspector")
+                .show(ctx, |ui| app.inspector_ui(ui));
+        });
+        assert!(!output.shapes.is_empty());
     }
 
     #[test]

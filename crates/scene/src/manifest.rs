@@ -559,6 +559,12 @@ pub struct PrefabInstanceDef {
     /// 应用到 Prefab 实例的世界变换
     #[serde(default)]
     pub transform: TransformDef,
+    /// 声明式覆写表：节点路径 → 覆写字段（空则省略输出，兼容旧文件）
+    #[serde(
+        default,
+        skip_serializing_if = "crate::prefab_manifest::is_empty_overrides"
+    )]
+    pub overrides: crate::prefab_manifest::PrefabOverrideTable,
 }
 
 #[cfg(test)]
@@ -785,5 +791,29 @@ mod tests {
         let json = r#"{"object_type":"cube","position":[0,0,0]}"#;
         let obj: SceneObjectDef = serde_json::from_str(json).unwrap();
         assert!(obj.character_controller.is_none());
+    }
+
+    #[test]
+    fn deserialize_prefab_instance_with_override_table() {
+        let json = r#"{
+            "version": "1.0",
+            "name": "s",
+            "prefab_instances": [{
+                "id": "house_1",
+                "prefab_uuid": "uuid-1",
+                "transform": { "translation": [1, 2, 3] },
+                "overrides": {
+                    "Root/Tower": { "translation": [4, 5, 6], "color": [1, 0, 0] }
+                }
+            }]
+        }"#;
+        let manifest: SceneManifest = serde_json::from_str(json).unwrap();
+        let instance = &manifest.prefab_instances[0];
+        let ov = instance.overrides.get("Root/Tower").unwrap();
+        assert_eq!(ov.translation, Some([4.0, 5.0, 6.0]));
+        assert_eq!(ov.color, Some([1.0, 0.0, 0.0]));
+        assert!(ov.scale.is_none());
+        let back = serde_json::to_string(&instance).unwrap();
+        assert!(back.contains("overrides"));
     }
 }

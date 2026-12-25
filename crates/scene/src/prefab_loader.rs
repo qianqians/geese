@@ -13,7 +13,10 @@ use math::AABB;
 use uuid::Uuid;
 
 use crate::manifest::TransformDef;
-use crate::prefab_manifest::{PrefabManifest, PrefabMeshDef, PrefabNodeDef, PrefabOverrides};
+use crate::prefab_manifest::{
+    PrefabManifest, PrefabMeshDef, PrefabNodeDef, PrefabNodeOverride, PrefabOverrides,
+    PrefabOverrideTable,
+};
 use crate::scene::Scene;
 use crate::scene_object::{DirtyFlags, SceneObject};
 use crate::{import_scene, loader};
@@ -43,6 +46,38 @@ pub fn instantiate_prefab(
     world_transform: &TransformDef,
     database: &AssetDatabase,
     max_depth: u32,
+) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    instantiate_prefab_internal(scene, manifest, world_transform, database, max_depth, None, "")
+}
+
+/// 同 [`instantiate_prefab`]，并应用场景实例的声明式覆写表（节点路径 → 覆写字段）。
+pub fn instantiate_prefab_with_overrides(
+    scene: &mut Scene,
+    manifest: &PrefabManifest,
+    world_transform: &TransformDef,
+    database: &AssetDatabase,
+    max_depth: u32,
+    overrides: Option<&PrefabOverrideTable>,
+) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    instantiate_prefab_internal(
+        scene,
+        manifest,
+        world_transform,
+        database,
+        max_depth,
+        overrides,
+        "",
+    )
+}
+
+fn instantiate_prefab_internal(
+    scene: &mut Scene,
+    manifest: &PrefabManifest,
+    world_transform: &TransformDef,
+    database: &AssetDatabase,
+    max_depth: u32,
+    overrides: Option<&PrefabOverrideTable>,
+    path_prefix: &str,
 ) -> Result<Vec<String>, Box<dyn std::error::Error>> {
     if max_depth == 0 {
         log::warn!(
@@ -89,6 +124,8 @@ pub fn instantiate_prefab(
             database,
             max_depth,
             &manifest.name,
+            path_prefix,
+            overrides,
         )?;
         // 顶层根节点对应的 entity_id 收集到返回列表中
         if let Some(first_id) = ids.first() {
@@ -101,8 +138,33 @@ pub fn instantiate_prefab(
         obj.prefab_source = Some(manifest.name.clone());
     }
 
-    // 对所有节点更新世界变换（包含新创建的节点）+ 重建 octree
+    // 对所有节点更新世界变换（包含新创建的节点）并把新对象的包围盒并入 scene.bounds，
+    // 否则空场景（bounds 仍是 MAX/MIN 哨兵）重建 octree 会触发越界断言。
     scene.update_world_transforms();
+    let mut bounds = scene.bounds;
+    for object in &scene.objects[object_offset_before..] {
+        let aabb = object.aabb;
+        let finite = [
+            aabb.min.x, aabb.min.y, aabb.min.z,
+            aabb.max.x, aabb.max.y, aabb.max.z,
+        ]
+        .iter()
+        .all(|value| value.is_finite());
+        if !finite {
+            continue;
+        }
+        if bounds.min.x > bounds.max.x {
+            bounds = aabb;
+        } else {
+            bounds.min.x = bounds.min.x.min(aabb.min.x);
+            bounds.min.y = bounds.min.y.min(aabb.min.y);
+            bounds.min.z = bounds.min.z.min(aabb.min.z);
+            bounds.max.x = bounds.max.x.max(aabb.max.x);
+            bounds.max.y = bounds.max.y.max(aabb.max.y);
+            bounds.max.z = bounds.max.z.max(aabb.max.z);
+        }
+    }
+    scene.bounds = bounds;
     scene.rebuild_octree();
 
     Ok(created_root_ids)
@@ -120,15 +182,38 @@ fn instantiate_node_recursive(
     database: &AssetDatabase,
     max_depth: u32,
     prefab_name: &str,
+    path_prefix: &str,
+    overrides: Option<&PrefabOverrideTable>,
 ) -> Result<Vec<String>, Box<dyn std::error::Error>> {
     let mut created_entity_ids: Vec<String> = Vec::new();
 
-    // 计算该节点的最终变换（world_transform × 节点局部变换）
-    let local_tf = combine_transforms(world_transform, &node_def.transform);
+    // 节点路径（根到当前节点用 `/` 连接）：声明式覆写表按路径匹配，也兼容直接写节点名。
+    let node_path = if path_prefix.is_empty() {
+        node_def.name.clone()
+    } else {
+        format!("{path_prefix}/{}", node_def.name)
+    };
+    let node_override = overrides.and_then(|table| {
+        table
+            .get(&node_path)
+            .or_else(|| table.get(&node_def.name))
+    });
+
+    // 计算该节点的最终变换（world_transform × 节点局部变换，局部变换可被覆写）
+    let local_transform_def = apply_transform_override(&node_def.transform, node_override);
+    let local_tf = combine_transforms(world_transform, &local_transform_def);
 
     if let Some(ref mesh_def) = node_def.mesh {
         // ── 网格节点：加载 GLTF 或创建程序化网格 ──
-        let ids = instantiate_mesh_node(scene, node_def, mesh_def, &local_tf, parent_node_idx, database)?;
+        let ids = instantiate_mesh_node(
+            scene,
+            node_def,
+            mesh_def,
+            &local_tf,
+            parent_node_idx,
+            database,
+            node_override,
+        )?;
         created_entity_ids.extend(ids);
     } else if let Some(ref nested_prefab_uuid) = node_def.prefab_ref {
         // ── 嵌套 Prefab 节点：递归实例化 ──
@@ -139,6 +224,8 @@ fn instantiate_node_recursive(
             node_def.overrides.as_ref(),
             database,
             max_depth,
+            &node_path,
+            overrides,
         )?;
         created_entity_ids.extend(ids);
     } else {
@@ -174,6 +261,8 @@ fn instantiate_node_recursive(
             database,
             max_depth,
             prefab_name,
+            &node_path,
+            overrides,
         )?;
         // 子节点的 entity_id 不加入当前节点的返回列表
         let _ = child_ids;
@@ -190,6 +279,7 @@ fn instantiate_mesh_node(
     transform: &TransformDef,
     parent_node_idx: Option<usize>,
     database: &AssetDatabase,
+    node_override: Option<&PrefabNodeOverride>,
 ) -> Result<Vec<String>, Box<dyn std::error::Error>> {
     match mesh_def {
         PrefabMeshDef::ModelRef { model_uuid, mesh_name: _ } => {
@@ -207,7 +297,16 @@ fn instantiate_mesh_node(
             instantiate_gltf_model(scene, &gltf_path, transform, parent_node_idx, node_def)
         }
         PrefabMeshDef::Procedural { object_type, color, dimensions } => {
-            let entity_id = instantiate_procedural_mesh(scene, node_def, object_type, color, dimensions, transform, parent_node_idx);
+            let entity_id = instantiate_procedural_mesh(
+                scene,
+                node_def,
+                object_type,
+                color,
+                node_override.and_then(|ov| ov.color),
+                dimensions,
+                transform,
+                parent_node_idx,
+            );
             Ok(vec![entity_id])
         }
     }
@@ -297,10 +396,12 @@ fn instantiate_procedural_mesh(
     _node_def: &PrefabNodeDef,
     object_type: &str,
     color: &[f32; 3],
+    color_override: Option<[f32; 3]>,
     dimensions: &[f32; 3],
     transform: &TransformDef,
     parent_node_idx: Option<usize>,
 ) -> String {
+    let color = color_override.unwrap_or(*color);
     let mesh = match object_type {
         "plane" => crate::primitives::create_plane_mesh_procedural(dimensions[0], dimensions[2]),
         "cube" => crate::primitives::create_cube_mesh_procedural(dimensions[0], dimensions[1], dimensions[2]),
@@ -342,7 +443,7 @@ fn instantiate_procedural_mesh(
     let mut obj_mesh = mesh;
     // 创建默认 PBR 材质
     let material_idx = scene.materials.materials.len();
-    scene.materials.materials.push(loader::create_pbr_material(object_type, *color));
+    scene.materials.materials.push(loader::create_pbr_material(object_type, color));
     obj_mesh.material = Some(render::MaterialHandle(material_idx));
 
     scene.objects.push(SceneObject {
@@ -404,6 +505,8 @@ fn instantiate_nested_prefab(
     overrides: Option<&PrefabOverrides>,
     database: &AssetDatabase,
     max_depth: u32,
+    path_prefix: &str,
+    scene_overrides: Option<&PrefabOverrideTable>,
 ) -> Result<Vec<String>, Box<dyn std::error::Error>> {
     // 通过 UUID 解析 Prefab 文件路径
     let entry = database
@@ -430,12 +533,14 @@ fn instantiate_nested_prefab(
 
     // 记录实例化前的对象数量
     let obj_offset = scene.objects.len();
-    let ids = instantiate_prefab(
+    let ids = instantiate_prefab_internal(
         scene,
         &nested_manifest,
         &final_transform,
         database,
         max_depth - 1,
+        scene_overrides,
+        path_prefix,
     )?;
 
     // 标记所有新创建的对象来源于此嵌套 Prefab
@@ -444,6 +549,21 @@ fn instantiate_nested_prefab(
     }
 
     Ok(ids)
+}
+
+/// 应用场景实例覆写表中该节点的变换覆写（未覆写的字段保留 Prefab 原值）。
+fn apply_transform_override(
+    base: &TransformDef,
+    node_override: Option<&PrefabNodeOverride>,
+) -> TransformDef {
+    match node_override {
+        Some(over) => TransformDef {
+            translation: over.translation.unwrap_or(base.translation),
+            rotation: over.rotation.unwrap_or(base.rotation),
+            scale: over.scale.unwrap_or(base.scale),
+        },
+        None => base.clone(),
+    }
 }
 
 /// 合并两个 TransformDef（world × local）。
@@ -527,6 +647,82 @@ mod tests {
         assert!((combined.scale[0] - 2.0).abs() < 0.01);
         assert!((combined.scale[1] - 6.0).abs() < 0.01);
         assert!((combined.scale[2] - 2.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn scene_prefab_instance_applies_override_table() {
+        let root_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-artifacts")
+            .join("prefab_override_test");
+        let _ = std::fs::remove_dir_all(&root_path);
+        std::fs::create_dir_all(root_path.join("assets/prefabs")).unwrap();
+        std::fs::create_dir_all(root_path.join("assets/scenes")).unwrap();
+        let prefab_json = r#"{
+            "version": "1.0",
+            "name": "TowerPrefab",
+            "nodes": [
+                { "name": "Root", "children": [1] },
+                {
+                    "name": "Tower",
+                    "transform": { "translation": [1.0, 0.0, 0.0] },
+                    "mesh": { "type": "procedural", "object_type": "cube", "color": [0.5, 0.5, 0.5], "dimensions": [1.0, 1.0, 1.0] }
+                }
+            ],
+            "root_nodes": [0]
+        }"#;
+        std::fs::write(root_path.join("assets/prefabs/tower.prefab.json"), prefab_json).unwrap();
+        let root_str = root_path.to_string_lossy().to_string();
+        let db = asset::database::AssetDatabase::open(&root_str).unwrap();
+        let uuid = db
+            .entry_by_path("assets/prefabs/tower.prefab.json")
+            .expect("prefab should be indexed")
+            .uuid
+            .clone();
+
+        let mut overrides = PrefabOverrideTable::new();
+        overrides.insert(
+            "Root/Tower".into(),
+            PrefabNodeOverride {
+                translation: Some([5.0, 2.0, 0.0]),
+                rotation: None,
+                scale: None,
+                color: Some([1.0, 0.0, 0.0]),
+            },
+        );
+        let mut manifest = crate::manifest::SceneManifest::empty("override");
+        manifest.prefab_instances.push(crate::manifest::PrefabInstanceDef {
+            id: "tower_1".into(),
+            prefab_uuid: uuid,
+            transform: TransformDef {
+                translation: [10.0, 0.0, 0.0],
+                rotation: [0.0; 3],
+                scale: [1.0; 3],
+            },
+            overrides,
+        });
+        let scene_dir = root_path.join("assets/scenes");
+        let scene = crate::loader::load_scene_from_manifest(
+            &manifest,
+            &scene_dir.to_string_lossy(),
+            64,
+            4,
+            Some(&db),
+        )
+        .unwrap();
+        assert_eq!(scene.objects.len(), 1, "prefab 应实例化出程序化方块");
+        let object = &scene.objects[0];
+        assert_eq!(object.prefab_source.as_deref(), Some("TowerPrefab"));
+        assert!((object.model_matrix[3][0] - 15.0).abs() < 1e-4, "x 位移应叠加覆写: {:?}", object.model_matrix[3]);
+        assert!((object.model_matrix[3][1] - 2.0).abs() < 1e-4);
+        let material = scene.materials.materials.last().expect("应有默认材质");
+        assert_eq!(
+            material.base_color_factor,
+            [1.0, 0.0, 0.0, 1.0],
+            "程序化网格应使用覆写后的颜色"
+        );
+
+        let _ = std::fs::remove_dir_all(&root_path);
     }
 
     #[test]

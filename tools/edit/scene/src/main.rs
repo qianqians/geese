@@ -12,6 +12,7 @@ mod hierarchy;
 mod inspector;
 mod models;
 mod pick;
+mod prefab_overrides;
 
 use std::path::PathBuf;
 use std::sync::Arc;

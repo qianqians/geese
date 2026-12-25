@@ -6,6 +6,8 @@
 //! - 嵌套 Prefab 引用（prefab_ref）
 //! - 变换覆写（overrides）
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::manifest::{BodyKindDef, CharacterControllerDef, NavMeshComponentDef, PhysicsComponentDef, TransformDef};
@@ -129,7 +131,7 @@ fn default_procedural_dimensions() -> [f32; 3] {
 /// 嵌套 Prefab 实例的变换覆写。
 ///
 /// 所有字段均为可选——未提供的字段使用被引用 Prefab 中定义的原始值。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct PrefabOverrides {
     /// 位移覆写 (x, y, z)
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -140,6 +142,33 @@ pub struct PrefabOverrides {
     /// 缩放覆写 (x, y, z)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scale: Option<[f32; 3]>,
+}
+
+/// 场景实例对 Prefab 内单个节点的声明式覆写（字段全部可选，未写则用 Prefab 原值）。
+///
+/// 覆写表键是节点路径（根到该节点的 `name`，用 `/` 连接；也接受不带 `/` 的节点名）。
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct PrefabNodeOverride {
+    /// 局部平移覆写
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub translation: Option<[f32; 3]>,
+    /// 局部旋转覆写（欧拉角，度）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation: Option<[f32; 3]>,
+    /// 局部缩放覆写
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale: Option<[f32; 3]>,
+    /// 程序化网格颜色覆写（模型引用节点忽略）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<[f32; 3]>,
+}
+
+/// 声明式覆写表：节点路径 → 覆写字段（BTreeMap 保证 JSON 键序稳定）。
+pub type PrefabOverrideTable = BTreeMap<String, PrefabNodeOverride>;
+
+/// serde `skip_serializing_if` 辅助。
+pub fn is_empty_overrides(table: &PrefabOverrideTable) -> bool {
+    table.is_empty()
 }
 
 #[cfg(test)]
@@ -250,6 +279,24 @@ mod tests {
         let restored: PrefabManifest = serde_json::from_str(&json).unwrap();
         assert_eq!(restored.nodes.len(), 1);
         assert_eq!(restored.root_nodes, vec![0]);
+    }
+
+    #[test]
+    fn prefab_node_override_roundtrips_with_color() {
+        let mut table = PrefabOverrideTable::new();
+        table.insert(
+            "Root/Tower".into(),
+            PrefabNodeOverride {
+                translation: Some([1.0, 2.0, 3.0]),
+                rotation: None,
+                scale: Some([2.0, 2.0, 2.0]),
+                color: Some([1.0, 0.0, 0.0]),
+            },
+        );
+        let json = serde_json::to_string(&table).unwrap();
+        assert!(json.contains("\"Root/Tower\""));
+        let decoded: PrefabOverrideTable = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, table);
     }
 
     #[test]
