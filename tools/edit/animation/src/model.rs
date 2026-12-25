@@ -70,6 +70,8 @@ pub struct LoadedModel {
     /// render 的 mesh 缓冲缓存键是「顶点指针 + 长度」，只插不淘汰；若这些顶点数组被释放、
     /// 之后新分配的数组复用了同一段地址，就会命中旧键渲染出上一套几何。代价是一点内存。
     retired_meshes: Vec<ModelMesh>,
+    /// 动画剪辑被编辑过、尚未保存到 sidecar。
+    clips_dirty: bool,
 }
 
 impl LoadedModel {
@@ -121,6 +123,7 @@ impl LoadedModel {
             source: None,
             swaps: Vec::new(),
             retired_meshes: Vec::new(),
+            clips_dirty: false,
         };
 
         // 先采样第 0 帧，加载完就能看到绑定姿势（甚至第一帧动画）。
@@ -166,6 +169,61 @@ impl LoadedModel {
         }
         self.player = AnimationPlayer::new(index);
         self.scene.update_animation(&mut self.player, 0.0);
+    }
+
+    /// 剪辑是否被编辑过但还没保存 sidecar。
+    pub fn clips_dirty(&self) -> bool {
+        self.clips_dirty
+    }
+
+    /// 剪辑被编辑后同步剪辑列表、夹紧当前播放位置并原地重新采样当前帧。
+    pub fn refresh_after_edit(&mut self) {
+        self.sync_clip_list();
+        self.scene.update_animation(&mut self.player, 0.0);
+    }
+
+    fn sync_clip_list(&mut self) {
+        self.clips = self
+            .scene
+            .animations
+            .iter()
+            .enumerate()
+            .map(|(index, clip)| ClipInfo {
+                index,
+                name: clip
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| format!("clip_{index}")),
+                duration: clip.duration,
+            })
+            .collect();
+        if self.clips.is_empty() {
+            self.player.clip = 0;
+            self.player.time = 0.0;
+        } else {
+            if self.player.clip >= self.clips.len() {
+                self.player.clip = self.clips.len() - 1;
+            }
+            let duration = self.clips[self.player.clip].duration;
+            self.player.time = self.player.time.clamp(0.0, duration.max(0.0));
+        }
+    }
+
+    /// 标记剪辑已编辑：刷新 UI 列表并重采样当前帧。
+    pub fn mark_clips_edited(&mut self) {
+        self.clips_dirty = true;
+        self.refresh_after_edit();
+    }
+
+    /// 把当前剪辑保存为 `<model>.anim.json` sidecar（下次导入时整套替换 glTF 动画）。
+    pub fn save_animation_sidecar(&mut self) -> Result<PathBuf, String> {
+        let path = scene::animation_manifest::save_sidecar(
+            &self.path,
+            &self.scene.animations,
+            Some(&self.scene.nodes),
+        )?;
+        self.clips_dirty = false;
+        Ok(path)
     }
 
     // ── 子网格替换 ──

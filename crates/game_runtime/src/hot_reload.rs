@@ -141,6 +141,9 @@ pub fn classify_changes(
             batch.materials = true;
         } else if lower.starts_with("assets/ui/") && lower.ends_with(".ui.json") {
             batch.ui = true;
+        } else if lower.ends_with(".anim.json") {
+            // 动画 sidecar（<model>.anim.json）：变了要重载场景重新导入动画
+            batch.scene = true;
         } else if lower.ends_with(".scene.json") {
             if normalize_rel(&rel) == current_scene {
                 batch.scene = true;
@@ -208,6 +211,12 @@ mod tests {
             assert!(!batch.scene, "{other}: {batch:?}");
             assert!(!batch.has_actions(), "非当前场景文件不应触发重载：{other}");
         }
+    }
+
+    #[test]
+    fn animation_sidecar_change_reloads_scene() {
+        let batch = classify(&["assets/models/hero.glb.anim.json"]);
+        assert!(batch.scene, "动画 sidecar 变化应重载场景：{batch:?}");
     }
 
     #[test]

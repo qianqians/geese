@@ -85,7 +85,13 @@ impl GltfImportCache {
         max_objects: usize,
         max_depth: usize,
     ) -> Result<ImportedModel, Box<dyn std::error::Error>> {
-        let hash = file_content_hash(Path::new(gltf_path))?;
+        let mut hash = file_content_hash(Path::new(gltf_path))?;
+        // 动画 sidecar（<model>.anim.json）也参与缓存键：改了动画 keyframe 要重新导入
+        let sidecar = crate::animation_manifest::sidecar_path_for(gltf_path);
+        if sidecar.is_file() {
+            hash.push(':');
+            hash.push_str(&file_content_hash(&sidecar)?);
+        }
         if let Some((cached_hash, model)) = self.entries.get(gltf_path) {
             if *cached_hash == hash {
                 self.hits += 1;

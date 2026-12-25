@@ -7,6 +7,7 @@
 //! 窗口背景每帧渲染模型的蒙皮网格（`scene::Scene` → Forward+），UI 由 egui 叠在上面。
 
 mod app;
+mod edit;
 mod model;
 mod swap;
 

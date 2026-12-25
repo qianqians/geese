@@ -267,7 +267,7 @@ mod tests {
             weights: [0.0; 4],
         };
         let mut mesh = ModelMesh::new();
-        mesh.vertices = vec![vertex(0.0), vertex(1.0), vertex(0.0)];
+        mesh.vertices.extend([vertex(0.0), vertex(1.0), vertex(0.0)]);
         mesh.indices = vec![index_offset, index_offset + 1, index_offset + 2];
         mesh
     }

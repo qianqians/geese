@@ -74,6 +74,7 @@ references: [tools-cli, tools-edit]
 - 变更分类与动作：
   - `.material.json` / 贴图 → 从**基准材质库**（glTF + 内置兜底，不含补丁）重建材质库（重新应用 `.material.json` 与贴图槽），重建 `SceneRenderer`，并清空 `WgpuSceneRenderer` 的资源缓存（贴图句柄可能复用旧下标）；不动场景节点/物理/脚本。
   - 当前场景文件 / `.gltf`/`.glb` / `.prefab.json` → 整场景重载（重新读场景与材质，物理世界重建，**相机/窗口状态保留**）；场景重载后强制重建全部 behavior 脚本。
+  - `.anim.json`（`<model>.gltf.anim.json` 动画 sidecar）→ 触发整场景重载（重新导入 glTF 时 `scene::import_scene` 应用 sidecar；动画编辑器保存后 `geese run --watch` 可看到变化）。
   - `.py` → `BehaviorHost::reload`：重新从磁盘读模块（新模块缓存）并准备新实例 → 旧实例逆序 `end()` → 换入新实例正序 `start()`。`GEESE_SCRIPT_ON_ERROR=continue` 下准备阶段失败（语法/导入/构造错误）保留旧实例继续运行并记 traceback 日志，修复后再次改动 `.py` 自动恢复；默认 `exit` 下仍返回 `Err` 让进程退出。
 - 失败策略：重载失败保留上一版场景/材质/脚本并写 `log::error!`，不退出窗口；`geese reload` 仍是重启进程的兵底手段。
 

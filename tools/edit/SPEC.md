@@ -31,7 +31,7 @@ references: [render-gpu-cache]
 | `prefs/` | `edit-prefs`（lib） | 共用：「上次打开的东西」记录、`--workdir` 解析、窗口中文字体（`font` 模块，带 `egui` 依赖） |
 | `material/` | `material-editor` | 编辑工作目录下的 `assets/materials/*.material.json`，球体实时预览 |
 | `scene/` | `edit-scene`（bin `scene`） | 编辑工作目录下的 `assets/scenes/*.scene.json`：左栏拖模型、中间预览、右栏改 JSON |
-| `animation/` | `animation-preview` | 加载 glTF/GLB，播放/拖动它的骨骼动画剪辑，看蒙皮网格 |
+| `animation/` | `animation-preview` | 加载 glTF/GLB，播放/拖动剪辑并编辑关键帧/事件/裁剪拼接/保存 `.anim.json` sidecar，看蒙皮网格 |
 | `prefab/` | `prefab-editor`（bin `prefab-editor`） | 编辑工作目录下的 `assets/prefabs/*.prefab.json`：文件列表、节点树/属性表单、嵌套 Prefab 覆写、JSON 全文 |
 | `agent-panel/` | `agent-panel`（lib） | 共用 AI 后台开发聊天面板：连接本机 `geese daemon`，展示任务/确认卡片/diff 并触发合并、丢弃、续聊 |
 
@@ -76,10 +76,16 @@ references: [render-gpu-cache]
 
 ### `animation-preview`
 
-用法 `animation-preview --workdir <工作目录>`，记录键 `model`，记录的是模型文件名 + 路径（工作目录内为相对路径）。模型**只**来自记录或文件对话框，对话框初始目录为工作目录。
+用法 `animation-preview --workdir <工作目录>`，记录键 `model`，记录的是模型文件名 + 路径（工作目录内为相对路径）。模型**只**来自记录或文件对话框，对话框初始目录为工作目录。左侧剪辑列表/子网格替换、底部播放控制与时间轴、右侧「动画编辑」面板，中央实时 3D 预览。
 
-- **加载走引擎真实路径**：`scene::import_scene(path, 8, 6)` 一次拿到网格 / 蒙皮 / `MaterialLibrary` / 节点层级 / `AnimationClip`，因此 `scene` 的默认 features（`physics` + `navmesh`）也被拖进来——`manifest.rs` 用了 `physics::` 而没有任何 `cfg` 门禁，关掉 feature 无法编译。这是接受的编译成本，不是遗漏。
+- **加载走引擎真实路径**：`scene::import_scene(path, 8, 6)` 一次拿到网格 / 蒙皮 / `MaterialLibrary` / 节点层级 / `AnimationClip`，因此 `scene` 的默认 features（`physics` + `navmesh`）也被拖进来——`manifest.rs` 用了 `physics::` 而没有任何 `cfg` 门禁，关掉 feature 无法编译。这是接受的编译成本，不是遗漏。`import_scene` 会自动应用模型旁的 `<model>.gltf.anim.json` sidecar（存在则整套替换 glTF 自带动画，见 `crates/scene/src/animation_manifest.rs`；格式错误直接报错）。
 - **每帧**：`Scene::update_animation(&mut player, dt)`；播放时 `dt` 为真实帧间隔，暂停/拖动时间轴时传 `0.0` 原地重采样。`avatar::sample_clip` 每次调用都会先把所有节点重置回 `base_transform` 再采样，所以 `dt = 0` 是定位到任意时间的合法手段，不需要第二套采样代码。
+- **动画编辑**（右侧面板；逻辑在 `src/edit.rs`，纯逻辑带单测）：
+  - 剪辑：新建空白剪辑、复制（`_copy` 去重）、删除（至少保留一个）、改名、时长；裁剪区间 `[start,end]`（Linear/Step 在边界采样补关键帧；CubicSpline 保留区间内原关键帧）；「拼接下一个」把当前剪辑与下一个合并成新剪辑（相同 `(target_node, property, interpolation)` 通道按时间合并、事件标记顺延）。
+  - 通道与关键帧：选通道后可改插值（linear/step/cubic_spline，涉及 cubic 时输出展开/收缩并把切线置零）、在当前预览时间插入关键帧（按当前通道采样值）、选关键帧改时间（自动重排）与值（平移/缩放 `[x,y,z]`，旋转四元数 `[x,y,z,w]`；CubicSpline 只改 value token）、删除关键帧。
+  - 事件标记：在当前预览时间添加命名事件、逐条改时间/名称、删除；按时间排序。
+  - 保存：`保存 .anim.json` 把当前全部剪辑写 `<model>.gltf.anim.json`（2 空格 pretty + 末尾换行）；sidecar 是文本真源，导入时整套替换 glTF 动画；`geese run --watch` 监听 `.anim.json` 触发场景重载即可看到修改后的动画。编辑后界面标「● 未保存」，未保存不影响当前预览内存中的采样。
+  - 已知限制：不能在编辑器里给空剪辑新建通道（只能编辑 glTF/sidecar 已有通道）；CubicSpline 切线不可编辑；四元数分量直接编辑不做归一化；裁剪区间外的标记丢弃；sidecar 重名剪辑保存报错。
 - **渲染**：`Scene::render_queue(&scene_renderer, None)` —— `None` 表示不做视锥/octree 剔除，被动画驱动的对象一律参与（`update_animation` 不重建 octree，动画物体也只走 `dynamic_indices`）。
 - UI：左栏剪辑列表（点选即切剪辑并从头播）、底部 ComboBox + 播放/暂停/重置 + 可拖动时间轴（拖动期间暂停、松手恢复原播放状态）、底部状态栏显示文件名/路径/关节数/剪辑数/工作目录。
 
@@ -151,7 +157,7 @@ references: [render-gpu-cache]
 ## 非目标
 
 - 不做骨骼线框/关节可视化、地面网格与坐标轴。
-- 不做速度倍率、循环开关、动画 marker 事件提示（原 `crates/editor/src/animation_panel.rs` 有过）。
+- 不做速度倍率、循环开关、动画 marker 运行时触发提示（原 `crates/editor/src/animation_panel.rs` 有过）。
 - 不支持把文件拖进窗口加载（模型一律走「记录 → 对话框」）。
 - 不做运行中切换工作目录，也不迁移旧 `%APPDATA%\geese\` 记录。
 - 不做工作目录内的文件浏览器（选模型仍用系统原生对话框，只是以工作目录为初始目录）。

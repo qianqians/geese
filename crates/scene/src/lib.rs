@@ -6,6 +6,7 @@ pub mod character_animation;
 pub mod manifest;
 pub mod prefab_manifest;
 pub mod prefab_loader;
+pub mod animation_manifest;
 pub mod avatar_manifest;
 pub mod loader;
 pub mod primitives;
@@ -352,8 +353,12 @@ pub fn import_scene(
     max_objects: usize,
     max_depth: usize,
 ) -> Result<Scene, Box<dyn std::error::Error>> {
-    let (gltf, buffers, images) = load(path)?;
-    import_scene_from_data(&gltf, &buffers, &images, max_objects, max_depth)
+    let (gltf, buffers, images) = load(path.clone())?;
+    let mut scene = import_scene_from_data(&gltf, &buffers, &images, max_objects, max_depth)?;
+    // 相邻的 `<model>.anim.json`（动画编辑器保存）存在时整套替换 glTF 动画。
+    animation_manifest::apply_sidecar_from_path(&path, &mut scene.animations)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    Ok(scene)
 }
 
 /// 从预加载的 GLTF 数据构建场景。

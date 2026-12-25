@@ -9,12 +9,14 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use agent_panel::AgentPanel;
+use avatar::Interpolation;
 use camera::{Camera, CameraMode};
 use cgmath::Point3;
 use edit_prefs::Prefs;
 use egui::Color32;
 use render::Light;
 
+use crate::edit;
 use crate::model::LoadedModel;
 
 /// 记录文件：`<工作目录>/.data/animation-preview.json`。
@@ -33,6 +35,23 @@ enum Action {
     ApplySwap(usize),
     RestoreSelected,
     RestoreAll,
+    // ── 动画剪辑编辑 ──
+    NewClip,
+    DuplicateClip,
+    DeleteClip,
+    JoinNextClip,
+    RenameClip(String),
+    SetClipDuration(f32),
+    TrimClip { start: f32, end: f32 },
+    SetInterpolation(Interpolation),
+    AddKeyframe,
+    DeleteKeyframe(usize),
+    SetKeyTime { index: usize, time: f32 },
+    SetKeyValue { index: usize, values: Vec<f32> },
+    AddMarker { time: f32, name: String },
+    DeleteMarker(usize),
+    SetMarker { index: usize, time: f32, name: String },
+    SaveSidecar,
 }
 
 pub struct PreviewApp {
@@ -52,6 +71,16 @@ pub struct PreviewApp {
     source_picker_open: bool,
     /// 最近一次替换失败的原因，显示在子网格段落下。
     swap_error: Option<String>,
+    /// 动画编辑：当前选中的通道 / 关键帧。
+    selected_channel: usize,
+    selected_key: Option<usize>,
+    /// 新事件标记名输入框。
+    new_marker_name: String,
+    /// 裁剪区间（秒）。
+    trim_start: f32,
+    trim_end: f32,
+    /// sidecar 保存结果提示。
+    sidecar_status: Option<String>,
     prefs: Prefs,
     last_frame: Instant,
     pub lights: Vec<Light>,
@@ -87,6 +116,12 @@ impl PreviewApp {
             selected_submesh: 0,
             source_picker_open: false,
             swap_error: None,
+            selected_channel: 0,
+            selected_key: None,
+            new_marker_name: String::new(),
+            trim_start: 0.0,
+            trim_end: 0.0,
+            sidecar_status: None,
             prefs,
             last_frame: Instant::now(),
             lights: vec![
@@ -138,6 +173,11 @@ impl PreviewApp {
                 self.swap_error = None;
                 let name = model.name.clone();
                 self.model = Some(model);
+                self.selected_channel = 0;
+                self.selected_key = None;
+                self.trim_start = 0.0;
+                self.trim_end = self.model.as_ref().map(|model| model.duration()).unwrap_or(0.0);
+                self.sidecar_status = None;
                 self.prefs.set(PREFS_KEY, name, path);
             }
             Err(err) => {
@@ -207,6 +247,11 @@ impl PreviewApp {
                     .width_range(280.0..=760.0)
                     .show(ctx, |ui| app.agent.ui(ui));
             }
+            egui::SidePanel::right("animation_editor")
+                .resizable(true)
+                .default_width(380.0)
+                .width_range(300.0..=720.0)
+                .show(ctx, |ui| app.editor_panel(ui, &mut actions));
             // 中央不画背景，让 main.rs 渲染的 3D 画面透出来。
             egui::CentralPanel::default()
                 .frame(egui::Frame::none())
@@ -219,9 +264,15 @@ impl PreviewApp {
             match action {
                 Action::OpenDialog => self.open_model_dialog(),
                 Action::SelectClip(index) => {
+                    let mut duration = 0.0;
                     if let Some(model) = &mut self.model {
                         model.select_clip(index);
+                        duration = model.duration();
                     }
+                    self.selected_channel = 0;
+                    self.selected_key = None;
+                    self.trim_start = 0.0;
+                    self.trim_end = duration;
                     self.playing = true;
                 }
                 Action::Seek(time) => {
@@ -255,7 +306,610 @@ impl PreviewApp {
                     }
                     self.swap_error = None;
                 }
+                Action::NewClip => {
+                    let mut duration = 0.0;
+                    if let Some(model) = &mut self.model {
+                        let index = edit::add_blank_clip(&mut model.scene.animations, "new_clip");
+                        model.mark_clips_edited();
+                        model.select_clip(index);
+                        duration = model.duration();
+                    }
+                    self.selected_channel = 0;
+                    self.selected_key = None;
+                    self.trim_start = 0.0;
+                    self.trim_end = duration;
+                    self.sidecar_status = None;
+                    self.error = None;
+                    self.playing = true;
+                }
+                Action::DuplicateClip => {
+                    if let Some(model) = &mut self.model {
+                        let current = model.current_clip();
+                        if let Some(index) = edit::duplicate_clip(&mut model.scene.animations, current) {
+                            model.mark_clips_edited();
+                            model.select_clip(index);
+                            let duration = model.duration();
+                            self.selected_channel = 0;
+                            self.selected_key = None;
+                            self.trim_start = 0.0;
+                            self.trim_end = duration;
+                            self.sidecar_status = None;
+                            self.error = None;
+                        }
+                    }
+                    self.playing = true;
+                }
+                Action::DeleteClip => {
+                    let mut duration = 0.0;
+                    let mut success = false;
+                    if let Some(model) = &mut self.model {
+                        let current = model.current_clip();
+                        if edit::delete_clip(&mut model.scene.animations, current) {
+                            let next = current.min(model.scene.animations.len().saturating_sub(1));
+                            model.mark_clips_edited();
+                            model.select_clip(next);
+                            duration = model.duration();
+                            success = true;
+                        }
+                    }
+                    if success {
+                        self.selected_channel = 0;
+                        self.selected_key = None;
+                        self.trim_start = 0.0;
+                        self.trim_end = duration;
+                        self.sidecar_status = None;
+                        self.error = None;
+                    } else {
+                        self.error = Some("至少保留一个剪辑".to_string());
+                    }
+                    self.playing = true;
+                }
+                Action::JoinNextClip => {
+                    let mut error = None;
+                    if let Some(model) = &mut self.model {
+                        let current = model.current_clip();
+                        let next = current + 1;
+                        if next < model.scene.animations.len() {
+                            let base = format!("{}_join", edit::clip_name(
+                                &model.scene.animations[current],
+                                current,
+                            ));
+                            match edit::join_clips(&mut model.scene.animations, current, next, &base) {
+                                Ok(index) => {
+                                    model.mark_clips_edited();
+                                    model.select_clip(index);
+                                    let duration = model.duration();
+                                    self.selected_channel = 0;
+                                    self.selected_key = None;
+                                    self.trim_start = 0.0;
+                                    self.trim_end = duration;
+                                    self.sidecar_status = None;
+                                }
+                                Err(err) => error = Some(err),
+                            }
+                        }
+                    }
+                    if let Some(err) = error {
+                        self.error = Some(err);
+                    } else {
+                        self.error = None;
+                    }
+                    self.playing = true;
+                }
+                Action::RenameClip(name) => {
+                    let mut edit_error = None;
+                    if let Some(model) = &mut self.model {
+                        let index = model.current_clip();
+                        if let Some(clip) = model.scene.animations.get_mut(index) {
+                            if let Err(err) = edit::rename_clip(clip, &name) {
+                                edit_error = Some(err);
+                            } else {
+                                model.mark_clips_edited();
+                            }
+                        }
+                    }
+                    self.error = edit_error;
+                    self.sidecar_status = None;
+                }
+                Action::SetClipDuration(duration) => {
+                    let mut edit_error = None;
+                    if let Some(model) = &mut self.model {
+                        let index = model.current_clip();
+                        if let Some(clip) = model.scene.animations.get_mut(index) {
+                            if let Err(err) = edit::set_duration(clip, duration) {
+                                edit_error = Some(err);
+                            } else {
+                                model.mark_clips_edited();
+                                self.trim_end = self.trim_end.min(duration);
+                            }
+                        }
+                    }
+                    self.error = edit_error;
+                    self.sidecar_status = None;
+                }
+                Action::TrimClip { start, end } => {
+                    let mut edit_error = None;
+                    if let Some(model) = &mut self.model {
+                        let index = model.current_clip();
+                        let trimmed = model
+                            .scene
+                            .animations
+                            .get(index)
+                            .ok_or_else(|| "当前没有剪辑".to_string())
+                            .and_then(|clip| edit::trim_clip(clip, start, end));
+                        match trimmed {
+                            Ok(clip) => {
+                                model.scene.animations[index] = clip;
+                                model.mark_clips_edited();
+                                self.trim_start = 0.0;
+                                self.trim_end = model.duration();
+                                self.selected_key = None;
+                            }
+                            Err(err) => edit_error = Some(err),
+                        }
+                    }
+                    self.error = edit_error;
+                    self.sidecar_status = None;
+                }
+                Action::SetInterpolation(interpolation) => {
+                    let mut edit_error = None;
+                    if let Some(model) = &mut self.model {
+                        let clip_index = model.current_clip();
+                        if let Some(channel) = model
+                            .scene
+                            .animations
+                            .get_mut(clip_index)
+                            .and_then(|clip| clip.channels.get_mut(self.selected_channel))
+                        {
+                            if let Err(err) = edit::set_interpolation(channel, interpolation) {
+                                edit_error = Some(err);
+                            } else {
+                                model.mark_clips_edited();
+                                self.selected_key = None;
+                            }
+                        }
+                    }
+                    self.error = edit_error;
+                    self.sidecar_status = None;
+                }
+                Action::AddKeyframe => {
+                    let mut edit_error = None;
+                    if let Some(model) = &mut self.model {
+                        let clip_index = model.current_clip();
+                        let time = model.time();
+                        if let Some(channel) = model
+                            .scene
+                            .animations
+                            .get_mut(clip_index)
+                            .and_then(|clip| clip.channels.get_mut(self.selected_channel))
+                        {
+                            match edit::insert_key(channel, time, None) {
+                                Ok(key_index) => {
+                                    self.selected_key = Some(key_index);
+                                    model.mark_clips_edited();
+                                }
+                                Err(err) => edit_error = Some(err),
+                            }
+                        }
+                    }
+                    self.error = edit_error;
+                    self.sidecar_status = None;
+                }
+                Action::DeleteKeyframe(index) => {
+                    if let Some(model) = &mut self.model {
+                        let clip_index = model.current_clip();
+                        let mut removed = false;
+                        let mut remaining = 0usize;
+                        if let Some(channel) = model
+                            .scene
+                            .animations
+                            .get_mut(clip_index)
+                            .and_then(|clip| clip.channels.get_mut(self.selected_channel))
+                        {
+                            if edit::remove_key(channel, index) {
+                                removed = true;
+                                remaining = channel.inputs.len();
+                            }
+                        }
+                        if removed {
+                            model.mark_clips_edited();
+                            self.selected_key = if remaining == 0 {
+                                None
+                            } else {
+                                Some(index.min(remaining - 1))
+                            };
+                        }
+                    }
+                    self.sidecar_status = None;
+                }
+                Action::SetKeyTime { index, time } => {
+                    let mut edit_error = None;
+                    if let Some(model) = &mut self.model {
+                        let clip_index = model.current_clip();
+                        if let Some(channel) = model
+                            .scene
+                            .animations
+                            .get_mut(clip_index)
+                            .and_then(|clip| clip.channels.get_mut(self.selected_channel))
+                        {
+                            if let Err(err) = edit::set_key_time(channel, index, time) {
+                                edit_error = Some(err);
+                            } else {
+                                model.mark_clips_edited();
+                                self.selected_key = None;
+                            }
+                        }
+                    }
+                    self.error = edit_error;
+                    self.sidecar_status = None;
+                }
+                Action::SetKeyValue { index, values } => {
+                    let mut edit_error = None;
+                    if let Some(model) = &mut self.model {
+                        let clip_index = model.current_clip();
+                        if let Some(channel) = model
+                            .scene
+                            .animations
+                            .get_mut(clip_index)
+                            .and_then(|clip| clip.channels.get_mut(self.selected_channel))
+                        {
+                            if let Err(err) = edit::set_key_value(channel, index, &values) {
+                                edit_error = Some(err);
+                            } else {
+                                model.mark_clips_edited();
+                            }
+                        }
+                    }
+                    self.error = edit_error;
+                    self.sidecar_status = None;
+                }
+                Action::AddMarker { time, name } => {
+                    let mut edit_error = None;
+                    if let Some(model) = &mut self.model {
+                        let clip_index = model.current_clip();
+                        if let Some(clip) = model.scene.animations.get_mut(clip_index) {
+                            match edit::add_marker(clip, time, &name) {
+                                Ok(()) => model.mark_clips_edited(),
+                                Err(err) => edit_error = Some(err),
+                            }
+                        }
+                    }
+                    self.error = edit_error;
+                    self.sidecar_status = None;
+                }
+                Action::DeleteMarker(index) => {
+                    if let Some(model) = &mut self.model {
+                        let clip_index = model.current_clip();
+                        if let Some(clip) = model.scene.animations.get_mut(clip_index) {
+                            if edit::remove_marker(clip, index) {
+                                model.mark_clips_edited();
+                            }
+                        }
+                    }
+                    self.sidecar_status = None;
+                }
+                Action::SetMarker { index, time, name } => {
+                    let mut edit_error = None;
+                    if let Some(model) = &mut self.model {
+                        let clip_index = model.current_clip();
+                        if let Some(clip) = model.scene.animations.get_mut(clip_index) {
+                            match edit::set_marker(clip, index, time, &name) {
+                                Ok(()) => model.mark_clips_edited(),
+                                Err(err) => edit_error = Some(err),
+                            }
+                        }
+                    }
+                    self.error = edit_error;
+                    self.sidecar_status = None;
+                }
+                Action::SaveSidecar => {
+                    let mut message = None;
+                    let mut edit_error = None;
+                    if let Some(model) = &mut self.model {
+                        match model.save_animation_sidecar() {
+                            Ok(path) => message = Some(format!("已保存 {}", path.display())),
+                            Err(err) => edit_error = Some(format!("保存 sidecar 失败：{err}")),
+                        }
+                    }
+                    self.sidecar_status = message;
+                    self.error = edit_error;
+                }
             }
+        }
+    }
+
+    fn editor_panel(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        let Some(model) = &self.model else {
+            ui.label(egui::RichText::new("先加载一个 glTF/GLB 模型").weak());
+            return;
+        };
+        let current = model.current_clip();
+        let time = model.time();
+        let dirty = model.clips_dirty();
+        let clips_len = model.clips.len();
+        let clip = model.scene.animations.get(current).cloned();
+        let node_names: Vec<Option<String>> = model.scene.nodes.iter().map(|n| n.name.clone()).collect();
+        let sidecar_path = scene::animation_manifest::sidecar_path_for(&model.path.to_string_lossy());
+
+        ui.horizontal(|ui| {
+            ui.heading("动画编辑");
+            if dirty {
+                ui.label(egui::RichText::new("● 未保存").color(Color32::from_rgb(0xe2, 0xb0, 0x4a)));
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("保存 .anim.json").clicked() {
+                    actions.push(Action::SaveSidecar);
+                }
+            });
+        });
+        ui.label(
+            egui::RichText::new(format!("sidecar：{}", sidecar_path.display()))
+                .weak()
+                .small(),
+        );
+        if let Some(status) = &self.sidecar_status {
+            ui.label(egui::RichText::new(status).weak().small());
+        }
+        ui.separator();
+
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("新建剪辑").clicked() {
+                actions.push(Action::NewClip);
+            }
+            if ui.button("复制").clicked() {
+                actions.push(Action::DuplicateClip);
+            }
+            if ui
+                .add_enabled(clips_len > 1, egui::Button::new("删除"))
+                .clicked()
+            {
+                actions.push(Action::DeleteClip);
+            }
+            if ui
+                .add_enabled(current + 1 < clips_len, egui::Button::new("拼接下一个"))
+                .clicked()
+            {
+                actions.push(Action::JoinNextClip);
+            }
+        });
+
+        if let Some(clip_data) = clip.as_ref() {
+            let mut name = edit::clip_name(clip_data, current);
+            ui.horizontal(|ui| {
+                ui.label("名称");
+                if ui
+                    .add(egui::TextEdit::singleline(&mut name).desired_width(150.0))
+                    .changed()
+                {
+                    actions.push(Action::RenameClip(name.clone()));
+                }
+                ui.label("时长");
+                let mut clip_duration = clip_data.duration;
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut clip_duration)
+                            .speed(0.02)
+                            .range(0.01..=10_000.0)
+                            .fixed_decimals(3),
+                    )
+                    .changed()
+                {
+                    actions.push(Action::SetClipDuration(clip_duration));
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("裁剪");
+                ui.add(
+                    egui::DragValue::new(&mut self.trim_start)
+                        .speed(0.02)
+                        .range(0.0..=clip_data.duration.max(0.0))
+                        .fixed_decimals(3),
+                );
+                ui.label("→");
+                ui.add(
+                    egui::DragValue::new(&mut self.trim_end)
+                        .speed(0.02)
+                        .range(0.0..=clip_data.duration.max(0.0))
+                        .fixed_decimals(3),
+                );
+                if ui.button("应用裁剪").clicked() {
+                    actions.push(Action::TrimClip {
+                        start: self.trim_start,
+                        end: self.trim_end,
+                    });
+                }
+            });
+
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new("通道").strong());
+            if clip_data.channels.is_empty() {
+                ui.label(egui::RichText::new("没有动画通道；可在下方新建剪辑后手工加通道？当前仅编辑已有/导入通道").weak().small());
+            }
+            if self.selected_channel >= clip_data.channels.len() {
+                self.selected_channel = 0;
+                self.selected_key = None;
+            }
+            let mut picked_channel: Option<usize> = None;
+            egui::ScrollArea::vertical()
+                .id_salt("animation_channels")
+                .max_height(120.0)
+                .show(ui, |ui| {
+                    for (channel_index, channel) in clip_data.channels.iter().enumerate() {
+                        let label = edit::channel_label(
+                            channel,
+                            node_names
+                                .get(channel.target_node)
+                                .and_then(|name| name.as_deref()),
+                        );
+                        if ui
+                            .selectable_label(self.selected_channel == channel_index, label)
+                            .clicked()
+                        {
+                            picked_channel = Some(channel_index);
+                        }
+                    }
+                });
+            if let Some(index) = picked_channel {
+                self.selected_channel = index;
+                self.selected_key = None;
+            }
+
+            if let Some(channel) = clip_data.channels.get(self.selected_channel) {
+                ui.horizontal(|ui| {
+                    ui.label("插值");
+                    let mut interpolation = channel.interpolation;
+                    let interpolation_label = match interpolation {
+                        Interpolation::Linear => "linear",
+                        Interpolation::Step => "step",
+                        Interpolation::CubicSpline => "cubic_spline",
+                    };
+                    egui::ComboBox::from_id_salt("animation_interpolation")
+                        .selected_text(interpolation_label)
+                        .show_ui(ui, |ui| {
+                            for (option, text) in [
+                                (Interpolation::Linear, "linear"),
+                                (Interpolation::Step, "step"),
+                                (Interpolation::CubicSpline, "cubic_spline"),
+                            ] {
+                                if ui
+                                    .selectable_value(&mut interpolation, option, text)
+                                    .changed()
+                                {
+                                    actions.push(Action::SetInterpolation(option));
+                                }
+                            }
+                        });
+                    if ui.button("+ 当前时间关键帧").clicked() {
+                        actions.push(Action::AddKeyframe);
+                    }
+                    ui.label(egui::RichText::new(format!("{:.2}s", time)).weak().small());
+                });
+
+                ui.label(egui::RichText::new(format!("关键帧（{}）", channel.inputs.len())).strong().small());
+                egui::ScrollArea::vertical()
+                    .id_salt("animation_keys")
+                    .max_height(110.0)
+                    .show(ui, |ui| {
+                        for key_index in 0..channel.inputs.len() {
+                            let value = edit::key_value(channel, key_index).unwrap_or_default();
+                            let value_text = value
+                                .iter()
+                                .map(|v| format!("{v:.2}"))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            let label = format!(
+                                "{:.3}s  [{}]",
+                                channel.inputs[key_index], value_text
+                            );
+                            if ui
+                                .selectable_label(self.selected_key == Some(key_index), label)
+                                .clicked()
+                            {
+                                self.selected_key = Some(key_index);
+                            }
+                        }
+                    });
+                if let Some(key_index) = self.selected_key {
+                    if key_index < channel.inputs.len() {
+                        let mut key_time = channel.inputs[key_index];
+                        let mut values = edit::key_value(channel, key_index).unwrap_or_default();
+                        let mut time_changed = false;
+                        let mut value_changed = false;
+                        ui.horizontal(|ui| {
+                            ui.label("时间");
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut key_time)
+                                        .speed(0.01)
+                                        .range(0.0..=10_000.0)
+                                        .fixed_decimals(3),
+                                )
+                                .changed()
+                            {
+                                time_changed = true;
+                            }
+                            if ui.small_button("删除关键帧").clicked() {
+                                actions.push(Action::DeleteKeyframe(key_index));
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("值");
+                            for value in values.iter_mut() {
+                                if ui
+                                    .add(egui::DragValue::new(value).speed(0.01).fixed_decimals(3))
+                                    .changed()
+                                {
+                                    value_changed = true;
+                                }
+                            }
+                        });
+                        if time_changed {
+                            actions.push(Action::SetKeyTime {
+                                index: key_index,
+                                time: key_time,
+                            });
+                        }
+                        if value_changed {
+                            actions.push(Action::SetKeyValue {
+                                index: key_index,
+                                values,
+                            });
+                        }
+                    }
+                }
+            }
+
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new(format!("事件标记（{}）", clip_data.markers.len())).strong());
+            egui::ScrollArea::vertical()
+                .id_salt("animation_markers")
+                .max_height(120.0)
+                .show(ui, |ui| {
+                    for (marker_index, marker) in clip_data.markers.iter().enumerate() {
+                        let mut marker_time = marker.time;
+                        let mut marker_name = marker.name.clone();
+                        ui.horizontal(|ui| {
+                            let time_changed = ui
+                                .add(
+                                    egui::DragValue::new(&mut marker_time)
+                                        .speed(0.01)
+                                        .range(0.0..=10_000.0)
+                                        .fixed_decimals(3),
+                                )
+                                .changed();
+                            let name_changed = ui
+                                .add(egui::TextEdit::singleline(&mut marker_name).desired_width(110.0))
+                                .changed();
+                            if time_changed || name_changed {
+                                actions.push(Action::SetMarker {
+                                    index: marker_index,
+                                    time: marker_time,
+                                    name: marker_name,
+                                });
+                            }
+                            if ui.small_button("删除").clicked() {
+                                actions.push(Action::DeleteMarker(marker_index));
+                            }
+                        });
+                    }
+                });
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.new_marker_name)
+                        .desired_width(130.0)
+                        .hint_text("事件名"),
+                );
+                if ui.button("在当前时间添加").clicked() {
+                    let name = std::mem::take(&mut self.new_marker_name);
+                    actions.push(Action::AddMarker { time, name });
+                }
+            });
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new("改完点「保存 .anim.json」写 <model>.gltf.anim.json；geese run --watch 会热重载。")
+                    .weak()
+                    .small(),
+            );
         }
     }
 
