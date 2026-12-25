@@ -15,6 +15,7 @@ path = "src/lib.rs"
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+avatar = { path = "../../crates/avatar" }
 toml = "0.8"
 log = "0.4"
 env_logger = "0.11"

@@ -6,6 +6,7 @@ pub mod build;
 pub mod cli;
 pub mod daemon;
 pub mod dev;
+pub mod animgraph;
 pub mod logview;
 pub mod script;
 pub mod jsonedit;

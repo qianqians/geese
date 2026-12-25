@@ -25,6 +25,7 @@ references: [tools-edit]
 | `geese cook [--force] [--check] [路径...]` | 把工程根作为 `--workdir` 前台拉起 `geese-cook`（`crates/asset` 的 `geese-cook` 二进制，`--features cooking`）：烘焙 `assets/` 下纹理与模型到 `.geese/cooked/`，按内容哈希增量，退出码跟随它；`--help` 打印 cook 用法 | 不在工程内 / 找不到二进制 |
 | `geese log [--follow\|-f] [--level <级别>] [--json]` | 读取 `<工程>/.geese/log/latest.ndjson`（运行时结构化日志）：按级别过滤（缺省 `info`；可用 trace/debug/info/warn/error，大小写不敏感），`--json` 输出原始 JSON 行，`--follow` 持续跟随（文件被新一次运行截断时从头读）；文件不存在时提示先跑 `geese run` 并退出码 1 | 不在工程内 / 文件不存在 |
 | `geese shader check` | 拉起 `geese-shader-check`（`crates/render` 二进制）：对全部 WESL 根 × 变体（base/instanced/skin/shadow）做 WESL 链接 + naga 解析 + naga 校验；工程有 `assets/shaders/` 用磁盘源，否则内嵌源；退出码 0/1 | 找不到二进制 / 校验失败 |
+| `geese anim-graph validate [--json] [路径...]` | 校验 `.anim-graph.json` 动画图文本真源（schema 与运行时共用 `avatar::AnimationGraphDoc`）：version/name/initial_state、参数类型/default、状态重名/speed/blend_tree（single、blend1d 参数与严格递增阈值）、迁移 from/to 与条件参数类型、不可达状态 warning；缺省扫描 `assets/anim_graphs`，给路径时只校验文件/目录；`--json` 输出 `{ok,checked_files,issues}`；有 error 退出码 1 | 不在工程内 / 参数错误 |
 | `geese set <文件> <json路径> <值> [--dry-run]` | 设置 JSON 字段（路径如 `objects[0].position`；值先按 JSON 解析否则按字符串）；规范化写回 + 只写变化 + 原子替换；`--dry-run` 不写盘 | 不在工程内 / 文件或路径/下标错误 |
 | `geese format [--check] [路径...]` | 规范化工程 `assets/` 下 `.json`（缺省全部；固定键序 + 2 空格 + 末尾换行，只写变化）；`--check` 只检查，有差异退出码 1 | 不在工程内 / JSON 解析失败 |
 | `geese inspect <文件>` | 摘要打印 `.scene.json`（模型/物件/Prefab/地形/粒子/音频/出生点）、`.material.json`（标量 + 贴图槽）、`.ui.json`（控件树） | 不在工程内 / JSON 解析失败 |
@@ -96,6 +97,18 @@ references: [tools-edit]
 运行时脚本错误策略由环境变量 `GEESE_SCRIPT_ON_ERROR` 控制并原样透传给调试窗口：缺省 `exit`（脚本错误写 traceback 日志后非零退出）；设为 `continue` 时错误写入 `.geese/log/latest.ndjson` 后继续运行，配合 `geese run --watch` 可在修好脚本后热重载恢复（见 `game-runtime-behaviors`）。
 
 启动 `geese ai` 时会把 `GEESE_CLI_BIN` 环境变量指向当前 `geese` 可执行文件，并将所在目录前置到 `PATH`，供 Agent 内部专属工具直接调用 `geese reload`。
+
+## `anim-graph validate` 子命令
+
+`geese anim-graph validate [--json] [路径...]` 校验动画图文本真源 `.anim-graph.json`（格式定义在 `crates/avatar/src/graph_doc.rs`，与运行时 `AnimationGraphDoc::to_state_machine` 共用一套校验，避免 CLI/编辑器/运行时漂移）：
+
+- 顶层：`version`/`name` 非空、`initial_state` 必须在 `states` 中、`states` 非空。
+- 参数：`name` 唯一且非空，`type` 只能是 `float` / `bool` / `trigger`；`float` default 须是数字、`bool` default 须是布尔、`trigger` 不接受 default。
+- 状态：名唯一且非空、`speed` 为正有限数；`blend_tree` 为 `single`（clip 非空）或 `blend1d`（parameter 必须已声明为 float、entries 非空且阈值严格递增、clip 非空）。
+- 迁移：`from`/`to` 状态存在、`duration` 非负有限；`condition` 为 `always` / `trigger{name}` / `float_greater|float_less{parameter,threshold}` / `float_in_range{parameter,min,max}` / `bool{parameter,value}`，参数必须存在且类型匹配（trigger 参数须为 trigger，float 条件须 float，bool 条件须 bool，`min <= max`）。
+- 从 `initial_state` 不可达的状态记为 warning（不影响退出码）。
+- 默认扫描 `<工程>/assets/anim_graphs/**/*.anim-graph.json`（跳过隐藏目录/符号链接，深度上限 8）；显式路径可为文件或目录（相对工程根或绝对路径）。`--json` 输出 `{ ok, checked_files, issues:[{file,level,message}] }`；存在 error 退出码 1，全部通过 0。
+- 运行时侧通过 `AnimationGraphDoc::referenced_clips()` 可拿到图中引用的剪辑名，`to_state_machine(clip_names)` 在剪辑缺失或校验失败时返回全部错误。
 
 ## `script schema` 子命令
 

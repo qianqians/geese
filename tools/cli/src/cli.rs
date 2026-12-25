@@ -162,6 +162,10 @@ pub enum Command {
     ScriptSchema(ScriptSchemaOptions),
     /// `script --help` / `script schema --help`
     ScriptHelp,
+    /// `anim-graph validate [--json] [路径...]`
+    AnimGraphValidate { json: bool, paths: Vec<String> },
+    /// `anim-graph --help`
+    AnimGraphHelp,
     /// `shader check`：离线校验全部 WESL 着色器（链接 + naga 校验）
     ShaderCheck,
     /// `set <文件> <json路径> <值> [--dry-run]`
@@ -197,6 +201,7 @@ pub const USAGE: &str = "\
   cook [--force] [--check] [路径...]  烘焙资产到 .geese/cooked（内容哈希增量；--check 只检查不改盘）
   log [--follow] [--level 级别] [--json]  查看运行时结构化日志 .geese/log/latest.ndjson
   script schema <py> [--class <类>]  反射 Python behavior 类的 props/类型，输出 JSON schema
+  anim-graph validate [--json] [路径...]  校验动画图 .anim-graph.json（缺省扫 assets/anim_graphs）
   shader check  离线校验全部 WESL 着色器（链接 + naga 校验，CI 可调）
   set <文件> <json路径> <值> [--dry-run]  设置 JSON 字段（规范化写回，只写变化）
   format [--check] [路径...]  规范化工程 assets 下的 JSON（--check 只检查不改盘，有差异退出码 1）
@@ -229,6 +234,24 @@ pub const BUILD_USAGE: &str = "\
 
 每个目标在各自 crate 目录里运行 `cargo build`，因此 `tools/.cargo/config.toml` 的静态 CRT
 等按目录查找的配置照常生效。`geese run` / 编辑器 / `geese cook` 本身不会自动构建，先跑 `geese build`。
+";
+
+/// `anim-graph` 子命令的用法（`geese anim-graph --help`）。
+pub const ANIM_GRAPH_USAGE: &str = "\
+用法：geese anim-graph validate [--json] [路径...]
+
+校验动画图文本真源 `.anim-graph.json`（schema 与运行时共用 avatar::AnimationGraphDoc）：
+- 检查 version/name/initial_state、参数类型与默认值；
+- 状态重名、speed、blend_tree（single / blend1d 参数与严格递增阈值）；
+- 迁移的 from/to 状态存在、duration 非负、condition 参数存在且类型匹配；
+- 从 initial_state 不可达的状态报 warning。
+
+选项：
+  --json      输出 { ok, checked_files, issues:[{file,level,message}] }
+  路径...    文件或目录（相对工程根或绝对路径）；省略时扫描 assets/anim_graphs
+  --help      显示本用法
+
+退出码：0 全部通过；1 存在 error；2 参数错误。
 ";
 
 /// `script` 子命令的用法（`geese script --help`）。
@@ -318,6 +341,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         }
         "log" => parse_log(rest),
         "script" => parse_script(rest),
+        "anim-graph" => parse_anim_graph(rest),
         "set" => parse_set(rest),
         "format" => parse_format(rest),
         "inspect" => parse_inspect(rest),
@@ -362,6 +386,40 @@ fn parse_daemon(rest: &[String]) -> Result<Command, String> {
         }
         Some(other) => Err(format!(
             "未知的 daemon 子命令：{other}（可用：start / stop / status）"
+        )),
+    }
+}
+
+/// 解析 `anim-graph` 的参数：`validate [--json] [路径...]` 或 `--help`。
+fn parse_anim_graph(rest: &[String]) -> Result<Command, String> {
+    match rest.first().map(String::as_str) {
+        None => Err("`anim-graph` 需要子命令：`anim-graph validate`".to_string()),
+        Some("help" | "--help" | "-h") => Ok(Command::AnimGraphHelp),
+        Some("validate") => {
+            let tail = &rest[1..];
+            if tail
+                .iter()
+                .any(|arg| matches!(arg.as_str(), "help" | "--help" | "-h"))
+            {
+                return Ok(Command::AnimGraphHelp);
+            }
+            let mut json = false;
+            let mut paths = Vec::new();
+            for arg in tail {
+                if arg == "--json" {
+                    json = true;
+                } else if arg.starts_with('-') {
+                    return Err(format!(
+                        "`anim-graph validate` 不认识参数：{arg}（可用：--json、[路径...]）"
+                    ));
+                } else {
+                    paths.push(arg.clone());
+                }
+            }
+            Ok(Command::AnimGraphValidate { json, paths })
+        }
+        Some(other) => Err(format!(
+            "未知的 anim-graph 子命令：{other}（只有 `anim-graph validate`）"
         )),
     }
 }
@@ -824,6 +882,32 @@ mod tests {
         assert!(parse(&args(&["shader", "bogus"])).is_err());
         assert!(parse(&args(&["shader", "check", "extra"])).is_err());
         assert!(parse(&args(&["build", "shaders"])).is_ok());
+    }
+
+    #[test]
+    fn anim_graph_validate_parses_flags_paths_and_help() {
+        assert_eq!(
+            parse(&args(&["anim-graph", "validate"])).unwrap(),
+            Command::AnimGraphValidate {
+                json: false,
+                paths: vec![],
+            }
+        );
+        assert_eq!(
+            parse(&args(&["anim-graph", "validate", "--json", "a.anim-graph.json", "assets/anim_graphs"])).unwrap(),
+            Command::AnimGraphValidate {
+                json: true,
+                paths: vec!["a.anim-graph.json".into(), "assets/anim_graphs".into()],
+            }
+        );
+        assert_eq!(parse(&args(&["anim-graph", "--help"])).unwrap(), Command::AnimGraphHelp);
+        assert_eq!(
+            parse(&args(&["anim-graph", "validate", "--help"])).unwrap(),
+            Command::AnimGraphHelp
+        );
+        assert!(parse(&args(&["anim-graph"])).is_err());
+        assert!(parse(&args(&["anim-graph", "bogus"])).is_err());
+        assert!(parse(&args(&["anim-graph", "validate", "--bogus"])).is_err());
     }
 
     #[test]

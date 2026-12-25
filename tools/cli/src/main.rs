@@ -9,7 +9,7 @@ use std::process::{Command as Process, Stdio};
 
 use geese_cli::cli::{self, Command, Editor};
 use geese_cli::project::{self, CreateOutcome};
-use geese_cli::{binaries, build, daemon, dev, jsonedit, logview, script, validate};
+use geese_cli::{animgraph, binaries, build, daemon, dev, jsonedit, logview, script, validate};
 
 fn main() {
     env_logger::init();
@@ -30,6 +30,10 @@ fn main() {
         }
         Ok(Command::ScriptHelp) => {
             print!("{}", cli::SCRIPT_USAGE);
+            0
+        }
+        Ok(Command::AnimGraphHelp) => {
+            print!("{}", cli::ANIM_GRAPH_USAGE);
             0
         }
         Err(message) => {
@@ -64,6 +68,8 @@ fn execute(command: Command) -> Result<i32, String> {
         Command::Log(options) => run_log(&cwd, &options),
         Command::ScriptSchema(options) => run_script_schema(&cwd, &options),
         Command::ScriptHelp => Ok(0),
+        Command::AnimGraphValidate { json, paths } => animgraph::run(&cwd, json, &paths),
+        Command::AnimGraphHelp => Ok(0),
         Command::ShaderCheck => run_shader_check(&cwd),
         Command::Set(options) => run_set(&cwd, &options),
         Command::Format(options) => run_format(&cwd, &options),
