@@ -48,7 +48,18 @@ references: [tools-cli, tools-edit]
 
 ## 错误策略
 
-读文件、编译、找不到类、类没继承 `behavior`、`start`/`update`/`end` 抛异常 —— 一律变成 `Err`，调用方 `log::error!` 后**让进程非零退出**（用户明确要求「写日志然后崩掉」）。不静默跳过、不每帧重试：脚本写坏时宁可什么都看不到，也不要一个看似正常实则不动的场景。
+读文件、编译、找不到类、类没继承 `behavior`、`__init__`/`start`/`update`/`end` 抛异常 —— 一律收集成 `Err` 或按策略记日志。错误消息会附上 Python 标准 traceback（`traceback.format_exception`，含 `File "...", line N`），写进 `log::error!`，因此终端与 `.geese/log/latest.ndjson` / `geese log --level error` 都能看到并定位到脚本行号。
+
+默认策略 `exit`（保持用户既定契约）：调用方 `log::error!` 后**让进程非零退出**；不静默跳过、不每帧重试。`GEESE_SCRIPT_ON_ERROR=continue`（别名 `log`/`keep`/`ignore`；大小写不敏感；其它值警告后按 `exit`）把策略切换为开发/编辑器预览模式：
+
+- `__init__`/`start` 失败：记录错误（含 traceback），跳过该实例（`start` 失败的实例标记为停用），其它脚本继续；
+- `update` 失败：记录错误并停用该实例（避免每帧重复打日志），其它脚本继续，进程不退出；
+- `end` 失败：记录错误后继续清理其余实例，不退出；
+- 场景签名变化（首次加载/场景重载）时准备新实例失败：记录错误、清掉旧实例并记住本次签名（不每帧重试），进程继续；
+- 热重载 `.py` 时准备新实例失败：**保留上一版可用实例继续运行**，只记日志；下一次修改 `.py` 会再次触发 `reload`。
+- 退出路径（关窗/Esc）在 `continue` 下 `end()` 出错只记日志，不强制退出码 1。
+
+补充：`BehaviorHost::new` 从环境变量读取策略；`BehaviorHost::new_with_policy` 供测试/调用方显式指定。`python_runtime::run_game` 与 `GameState` 事件循环都按同一策略处理未被宿主消化的错误。
 
 ## 构建与运行前提
 
@@ -63,8 +74,8 @@ references: [tools-cli, tools-edit]
 - 变更分类与动作：
   - `.material.json` / 贴图 → 从**基准材质库**（glTF + 内置兜底，不含补丁）重建材质库（重新应用 `.material.json` 与贴图槽），重建 `SceneRenderer`，并清空 `WgpuSceneRenderer` 的资源缓存（贴图句柄可能复用旧下标）；不动场景节点/物理/脚本。
   - 当前场景文件 / `.gltf`/`.glb` / `.prefab.json` → 整场景重载（重新读场景与材质，物理世界重建，**相机/窗口状态保留**）；场景重载后强制重建全部 behavior 脚本。
-  - `.py` → `BehaviorHost::reload`：旧实例 `end()` → 清空模块缓存（重新读源码）→ 按当前场景重新实例化并 `start()`。
-- 失败策略：重载失败保留上一版场景/材质并写 `log::error!`，不退出窗口；`geese reload` 仍是重启进程的兵底手段。
+  - `.py` → `BehaviorHost::reload`：重新从磁盘读模块（新模块缓存）并准备新实例 → 旧实例逆序 `end()` → 换入新实例正序 `start()`。`GEESE_SCRIPT_ON_ERROR=continue` 下准备阶段失败（语法/导入/构造错误）保留旧实例继续运行并记 traceback 日志，修复后再次改动 `.py` 自动恢复；默认 `exit` 下仍返回 `Err` 让进程退出。
+- 失败策略：重载失败保留上一版场景/材质/脚本并写 `log::error!`，不退出窗口；`geese reload` 仍是重启进程的兵底手段。
 
 ## 游戏内 UI（`game_ui`）
 

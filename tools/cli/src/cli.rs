@@ -202,7 +202,9 @@ pub const USAGE: &str = "\
   help          显示本用法
 
 环境变量：
-  GEESE_BIN_DIR  先到这个目录找编辑器/运行时/Agent 二进制
+  GEESE_BIN_DIR             先到这个目录找编辑器/运行时/Agent 二进制
+  GEESE_SCRIPT_ON_ERROR     behavior 脚本错误策略：exit（缺省，记日志后非零退出）/ continue（记 traceback 日志后继续）
+  GEESE_PYTHON              script schema 使用的 Python 解释器（缺省依次尝试 python、python3）
 ";
 
 /// `build` 子命令的用法（`geese build --help`）。

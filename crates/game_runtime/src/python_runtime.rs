@@ -296,6 +296,7 @@ fn logic_thread_main(
         // 2) behavior 脚本
         #[cfg(feature = "behaviors")]
         {
+            let exit_on_error = state.behavior_host.exits_on_error();
             let outcome = Python::with_gil(|py| -> PyResult<bool> {
                 state.behavior_host.sync(py, &state.scene)?;
                 if state.behavior_host.is_empty() {
@@ -310,7 +311,9 @@ fn logic_thread_main(
                 Ok(_) => {}
                 Err(error) => {
                     log::error!("[behavior] {error}");
-                    std::process::exit(1);
+                    if exit_on_error {
+                        std::process::exit(1);
+                    }
                 }
             }
         }
@@ -340,9 +343,14 @@ fn logic_thread_main(
 
     // 退出前给 behavior 脚本一次 end()。
     #[cfg(feature = "behaviors")]
-    if let Err(error) = Python::with_gil(|py| state.behavior_host.end(py)) {
-        log::error!("[behavior] end() 出错：{error}");
-        std::process::exit(1);
+    {
+        let exit_on_error = state.behavior_host.exits_on_error();
+        if let Err(error) = Python::with_gil(|py| state.behavior_host.end(py)) {
+            log::error!("[behavior] end() 出错：{error}");
+            if exit_on_error {
+                std::process::exit(1);
+            }
+        }
     }
 }
 

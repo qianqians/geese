@@ -24,6 +24,56 @@ use scene::{Scene, ScriptDef};
 /// 内置模块名：脚本可 `from geese import behavior`。
 const MODULE_NAME: &str = "geese";
 
+/// 脚本出错策略的环境变量名。
+pub const SCRIPT_ERROR_POLICY_ENV: &str = "GEESE_SCRIPT_ON_ERROR";
+
+/// 脚本出错时进程怎么处理。
+///
+/// 默认 [`ScriptErrorPolicy::Exit`]：保持既有契约——打日志后非零退出，不静默跳过。
+/// 编辑器预览/`geese run --watch` 开发时可用环境变量设为 `continue`：错误（含完整
+/// Python traceback）写入结构化日志后继续运行；失败的脚本实例停用，热重载修复后恢复。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScriptErrorPolicy {
+    /// 打日志后进程以非零码退出（默认）。
+    Exit,
+    /// 打日志（含 traceback）后继续运行。
+    Continue,
+}
+
+impl ScriptErrorPolicy {
+    /// 解析策略名（大小写不敏感）：`exit` / `continue`（`log`/`keep` 等视为 continue）。
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "exit" | "abort" | "fail" | "crash" => Some(Self::Exit),
+            "continue" | "log" | "keep" | "ignore" => Some(Self::Continue),
+            _ => None,
+        }
+    }
+
+    /// 从 `GEESE_SCRIPT_ON_ERROR` 读取；缺省/非法值都退回默认 `exit`。
+    pub fn from_env() -> Self {
+        match std::env::var(SCRIPT_ERROR_POLICY_ENV) {
+            Ok(value) => match Self::parse(&value) {
+                Some(policy) => policy,
+                None => {
+                    log::warn!(
+                        "[behavior] 未知 {SCRIPT_ERROR_POLICY_ENV}={value:?}，按 exit 处理（可用：exit / continue）"
+                    );
+                    Self::Exit
+                }
+            },
+            Err(_) => Self::Exit,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Exit => "exit",
+            Self::Continue => "continue",
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Python 侧的两个类
 // ---------------------------------------------------------------------------
@@ -157,6 +207,8 @@ struct Instance {
     behavior: Py<PyAny>,
     class: String,
     path: PathBuf,
+    /// start/update 在 Continue 策略下失败后置 false，跳过后续 update/end。
+    active: bool,
 }
 
 /// 场景里所有脚本的集合。
@@ -170,8 +222,10 @@ pub struct BehaviorHost {
     modules: HashMap<PathBuf, Py<PyModule>>,
     /// 按场景声明顺序：`start` 正序，`end` 逆序。
     instances: Vec<Instance>,
-    /// 上一次构建时的脚本集合签名。
+    /// 上一次构建时的脚本集合签名（失败后也记下，避免每帧重试同一份坏脚本）。
     signature: u64,
+    /// 脚本出错策略（环境变量 `GEESE_SCRIPT_ON_ERROR`，默认 exit）。
+    policy: ScriptErrorPolicy,
 }
 
 impl BehaviorHost {
@@ -179,61 +233,90 @@ impl BehaviorHost {
     ///
     /// 不需要 GIL、不会失败——所以能在 `GameState::new` 里直接放进来。
     pub fn new(project_root: &Path) -> Self {
+        Self::new_with_policy(project_root, ScriptErrorPolicy::from_env())
+    }
+
+    /// 显式指定错误策略（编辑器预览/测试用）。
+    pub fn new_with_policy(project_root: &Path, policy: ScriptErrorPolicy) -> Self {
         Self {
             project_root: project_root.to_path_buf(),
             modules: HashMap::new(),
             instances: Vec::new(),
             signature: 0,
+            policy,
         }
     }
 
-    /// 强制重建（热重载）：`end()` 旧实例 → 清空模块缓存（重新读盘上的 `.py` 源码）
-    /// → 按当前场景重新 `sync()`（实例化并 `start()`）。
-    pub fn reload(&mut self, py: Python<'_>, scene: &Scene) -> PyResult<()> {
-        self.end(py)?;
-        self.modules.clear();
-        self.signature = 0;
-        self.sync(py, scene)
+    pub fn error_policy(&self) -> ScriptErrorPolicy {
+        self.policy
     }
 
-    /// 场景的脚本集合变了就重建：先 `end()` 旧的，再实例化 + `start()` 新的。
+    pub fn exits_on_error(&self) -> bool {
+        self.policy == ScriptErrorPolicy::Exit
+    }
+
+    /// 强制重建（热重载）：重新读取磁盘上的 `.py` 源码 → 全部 `end()` → 实例化 → `start()`。
     ///
-    /// 场景里没有脚本时什么也不做（`signature` 会记住空集合）。
+    /// Continue 策略下如果新脚本准备阶段（读文件/编译/构造）失败，**保留旧实例继续运行**，
+    /// 只把错误写进日志；下一次 `.py` 修改会再次触发 `reload`。
+    pub fn reload(&mut self, py: Python<'_>, scene: &Scene) -> PyResult<()> {
+        self.apply_rebuild(py, scene, true)
+    }
+
+    /// 场景的脚本集合变了就重建：先准备新实例，再 `end()` 旧的，最后 `start()` 新的。
     pub fn sync(&mut self, py: Python<'_>, scene: &Scene) -> PyResult<()> {
+        self.apply_rebuild(py, scene, false)
+    }
+
+    fn apply_rebuild(&mut self, py: Python<'_>, scene: &Scene, force: bool) -> PyResult<()> {
+        let policy = self.policy;
         let signature = scene_script_signature(scene);
-        if signature == self.signature {
+        if !force && signature == self.signature {
             return Ok(());
         }
-        self.end(py)?;
-        self.signature = signature;
 
         if self.instances_expected(scene) == 0 {
+            self.end_instances(py)?;
+            self.modules.clear();
+            self.signature = signature;
             return Ok(());
         }
 
-        register_geese_module(py)?;
-        for (object_index, object) in scene.objects.iter().enumerate() {
-            for script in &object.scripts {
-                let instance = self.instantiate(py, object_index, object, script)?;
-                self.instances.push(instance);
+        let (new_modules, new_instances) = match self.prepare_instances(py, scene) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                match policy {
+                    ScriptErrorPolicy::Exit => return Err(error),
+                    ScriptErrorPolicy::Continue => {
+                        log::error!("[behavior] {error}");
+                        self.signature = signature;
+                        if force {
+                            // 热重载失败：保留上一版可用实例继续跑，等下一次修改再试。
+                            return Ok(());
+                        }
+                        // 场景变化/首次加载失败：清掉旧实例，避免旧脚本写到新场景的错位对象。
+                        self.end_instances(py)?;
+                        self.modules.clear();
+                        return Ok(());
+                    }
+                }
             }
-        }
+        };
+
+        // 契约顺序：旧实例逆序 end() → 换入新实例 → 正序 start()。
+        self.end_instances(py)?;
+        self.modules = new_modules;
+        self.instances = new_instances;
+        self.signature = signature;
         log::info!("[behavior] 实例化 {} 个脚本", self.instances.len());
-        for instance in &self.instances {
-            instance
-                .behavior
-                .bind(py)
-                .call_method0("start")
-                .map_err(|error| script_error(&instance.path, &instance.class, "start", &error))?;
-        }
-        Ok(())
+        self.start_instances(py)
     }
 
     fn instances_expected(&self, scene: &Scene) -> usize {
         scene.objects.iter().map(|object| object.scripts.len()).sum()
     }
 
-    /// 场景里有脚本吗（决定调用方是否要每帧重算世界矩阵）。
+    /// 场景里有脚本吗（决定调用方是否要每帧重算世界矩阵 / 驱动 update）。
     pub fn is_empty(&self) -> bool {
         self.instances.is_empty()
     }
@@ -243,7 +326,11 @@ impl BehaviorHost {
 
     /// 每帧驱动：同步变换与 dt → `update(dt)` → 把脚本改过的变换写回对象节点。
     pub fn update(&mut self, py: Python<'_>, scene: &mut Scene, dt: f32) -> PyResult<()> {
+        let policy = self.policy;
         for instance in &mut self.instances {
+            if !instance.active {
+                continue;
+            }
             let Some(parts) = read_transform(scene, instance.object) else {
                 // 对象被删了：脚本留着但不再驱动（end 在退出时统一调）。
                 continue;
@@ -265,9 +352,17 @@ impl BehaviorHost {
                 continue;
             }
 
-            bound.call_method1("update", (dt,)).map_err(|error| {
-                script_error(&instance.path, &instance.class, "update", &error)
-            })?;
+            if let Err(error) = bound.call_method1("update", (dt,)) {
+                let wrapped = script_error(py, &instance.path, &instance.class, "update", &error);
+                match policy {
+                    ScriptErrorPolicy::Exit => return Err(wrapped),
+                    ScriptErrorPolicy::Continue => {
+                        log::error!("[behavior] {wrapped}（该实例已停用，等待热重载修复）");
+                        instance.active = false;
+                        continue;
+                    }
+                }
+            }
 
             let after = {
                 let base = base.borrow();
@@ -284,61 +379,115 @@ impl BehaviorHost {
 
     /// 逆序调用所有脚本的 `end()`（对象创建顺序的逆序）。
     pub fn end(&mut self, py: Python<'_>) -> PyResult<()> {
+        self.end_instances(py)
+    }
+
+    /// 逆序 end 并清空 `instances`；Exit 策略返回第一个错误，Continue 策略只记日志。
+    fn end_instances(&mut self, py: Python<'_>) -> PyResult<()> {
+        let policy = self.policy;
+        let mut first_error: Option<PyErr> = None;
         for instance in self.instances.iter().rev() {
-            instance
-                .behavior
-                .bind(py)
-                .call_method0("end")
-                .map_err(|error| script_error(&instance.path, &instance.class, "end", &error))?;
+            if !instance.active {
+                continue;
+            }
+            if let Err(error) = instance.behavior.bind(py).call_method0("end") {
+                let wrapped = script_error(py, &instance.path, &instance.class, "end", &error);
+                match policy {
+                    ScriptErrorPolicy::Exit => {
+                        if first_error.is_none() {
+                            first_error = Some(wrapped);
+                        }
+                    }
+                    ScriptErrorPolicy::Continue => {
+                        log::error!("[behavior] {wrapped}");
+                    }
+                }
+            }
         }
         self.instances.clear();
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    /// 构建一批新实例（不 `start`，不触碰旧实例）：读模块、取类、构造、补齐基类字段。
+    fn prepare_instances(
+        &self,
+        py: Python<'_>,
+        scene: &Scene,
+    ) -> PyResult<(HashMap<PathBuf, Py<PyModule>>, Vec<Instance>)> {
+        register_geese_module(py)?;
+        let mut modules: HashMap<PathBuf, Py<PyModule>> = HashMap::new();
+        let mut instances = Vec::new();
+        for (object_index, object) in scene.objects.iter().enumerate() {
+            for script in &object.scripts {
+                let path = resolve_script_path(&self.project_root, &script.path);
+                let module = self.load_module_into(py, &mut modules, &path)?;
+                let class = module.bind(py).getattr(script.class.as_str()).map_err(|error| {
+                    pyo3::exceptions::PyAttributeError::new_err(format!(
+                        "脚本 {} 里找不到类 `{}`：{error}",
+                        path.display(),
+                        script.class
+                    ))
+                })?;
+
+                let kwargs = props_to_kwargs(py, &script.props)?;
+                let behavior = class
+                    .call((), Some(&kwargs))
+                    .map_err(|error| script_error(py, &path, &script.class, "__init__", &error))?
+                    .unbind();
+
+                // 引擎负责补齐基类字段：子类自定义 `__init__` 不调 super 也能用。
+                {
+                    let base = behavior.bind(py).downcast::<PyBehavior>().map_err(|error| {
+                        pyo3::exceptions::PyTypeError::new_err(format!(
+                            "脚本 {} 的类 `{}` 没有继承 behavior：{error}",
+                            path.display(),
+                            script.class
+                        ))
+                    })?;
+                    let mut base = base.borrow_mut();
+                    base.entity_type = object.entity_type.clone();
+                }
+
+                instances.push(Instance {
+                    object: object_index,
+                    applied: [[0.0; 3], [0.0; 3], [1.0; 3]],
+                    behavior,
+                    class: script.class.clone(),
+                    path,
+                    active: true,
+                });
+            }
+        }
+        Ok((modules, instances))
+    }
+
+    fn start_instances(&mut self, py: Python<'_>) -> PyResult<()> {
+        let policy = self.policy;
+        for instance in &mut self.instances {
+            if let Err(error) = instance.behavior.bind(py).call_method0("start") {
+                let wrapped = script_error(py, &instance.path, &instance.class, "start", &error);
+                match policy {
+                    ScriptErrorPolicy::Exit => return Err(wrapped),
+                    ScriptErrorPolicy::Continue => {
+                        log::error!("[behavior] {wrapped}");
+                        instance.active = false;
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
-    fn instantiate(
-        &mut self,
+    fn load_module_into(
+        &self,
         py: Python<'_>,
-        object_index: usize,
-        object: &scene::SceneObject,
-        script: &ScriptDef,
-    ) -> PyResult<Instance> {
-        let path = resolve_script_path(&self.project_root, &script.path);
-        let module = self.load_module(py, &path)?;
-        let class = module.bind(py).getattr(script.class.as_str()).map_err(|error| {
-            pyo3::exceptions::PyAttributeError::new_err(format!(
-                "脚本 {} 里找不到类 `{}`：{error}",
-                path.display(),
-                script.class
-            ))
-        })?;
-
-        let kwargs = props_to_kwargs(py, &script.props)?;
-        let behavior = class.call((), Some(&kwargs))?.unbind();
-
-        // 引擎负责补齐基类字段：子类自定义 `__init__` 不调 super 也能用。
-        {
-            let base = behavior.bind(py).downcast::<PyBehavior>().map_err(|error| {
-                pyo3::exceptions::PyTypeError::new_err(format!(
-                    "脚本 {} 的类 `{}` 没有继承 behavior：{error}",
-                    path.display(),
-                    script.class
-                ))
-            })?;
-            let mut base = base.borrow_mut();
-            base.entity_type = object.entity_type.clone();
-        }
-
-        Ok(Instance {
-            object: object_index,
-            applied: [[0.0; 3], [0.0; 3], [1.0; 3]],
-            behavior,
-            class: script.class.clone(),
-            path,
-        })
-    }
-
-    fn load_module(&mut self, py: Python<'_>, path: &Path) -> PyResult<Py<PyModule>> {
-        if let Some(module) = self.modules.get(path) {
+        modules: &mut HashMap<PathBuf, Py<PyModule>>,
+        path: &Path,
+    ) -> PyResult<Py<PyModule>> {
+        if let Some(module) = modules.get(path) {
             return Ok(module.clone_ref(py));
         }
 
@@ -346,26 +495,40 @@ impl BehaviorHost {
             pyo3::exceptions::PyIOError::new_err(format!("读取脚本 {} 失败：{error}", path.display()))
         })?;
         let module_name = module_name_for(path);
-        let code = std::ffi::CString::new(source)
-            .map_err(|_| pyo3::exceptions::PyValueError::new_err(
-                format!("脚本 {} 含 NUL 字节，无法编译", path.display()),
-            ))?;
 
         // 先把基类放进模块字典再执行源码：脚本里 `class X(behavior)` 不写 import 也能用。
-        // （不能用 `PyModule::from_code`——它边创建边执行，来不及注入。）
+        // 用 builtins.compile 显式带 filename（不能用 py.run——它固定写 "<string>"，
+        // 报错 traceback 就定位不到真实脚本路径/行号）。
         let module = PyModule::new(py, &module_name)?;
         let geese = py.import(MODULE_NAME)?;
         module.setattr("behavior", geese.getattr("behavior")?)?;
         module.setattr("audio_play", geese.getattr("audio_play")?)?;
         module.setattr("audio_stop", geese.getattr("audio_stop")?)?;
         let globals = module.dict();
-        py.run(&code, Some(&globals), None)
-            .map_err(|error| pyo3::exceptions::PyRuntimeError::new_err(
-                format!("执行脚本 {} 失败：{error}", path.display()),
-            ))?;
+        let builtins = py.import("builtins")?;
+        let filename = path.to_string_lossy().into_owned();
+        let code = builtins
+            .call_method1("compile", (source, filename, "exec"))
+            .map_err(|error| {
+                let detail = format_py_error_detail(py, &error);
+                pyo3::exceptions::PyRuntimeError::new_err(format!(
+                    "编译脚本 {} 失败：{detail}",
+                    path.display()
+                ))
+            })?;
+        builtins
+            .getattr("exec")
+            .and_then(|exec| exec.call1((code, &globals)).map(|_| ()))
+            .map_err(|error| {
+                let detail = format_py_error_detail(py, &error);
+                pyo3::exceptions::PyRuntimeError::new_err(format!(
+                    "执行脚本 {} 失败：{detail}",
+                    path.display()
+                ))
+            })?;
 
         let module = module.unbind();
-        self.modules.insert(path.to_path_buf(), module.clone_ref(py));
+        modules.insert(path.to_path_buf(), module.clone_ref(py));
         Ok(module)
     }
 }
@@ -554,16 +717,42 @@ fn write_transform(scene: &mut Scene, object_index: usize, parts: [[f32; 3]; 3])
     node.local_transform.scale = scale.into();
 }
 
-fn script_error(path: &Path, class: &str, hook: &str, error: &PyErr) -> PyErr {
-    let message = Python::with_gil(|py| {
-        error
-            .value(py)
-            .str()
-            .map(|text| text.to_string_lossy().into_owned())
-            .unwrap_or_else(|_| format!("{error:?}"))
-    });
+/// Python 异常 → 可读消息 + 标准 traceback（含 `File "...", line N`，供 Console/`geese log` 定位）。
+fn format_py_error_detail(py: Python<'_>, error: &PyErr) -> String {
+    let message = error
+        .value(py)
+        .str()
+        .map(|text| text.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| format!("{error:?}"));
+    let traceback = format_py_traceback(py, error);
+    if traceback.trim().is_empty() {
+        message
+    } else {
+        format!("{message}\n{traceback}")
+    }
+}
+
+fn format_py_traceback(py: Python<'_>, error: &PyErr) -> String {
+    let formatted: PyResult<String> = (|| {
+        let module = py.import("traceback")?;
+        let traceback: Py<PyAny> = match error.traceback(py) {
+            Some(traceback) => traceback.unbind().into_any(),
+            None => py.None(),
+        };
+        let lines = module.call_method1(
+            "format_exception",
+            (error.get_type(py), error.value(py), traceback),
+        )?;
+        let lines: Vec<String> = lines.extract()?;
+        Ok(lines.concat())
+    })();
+    formatted.unwrap_or_default()
+}
+
+fn script_error(py: Python<'_>, path: &Path, class: &str, hook: &str, error: &PyErr) -> PyErr {
+    let detail = format_py_error_detail(py, error);
     pyo3::exceptions::PyRuntimeError::new_err(format!(
-        "脚本 {} 的类 `{class}` 在 {hook}() 里出错：{message}",
+        "脚本 {} 的类 `{class}` 在 {hook}() 里出错：{detail}",
         path.display()
     ))
 }
@@ -585,6 +774,23 @@ mod tests {
             resolve_script_path(root, absolute),
             PathBuf::from(absolute)
         );
+    }
+
+    #[test]
+    fn script_error_policy_parses_exit_and_continue_aliases() {
+        for value in ["exit", "EXIT", "abort", "fail", " crash "] {
+            assert_eq!(ScriptErrorPolicy::parse(value), Some(ScriptErrorPolicy::Exit), "{value}");
+        }
+        for value in ["continue", "Continue", "log", "keep", "ignore"] {
+            assert_eq!(
+                ScriptErrorPolicy::parse(value),
+                Some(ScriptErrorPolicy::Continue),
+                "{value}"
+            );
+        }
+        assert_eq!(ScriptErrorPolicy::parse("bogus"), None);
+        assert_eq!(ScriptErrorPolicy::Exit.as_str(), "exit");
+        assert_eq!(ScriptErrorPolicy::Continue.as_str(), "continue");
     }
 
     #[test]

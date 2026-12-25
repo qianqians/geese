@@ -93,6 +93,8 @@ references: [tools-edit]
 
 启动调试窗口时会把 Python 的 `sys.base_prefix` 前置到子进程 `PATH`：`geese_game` 链接了 `python3XX.dll`，而 PATH 上通常只有 python 的启动 shim（见 `game-runtime-behaviors`）。
 
+运行时脚本错误策略由环境变量 `GEESE_SCRIPT_ON_ERROR` 控制并原样透传给调试窗口：缺省 `exit`（脚本错误写 traceback 日志后非零退出）；设为 `continue` 时错误写入 `.geese/log/latest.ndjson` 后继续运行，配合 `geese run --watch` 可在修好脚本后热重载恢复（见 `game-runtime-behaviors`）。
+
 启动 `geese ai` 时会把 `GEESE_CLI_BIN` 环境变量指向当前 `geese` 可执行文件，并将所在目录前置到 `PATH`，供 Agent 内部专属工具直接调用 `geese reload`。
 
 ## `script schema` 子命令

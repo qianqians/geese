@@ -240,6 +240,22 @@ mod tests {
     }
 
     #[test]
+    fn multiline_traceback_message_is_preserved_in_text_output() {
+        let line = serde_json::json!({
+            "ts": 4000,
+            "level": "ERROR",
+            "target": "geese_game::behaviors",
+            "message": "脚本 scripts/x.py 的类 `X` 在 update() 里出错：boom\nTraceback (most recent call last):\n  File \"scripts/x.py\", line 3, in update\nRuntimeError: boom"
+        })
+        .to_string();
+        let lines = filter_lines(&line, Level::Error, false);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("scripts/x.py\", line 3"), "{}", lines[0]);
+        assert!(lines[0].contains('\n'), "traceback 多行必须在文本输出保留");
+        assert!(lines[0].contains("RuntimeError: boom"));
+    }
+
+    #[test]
     fn log_path_is_under_geese_dir() {
         let path = log_path(Path::new("proj"));
         assert!(path.ends_with(".geese/log/latest.ndjson"));

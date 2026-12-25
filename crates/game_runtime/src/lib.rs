@@ -1238,9 +1238,12 @@ fn shutdown_behaviors(state: &mut GameState) {
     if state.behaviors.is_empty() {
         return;
     }
+    let policy = state.behaviors.error_policy();
     if let Err(error) = pyo3::Python::with_gil(|py| state.behaviors.end(py)) {
         log::error!("[behavior] end() 出错：{error}");
-        std::process::exit(1);
+        if policy == crate::behaviors::ScriptErrorPolicy::Exit {
+            std::process::exit(1);
+        }
     }
 }
 
@@ -1401,6 +1404,7 @@ pub fn run_event_loop(
                 // ── behavior 脚本：场景里的脚本集合变了就重建，然后每帧 update ──
                 #[cfg(feature = "behaviors")]
                 {
+                    let exit_on_error = state.behaviors.exits_on_error();
                     let GameState { behaviors, scene, .. } = &mut state;
                     let outcome = pyo3::Python::with_gil(|py| -> pyo3::PyResult<bool> {
                         if scripts_dirty {
@@ -1420,7 +1424,9 @@ pub fn run_event_loop(
                         Ok(false) => {}
                         Err(error) => {
                             log::error!("[behavior] {error}");
-                            std::process::exit(1);
+                            if exit_on_error {
+                                std::process::exit(1);
+                            }
                         }
                     }
                 }
