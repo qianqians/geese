@@ -131,7 +131,7 @@ fn default_procedural_dimensions() -> [f32; 3] {
 /// 嵌套 Prefab 实例的变换覆写。
 ///
 /// 所有字段均为可选——未提供的字段使用被引用 Prefab 中定义的原始值。
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct PrefabOverrides {
     /// 位移覆写 (x, y, z)
     #[serde(skip_serializing_if = "Option::is_none")]

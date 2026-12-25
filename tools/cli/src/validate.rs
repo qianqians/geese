@@ -3,6 +3,7 @@
 //! 规则从 `tools/cli/agent/src/geese-extension.ts` 的 `validateProjectAssets` 下沉到这里，
 //! 让 CI、daemon（后台完成任务的自验门槛）和 AI Agent 走同一套实现，避免两套校验分叉。
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -80,15 +81,25 @@ pub fn validate_project(root: &Path, target: Option<&str>) -> ValidationReport {
                 &|name: &str| name.ends_with(".material.json"),
                 0,
             ));
+            found.extend(walk_files(
+                &root.join("assets/prefabs"),
+                root,
+                &|name: &str| name.ends_with(".prefab.json"),
+                0,
+            ));
             found
         }
     };
+
+    let meta_uuids = collect_meta_uuids(root);
 
     for full in targets {
         let rel = to_posix_relative(root, &full);
         report.checked_files.push(rel.clone());
         if rel.ends_with(".material.json") {
             validate_material(root, &full, &rel, &mut report);
+        } else if rel.ends_with(".prefab.json") {
+            validate_prefab(root, &full, &rel, &meta_uuids, &mut report);
         } else {
             validate_scene(root, &full, &rel, &mut report);
         }
@@ -360,6 +371,221 @@ fn validate_scene(root: &Path, full: &Path, rel_file: &str, report: &mut Validat
     }
 }
 
+/// 收集工程 assets/ 下所有 `.meta` 的 uuid（用于校验 prefab 的 model_uuid/prefab_ref）。
+fn collect_meta_uuids(root: &Path) -> HashSet<String> {
+    let mut uuids = HashSet::new();
+    let metas = walk_files(&root.join("assets"), root, &|name: &str| name.ends_with(".meta"), 0);
+    for path in metas {
+        if let Ok(text) = fs::read_to_string(&path) {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+                if let Some(uuid) = value.get("uuid").and_then(|v| v.as_str()) {
+                    if !uuid.trim().is_empty() {
+                        uuids.insert(uuid.to_string());
+                    }
+                }
+            }
+        }
+    }
+    uuids
+}
+
+fn validate_prefab(
+    _root: &Path,
+    full: &Path,
+    rel_file: &str,
+    meta_uuids: &HashSet<String>,
+    report: &mut ValidationReport,
+) {
+    let text = match fs::read_to_string(full) {
+        Ok(text) => text,
+        Err(err) => {
+            report.push(rel_file, format!("读取失败：{err}"));
+            return;
+        }
+    };
+    let data: serde_json::Value = match serde_json::from_str(&text) {
+        Ok(data) => data,
+        Err(err) => {
+            report.push(rel_file, format!("JSON 解析失败：{err}"));
+            return;
+        }
+    };
+    let Some(obj) = data.as_object() else {
+        report.push(rel_file, "Prefab 根节点必须是 JSON 对象");
+        return;
+    };
+    if !obj.get("version").and_then(|v| v.as_str()).map(|s| !s.trim().is_empty()).unwrap_or(false) {
+        report.push(rel_file, "缺少必填字符串字段 `version`");
+    }
+    if !obj.get("name").and_then(|v| v.as_str()).map(|s| !s.trim().is_empty()).unwrap_or(false) {
+        report.push(rel_file, "缺少必填字符串字段 `name`");
+    }
+    let Some(nodes) = obj.get("nodes").and_then(|v| v.as_array()) else {
+        report.push(rel_file, "`nodes` 必须是数组");
+        return;
+    };
+    if let Some(root_nodes) = obj.get("root_nodes") {
+        let Some(roots) = root_nodes.as_array() else {
+            report.push(rel_file, "`root_nodes` 必须是数组");
+            return;
+        };
+        for (idx, root_idx) in roots.iter().enumerate() {
+            match root_idx.as_u64() {
+                Some(value) if (value as usize) < nodes.len() => {}
+                Some(value) => report.push(
+                    rel_file,
+                    format!("root_nodes[{idx}] 下标越界：{value}（nodes 长度 {}）", nodes.len()),
+                ),
+                None => report.push(rel_file, format!("root_nodes[{idx}] 必须是非负整数")),
+            }
+        }
+    }
+    for (idx, item) in nodes.iter().enumerate() {
+        let label = format!("nodes[{idx}]");
+        let Some(node) = item.as_object() else {
+            report.push(rel_file, format!("{label} 必须是对象"));
+            continue;
+        };
+        if !node.get("name").and_then(|v| v.as_str()).map(|s| !s.trim().is_empty()).unwrap_or(false) {
+            report.push(rel_file, format!("{label}.name 必须是非空字符串"));
+        }
+        if let Some(children) = node.get("children") {
+            let Some(children) = children.as_array() else {
+                report.push(rel_file, format!("{label}.children 必须是数组"));
+                continue;
+            };
+            for (c_idx, child) in children.iter().enumerate() {
+                match child.as_u64() {
+                    Some(value) if (value as usize) < nodes.len() => {}
+                    Some(value) => report.push(
+                        rel_file,
+                        format!("{label}.children[{c_idx}] 下标越界：{value}"),
+                    ),
+                    None => report.push(
+                        rel_file,
+                        format!("{label}.children[{c_idx}] 必须是非负整数"),
+                    ),
+                }
+            }
+        }
+        let has_mesh = node.get("mesh").is_some();
+        let has_prefab_ref = node.get("prefab_ref").is_some();
+        if has_mesh && has_prefab_ref {
+            report.push(rel_file, format!("{label} 的 `mesh` 与 `prefab_ref` 互斥"));
+        }
+        if let Some(mesh) = node.get("mesh") {
+            let Some(mesh) = mesh.as_object() else {
+                report.push(rel_file, format!("{label}.mesh 必须是对象"));
+                continue;
+            };
+            match mesh.get("type").and_then(|v| v.as_str()) {
+                Some("model_ref") => {
+                    let uuid = mesh.get("model_uuid").and_then(|v| v.as_str()).unwrap_or("");
+                    if uuid.trim().is_empty() {
+                        report.push(rel_file, format!("{label}.mesh.model_uuid 必须是非空字符串"));
+                    } else if !meta_uuids.contains(uuid.trim()) {
+                        report.push(
+                            rel_file,
+                            format!(
+                                "{label}.mesh.model_uuid 引用的资源 UUID `{}` 不存在（assets/**/*.meta）",
+                                uuid.trim()
+                            ),
+                        );
+                    }
+                }
+                Some("procedural") => {
+                    let object_type = mesh.get("object_type").and_then(|v| v.as_str()).unwrap_or("");
+                    if !VALID_OBJECT_TYPES.contains(&object_type) {
+                        report.push(
+                            rel_file,
+                            format!(
+                                "{label}.mesh.object_type 无效（期望 plane/cube/sphere/cylinder，实际为 {object_type}）"
+                            ),
+                        );
+                    }
+                    for key in ["color", "dimensions"] {
+                        if mesh.get(key).is_some() && !is_vec_n(mesh.get(key), 3) {
+                            report.push(
+                                rel_file,
+                                format!("{label}.mesh.{key} 必须是长度为 3 的数值数组"),
+                            );
+                        }
+                    }
+                }
+                Some(other) => report.push(
+                    rel_file,
+                    format!("{label}.mesh.type 未知：{other}（可用 model_ref/procedural）"),
+                ),
+                None => report.push(rel_file, format!("{label}.mesh 缺少字段 `type`")),
+            }
+        }
+        if let Some(prefab_ref) = node.get("prefab_ref") {
+            let uuid = prefab_ref.as_str().unwrap_or("");
+            if uuid.trim().is_empty() {
+                report.push(rel_file, format!("{label}.prefab_ref 必须是非空字符串"));
+            } else if !meta_uuids.contains(uuid.trim()) {
+                report.push(
+                    rel_file,
+                    format!(
+                        "{label}.prefab_ref 引用的 Prefab UUID `{}` 不存在（assets/**/*.meta）",
+                        uuid.trim()
+                    ),
+                );
+            }
+        }
+        for section in ["transform", "overrides"] {
+            if let Some(value) = node.get(section) {
+                if !value.is_object() {
+                    report.push(rel_file, format!("{label}.{section} 必须是对象"));
+                    continue;
+                }
+                for key in ["translation", "rotation", "scale"] {
+                    if value.get(key).is_some() && !is_vec_n(value.get(key), 3) {
+                        report.push(
+                            rel_file,
+                            format!("{label}.{section}.{key} 必须是长度为 3 的数值数组"),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    // children 环检测
+    let mut state = vec![0u8; nodes.len()];
+    fn walk_cycle(
+        nodes: &[serde_json::Value],
+        index: usize,
+        state: &mut [u8],
+        rel_file: &str,
+        report: &mut ValidationReport,
+    ) {
+        if index >= nodes.len() {
+            return;
+        }
+        if state[index] == 1 {
+            report.push(rel_file, format!("nodes[{index}] 的 children 存在环"));
+            return;
+        }
+        if state[index] == 2 {
+            return;
+        }
+        state[index] = 1;
+        if let Some(children) = nodes[index].get("children").and_then(|v| v.as_array()) {
+            for child in children {
+                if let Some(child_idx) = child.as_u64().map(|n| n as usize) {
+                    walk_cycle(nodes, child_idx, state, rel_file, report);
+                }
+            }
+        }
+        state[index] = 2;
+    }
+    for idx in 0..nodes.len() {
+        if state[idx] == 0 {
+            walk_cycle(nodes, idx, &mut state, rel_file, report);
+        }
+    }
+}
+
 fn validate_material(root: &Path, full: &Path, rel_file: &str, report: &mut ValidationReport) {
     let text = match fs::read_to_string(full) {
         Ok(text) => text,
@@ -527,6 +753,68 @@ mod tests {
         assert!(joined.iter().any(|m| m.contains("base_color")), "{joined:?}");
         assert!(joined.iter().any(|m| m.contains("alpha.mode")), "{joined:?}");
         assert!(joined.iter().any(|m| m.contains("JSON 解析失败")), "{joined:?}");
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn prefab_validation_reports_structure_and_uuid_refs() {
+        let root = tmp("prefab");
+        fs::create_dir_all(root.join("assets/prefabs")).unwrap();
+        fs::write(root.join("assets/models/box.glb"), "dummy").unwrap();
+        fs::write(
+            root.join("assets/models/box.glb.meta"),
+            r#"{"version":1,"uuid":"model-uuid","asset_type":"model"}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("assets/prefabs/box.prefab.json"),
+            r#"{
+                "version": "1.0",
+                "name": "Box",
+                "nodes": [
+                    { "name": "Root", "children": [1], "mesh": { "type": "model_ref", "model_uuid": "model-uuid" } },
+                    { "name": "Glow", "mesh": { "type": "procedural", "object_type": "cube", "color": [1,0,0], "dimensions": [1,1,1] } }
+                ],
+                "root_nodes": [0]
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("assets/prefabs/box.prefab.json.meta"),
+            r#"{"version":1,"uuid":"prefab-uuid","asset_type":"prefab"}"#,
+        )
+        .unwrap();
+        let report = validate_project(&root, Some("assets/prefabs/box.prefab.json"));
+        assert!(report.ok, "{:?}", report.issues);
+        assert!(report.checked_files.iter().any(|f| f.ends_with("box.prefab.json")));
+
+        fs::write(
+            root.join("assets/prefabs/bad.prefab.json"),
+            r#"{
+                "version": "1.0",
+                "name": "Bad",
+                "nodes": [
+                    { "name": "A", "children": [1], "mesh": { "type": "procedural", "object_type": "cone" } },
+                    { "name": "B", "children": [0], "prefab_ref": "missing-uuid", "mesh": { "type": "model_ref", "model_uuid": "missing-model" } }
+                ],
+                "root_nodes": [0, 9]
+            }"#,
+        )
+        .unwrap();
+        let report = validate_project(&root, Some("assets/prefabs/bad.prefab.json"));
+        assert!(!report.ok);
+        let joined = report
+            .issues
+            .iter()
+            .map(|issue| issue.message.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("互斥"), "{joined}");
+        assert!(joined.contains("object_type"), "{joined}");
+        assert!(joined.contains("missing-model"), "{joined}");
+        assert!(joined.contains("missing-uuid"), "{joined}");
+        assert!(joined.contains("越界"), "{joined}");
+        assert!(joined.contains("环"), "{joined}");
         fs::remove_dir_all(&root).ok();
     }
 

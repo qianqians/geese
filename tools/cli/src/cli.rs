@@ -18,6 +18,7 @@ pub enum Editor {
     Scene,
     Material,
     Animation,
+    Prefab,
 }
 
 impl Editor {
@@ -27,6 +28,7 @@ impl Editor {
             Editor::Scene => "scene",
             Editor::Material => "material-editor",
             Editor::Animation => "animation-preview",
+            Editor::Prefab => "prefab-editor",
         }
     }
 
@@ -36,6 +38,7 @@ impl Editor {
             Editor::Scene => "scene",
             Editor::Material => "material",
             Editor::Animation => "animation",
+            Editor::Prefab => "prefab",
         }
     }
 
@@ -44,6 +47,7 @@ impl Editor {
             Editor::Scene => "场景编辑器",
             Editor::Material => "材质编辑器",
             Editor::Animation => "动画预览",
+            Editor::Prefab => "Prefab 编辑器",
         }
     }
 }
@@ -186,6 +190,7 @@ pub const USAGE: &str = "\
   scene         打开场景编辑器（工程根作为工作目录）
   material      打开材质编辑器
   animation     打开动画预览
+  prefab        打开 Prefab 编辑器（编辑 assets/prefabs/*.prefab.json）
   run [--watch] 拉起调试窗口：有 Python 游戏就跑游戏，否则预览工程场景（前台，Ctrl+C 结束；--watch 开启资产热重载）
   reload        重启当前调试窗口（读 `.geese/dev.json` 记下的进程）
   build         构建工程需要的运行时/编辑器/烘焙/校验工具（`geese build [--release] [game|editors|cook|shaders|all]`，见 `geese build --help`）
@@ -289,6 +294,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         "scene" => reject_extra("scene").map(|()| Command::OpenEditor(Editor::Scene)),
         "material" => reject_extra("material").map(|()| Command::OpenEditor(Editor::Material)),
         "animation" => reject_extra("animation").map(|()| Command::OpenEditor(Editor::Animation)),
+        "prefab" => reject_extra("prefab").map(|()| Command::OpenEditor(Editor::Prefab)),
         "run" => parse_run(rest),
         "reload" => reject_extra("reload").map(|()| Command::Reload),
         "build" => {
@@ -640,6 +646,12 @@ mod tests {
         );
         assert_eq!(Editor::Material.binary(), "material-editor");
         assert_eq!(Editor::Animation.dir(), "animation");
+        assert_eq!(
+            parse(&args(&["prefab"])).unwrap(),
+            Command::OpenEditor(Editor::Prefab)
+        );
+        assert_eq!(Editor::Prefab.binary(), "prefab-editor");
+        assert_eq!(Editor::Prefab.dir(), "prefab");
     }
 
     #[test]

@@ -66,6 +66,10 @@ impl Binary {
                 "tools/edit/animation/target/debug",
                 "tools/edit/animation/target/release",
             ],
+            Binary::Editor(Editor::Prefab) => &[
+                "tools/edit/prefab/target/debug",
+                "tools/edit/prefab/target/release",
+            ],
             Binary::Game => &[
                 "target/debug",
                 "target/release",

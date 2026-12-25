@@ -15,7 +15,7 @@ references: [render-gpu-cache]
 
 大而全的编辑器（原 `crates/editor/`）已整体移除——新增编辑能力时**优先加一个这样的小工具**，而不是重建一个多面板编辑器。`scene` 是这条规则的边界形态：它确实有三个面板，但职责仍然单一（只把 `.scene.json` 变成看得见的场景），不是原来那种一个窗口管全部资产、模式、打包、物理调试的全能编辑器。
 
-这三个工具和引擎运行时由 `geese` 命令行拉起（见 `tools-cli`）：`geese scene` / `material` / `animation` 找工程根并用 `--workdir` 传进来。
+这些工具和引擎运行时由 `geese` 命令行拉起（见 `tools-cli`）：`geese scene` / `material` / `animation` / `prefab` 找工程根并用 `--workdir` 传进来。
 
 统一的窗口栈：`winit 0.30` + `wgpu 22.1` + `egui / egui-winit / egui-wgpu 0.29`，3D 画面渲染到窗口背景，egui 叠在上面；相机的轨道交互只在指针不落在 UI 上时生效（`egui_ctx.wants_pointer_input()`）。
 
@@ -32,6 +32,7 @@ references: [render-gpu-cache]
 | `material/` | `material-editor` | 编辑工作目录下的 `assets/materials/*.material.json`，球体实时预览 |
 | `scene/` | `edit-scene`（bin `scene`） | 编辑工作目录下的 `assets/scenes/*.scene.json`：左栏拖模型、中间预览、右栏改 JSON |
 | `animation/` | `animation-preview` | 加载 glTF/GLB，播放/拖动它的骨骼动画剪辑，看蒙皮网格 |
+| `prefab/` | `prefab-editor`（bin `prefab-editor`） | 编辑工作目录下的 `assets/prefabs/*.prefab.json`：文件列表、节点树/属性表单、嵌套 Prefab 覆写、JSON 全文 |
 | `agent-panel/` | `agent-panel`（lib） | 共用 AI 后台开发聊天面板：连接本机 `geese daemon`，展示任务/确认卡片/diff 并触发合并、丢弃、续聊 |
 
 ## 工作目录（`--workdir`）
@@ -50,7 +51,7 @@ references: [render-gpu-cache]
 - 首次展开面板时读 `<工作目录>/.geese/daemon.json` 探测 daemon；不在线就用 `geese daemon start` 拉起（找不到 `geese` CLI 时报错提示先构建 `tools/cli`），完成 token 握手后订阅事件；非 git 工程显示「初始化 Git 仓库」按钮。
 - 面板提供历史任务列表（排队中/执行中/等待确认/验证中/待确认/已合并/已丢弃/失败）、聊天与流式文本、危险操作确认卡片（允许/拒绝）、diff 与改动文件、合并到当前分支/丢弃/继续对话调整/取消任务；待确认任务可点「预览」在隔离 worktree 里单独起调试窗口（不顶掉主工作区窗口），并显示预览 pid。
 - 编辑器窗口不在前台时，任务进入待确认或失败会发系统通知（Windows PowerShell `NotifyIcon` 气泡 / macOS `osascript` / 其它 Unix `notify-send`，后台线程启动，失败静默忽略，不引入平台 crate）；手动取消不通知。
-- 三个编辑器都挂载了同一面板：`scene` 在工具栏「AI 助手」开关，`material` 在左侧「材质」标题行「AI 助手」开关，`animation` 在左侧「剪辑」标题行「AI 助手」开关；展开后在右侧显示可调宽度面板。
+- 四个编辑器都挂载了同一面板：`scene` / `prefab` 在工具栏「AI 助手」开关，`material` 在左侧「材质」标题行「AI 助手」开关，`animation` 在左侧「剪辑」标题行「AI 助手」开关；展开后在右侧显示可调宽度面板。
 
 ## 共用约定：上次打开的东西（`edit-prefs`）
 
@@ -63,6 +64,15 @@ references: [render-gpu-cache]
 - 旧版本写在 `%APPDATA%\geese\` 的记录**不迁移也不读取**：新工作目录从空记录开始。迁移规则需要长期维护「哪些工作目录已迁移过」，而丢的只是一次「上次打开」的便利。
 
 ## 工具契约
+
+### `prefab-editor`
+
+用法 `prefab-editor --workdir <工作目录>`（包 `prefab-editor`），记录键 `prefab`（上次编辑的 `.prefab.json`）。窗口纯 egui（无 3D 预览）：左栏 Prefab 文件列表、中栏节点树与节点表单、右栏 JSON 全文，工具栏含新建/保存/重新载入/格式化/刷新列表/AI 助手，`Ctrl+S` 保存。
+
+- **文件**：递归扫描 `<工作目录>/assets/prefabs/*.prefab.json`（跳过隐藏目录/符号链接，深度上限 4）；新建/保存时规范化 2 空格 pretty + 末尾换行，并在缺失时自动补 `.prefab.json.meta`（由 `asset::meta::create_meta_for` 分配 UUID，场景编辑器可立即按 UUID 引用）。
+- **JSON 真源**：右侧全文可编辑；每次改动解析并刷新节点树/校验问题（JSON 解析失败只报错、禁用节点表单）。保存前做语义校验（`version`/`name` 非空、`nodes`/`root_nodes`、children 下标与环、`mesh` 与 `prefab_ref` 互斥、model_uuid/prefab_ref 非空、程序化类型与 color/dimensions、transform 三元数组），有问题拒绝保存并显示全部问题。
+- **节点编辑**（`src/prefab_edit.rs`，纯 JSON 操作，带单测）：节点树按 `root_nodes`/`children` 展开（环/孤儿安全显示）；新增 `组 / 方块 / 球 / 模型引用 / 嵌套 Prefab`（挂当前选中节点下，未选中作为根；节点名自动去重）；删除节点时其子节点提升到父级（或根），所有下标引用同步重排；父级 ComboBox 修改父子关系（校验自引用/后代成环，自动从旧父级/root_nodes 摘除）；名称、三轴变换；几何类型切换（组/模型引用/程序化网格/嵌套 Prefab，互斥字段自动清理）；程序化 `object_type`/颜色/尺寸、模型 `model_uuid`/`mesh_name`、嵌套 `prefab_ref` 与 `overrides`（平移/旋转/缩放可选覆写）。
+- **限制**：不含 3D 预览（实例化预览在 `scene` 编辑器与运行时）；physics/navmesh/character_controller 字段仍在右侧 JSON 编辑；无独立 `.prefab.json` 菜单撤销栈（JSON 全文改回即可）。
 
 ### `animation-preview`
 

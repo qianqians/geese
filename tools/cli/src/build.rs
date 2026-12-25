@@ -8,7 +8,7 @@
 //! - Python 游戏工程（`[game].type = "python"`）→ 在工程根 `cargo build`（与 `geese run`
 //!   的 `cargo run` 对应）。
 //!
-//! `editors` 目标：在仓库的 `tools/edit/{scene,material,animation}` 各自 `cargo build`。
+//! `editors` 目标：在仓库的 `tools/edit/{scene,material,animation,prefab}` 各自 `cargo build`。
 //! 每个 crate 都用自己的目录作为 cargo 的当前目录——这样 `tools/.cargo/config.toml`
 //! （工具静态 CRT）等按目录向上查找的配置才能生效。
 
@@ -161,6 +161,7 @@ const EDITORS: &[(&str, &str)] = &[
     ("场景编辑器", "scene"),
     ("材质编辑器", "material"),
     ("动画预览", "animation"),
+    ("Prefab 编辑器", "prefab"),
 ];
 
 fn existing_dir(dir: &Path) -> Result<PathBuf, String> {
@@ -199,6 +200,7 @@ mod tests {
             "tools/edit/scene",
             "tools/edit/material",
             "tools/edit/animation",
+            "tools/edit/prefab",
         ] {
             fs::create_dir_all(repo.join(dir)).unwrap();
         }
@@ -270,7 +272,7 @@ mod tests {
     }
 
     #[test]
-    fn editors_build_three_tools_in_their_own_dirs() {
+    fn editors_build_four_tools_in_their_own_dirs() {
         let root = workspace("editors");
         let repo = fake_repo(&root);
 
@@ -282,6 +284,7 @@ mod tests {
                 repo.join("tools/edit/scene"),
                 repo.join("tools/edit/material"),
                 repo.join("tools/edit/animation"),
+                repo.join("tools/edit/prefab"),
             ]
         );
         for step in &steps {

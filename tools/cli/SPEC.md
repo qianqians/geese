@@ -18,7 +18,7 @@ references: [tools-edit]
 | 命令 | 行为 | 失败 |
 | --- | --- | --- |
 | `geese create proj` | 当前目录建最小工程。当前目录**或任一上级**已有 `config/project.toml` → 打印工程路径、码 0、什么都不改；目录非空 → 报错码 1 | 目录非空 |
-| `geese scene` / `material` / `animation` | 把工程根作为 `--workdir` 前台启动对应编辑器，退出码跟随编辑器 | 不在工程内 / 找不到二进制 |
+| `geese scene` / `material` / `animation` / `prefab` | 把工程根作为 `--workdir` 前台启动对应编辑器，退出码跟随编辑器 | 不在工程内 / 找不到二进制 |
 | `geese run [--watch]` | 前台拉起调试窗口并透传 stdio，退出码跟随子进程；`--watch` 给子进程设 `GEESE_WATCH=1`（运行时监听 `assets/` 做材质/场景/脚本热重载，不重启进程） | 见下 |
 | `geese reload` | 杀掉 `.geese/dev.json` 记录的调试窗口，再按记录的 argv 前台重拉 | 记录损坏时当作没有记录 |
 | `geese build [--release] [game\|editors\|cook\|shaders\|all]` | 在各自 crate 目录里 `cargo build`（见「`build` 子命令」）；某步失败立即停止并返回 cargo 的退出码 | 找不到仓库根 / 目录 / 工程 Cargo 入口 |
@@ -43,7 +43,7 @@ references: [tools-edit]
 | 目标 | 在哪构建 | 产物 |
 | --- | --- | --- |
 | `game`（缺省） | 场景预览工程：引擎仓库的 `crates/game_runtime`；Python 游戏工程（`[game].type = "python"`）：工程根（要求 `Cargo.toml`） | `geese_game` / 工程自己的可执行文件 |
-| `editors` | `tools/edit/scene`、`tools/edit/material`、`tools/edit/animation` 各一次 | scene / material-editor / animation-preview |
+| `editors` | `tools/edit/scene`、`tools/edit/material`、`tools/edit/animation`、`tools/edit/prefab` 各一次 | scene / material-editor / animation-preview / prefab-editor |
 | `cook` | `crates/asset`，`cargo build [--release] --bin geese-cook --features cooking` | geese-cook |
 | `shaders` | `crates/render`，`cargo build [--release] --bin geese-shader-check` | geese-shader-check |
 | `all` | `game` + `editors` + `cook` + `shaders` | — |
@@ -89,7 +89,7 @@ references: [tools-edit]
 
 ## 二进制查找
 
-顺序：`$GEESE_BIN_DIR` → `geese` 自己所在目录 → 仓库根下各 `target/{debug,release}` 或工具特定目录。仓库根 = 向上第一个含 `tools/edit` 的目录；`geese_game` 在 `target/` 与 `crates/game_runtime/target/` 两处都查；`geese-agent` 在 `tools/cli/agent/dist` 查找；`geese-cook` 在 `crates/asset/target/{debug,release}` 查找；`geese-shader-check` 在 `crates/render/target/{debug,release}` 查找。全都没有 → 报错码 1，列出找过的完整路径 + 该跑的构建命令（如 `cd tools/cli/agent && bun install && bun run build`）。
+顺序：`$GEESE_BIN_DIR` → `geese` 自己所在目录 → 仓库根下各 `target/{debug,release}` 或工具特定目录。仓库根 = 向上第一个含 `tools/edit` 的目录；`geese_game` 在 `target/` 与 `crates/game_runtime/target/` 两处都查；`geese-agent` 在 `tools/cli/agent/dist` 查找；`geese-cook` 在 `crates/asset/target/{debug,release}` 查找；`geese-shader-check` 在 `crates/render/target/{debug,release}` 查找；`prefab-editor` 在 `tools/edit/prefab/target/{debug,release}` 查找。全都没有 → 报错码 1，列出找过的完整路径 + 该跑的构建命令（如 `cd tools/cli/agent && bun install && bun run build`）。
 
 启动调试窗口时会把 Python 的 `sys.base_prefix` 前置到子进程 `PATH`：`geese_game` 链接了 `python3XX.dll`，而 PATH 上通常只有 python 的启动 shim（见 `game-runtime-behaviors`）。
 
@@ -115,7 +115,7 @@ references: [tools-edit]
 
 ## `validate` 子命令
 
-`geese validate [--json] [路径]` 校验工程下的 `.scene.json` 与 `.material.json`：JSON 语法、核心字段（scene 的 `version`/`name`/`objects`/`models`，material 的 `name`/`base_color`/`emissive`/`alpha.mode`）、模型文件与 Python behavior 脚本存在性及 `class <Class>` 定义。省略路径时扫 `assets/scenes` 与 `assets/materials`（跳过隐藏目录与符号链接，深度上限 8）；给路径时只校验该文件。`--json` 输出 `{ ok, checked_files, issues: [{ file, level, message }] }`；存在 error 时退出码 1。agent 的 `geese_validate_scene` 优先调本子命令，CLI 不可用时回退内置实现。
+`geese validate [--json] [路径]` 校验工程下的 `.scene.json`、`.material.json` 与 `.prefab.json`：JSON 语法、核心字段（scene 的 `version`/`name`/`objects`/`models`，material 的 `name`/`base_color`/`emissive`/`alpha.mode`，prefab 的 `version`/`name`/`nodes`/`root_nodes`、children 下标与环、`mesh`/`prefab_ref` 互斥、模型/Prefab UUID 引用存在性）、模型文件与 Python behavior 脚本存在性及 `class <Class>` 定义。省略路径时扫 `assets/scenes`、`assets/materials` 与 `assets/prefabs`（跳过隐藏目录与符号链接，深度上限 8）；给路径时只校验该文件。`--json` 输出 `{ ok, checked_files, issues: [{ file, level, message }] }`；存在 error 时退出码 1。agent 的 `geese_validate_scene` 优先调本子命令，CLI 不可用时回退内置实现。
 
 ## 守护进程（`daemon`）
 

@@ -218,7 +218,7 @@ impl ModelRef {
 }
 
 /// 3D 变换定义。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TransformDef {
     /// 位移 (x, y, z)
     #[serde(default)]
