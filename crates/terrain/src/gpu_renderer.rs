@@ -287,6 +287,45 @@ impl GpuTerrainRenderer {
         }
     }
 
+    /// 用调用方提供的地形快照更新 GPU 资源。
+    ///
+    /// 与 [`update`](Self::update) 等价，但数据来源不是 `TerrainStreamer` /
+    /// `TileLoader`（它们现在归逻辑线程所有），而是逻辑线程每 tick 发布的
+    /// `active`（坐标+LOD）与 `tiles`（逻辑侧加载好的 tile）。`tiles` 至少
+    /// 要包含所有尚未在 GPU 侧建立资源的 active tile。
+    pub fn update_snapshot(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        active: &[(TileCoord, u8)],
+        tiles: &[&TerrainTile],
+        cell_size: f32,
+    ) {
+        let active_set: std::collections::HashSet<TileCoord> =
+            active.iter().map(|(coord, _)| *coord).collect();
+
+        // 移除不再 active 的 tile 资源。
+        let to_remove: Vec<TileCoord> = self
+            .tile_resources
+            .keys()
+            .filter(|coord| !active_set.contains(coord))
+            .cloned()
+            .collect();
+        for coord in to_remove {
+            self.tile_resources.remove(&coord);
+        }
+
+        // 为还没有 GPU 资源的 active tile 建资源（数据来自逻辑线程快照）。
+        for &(coord, lod) in active {
+            if self.tile_resources.contains_key(&coord) {
+                continue;
+            }
+            if let Some(tile) = tiles.iter().copied().find(|tile| tile.coord == coord) {
+                self.create_tile_resources(device, queue, tile, cell_size, lod);
+            }
+        }
+    }
+
     fn create_tile_resources(
         &mut self,
         device: &wgpu::Device,

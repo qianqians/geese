@@ -43,6 +43,8 @@ pub struct FrameSnapshot {
     pub tick: u64,
     /// 相机 view-projection（列主序，与 `Camera::view_projection_raw` 相同）。
     pub view_projection: [[f32; 4]; 4],
+    /// 相机 view-projection 的逆（地形/粒子相机 uniform 用）。
+    pub inverse_view_projection: [[f32; 4]; 4],
     pub camera_position: [f32; 3],
     pub ambient: [f32; 3],
     pub lights: Vec<Light>,
@@ -104,6 +106,23 @@ impl FrameExtractor {
         lights: Vec<Light>,
         ambient: [f32; 3],
     ) -> FrameSnapshot {
+        let materials = Arc::new(scene.materials.clone());
+        self.extract_with_materials(scene, scene_renderer, camera, lights, ambient, materials)
+    }
+
+    /// 同 [`extract`](Self::extract)，但材质库用调用方给的 `Arc`。
+    ///
+    /// 原生预览路径的材质库带贴图像素，不能每 tick clone；逻辑侧只在材质
+    /// 变化（加载/热重载）时重建一次 `Arc<MaterialLibrary>`。
+    pub fn extract_with_materials(
+        &mut self,
+        scene: &Scene,
+        scene_renderer: &mut SceneRenderer,
+        camera: &Camera,
+        lights: Vec<Light>,
+        ambient: [f32; 3],
+        materials: Arc<MaterialLibrary>,
+    ) -> FrameSnapshot {
         self.tick = self.tick.wrapping_add(1);
         scene_renderer.set_camera_position(camera.camera_position_raw());
 
@@ -131,14 +150,23 @@ impl FrameExtractor {
         }
         // 不再被任何 draw 引用的网格缓存项丢弃（对象删除 / 换网格）。
         self.mesh_cache.retain(|id, _| seen.contains(id));
+        let inverse_view_projection = {
+            use cgmath::SquareMatrix;
+            camera
+                .view_projection_matrix()
+                .invert()
+                .unwrap_or_else(cgmath::Matrix4::identity)
+                .into()
+        };
 
         FrameSnapshot {
             tick: self.tick,
             view_projection: camera.view_projection_raw(),
+            inverse_view_projection,
             camera_position: camera.camera_position_raw(),
             ambient,
             lights,
-            materials: Arc::new(scene.materials.clone()),
+            materials,
             draws,
             stats: queue.stats,
         }
@@ -215,6 +243,7 @@ mod tests {
         FrameSnapshot {
             tick,
             view_projection: [[0.0; 4]; 4],
+            inverse_view_projection: [[0.0; 4]; 4],
             camera_position: [0.0; 3],
             ambient: [0.0; 3],
             lights: Vec::new(),
@@ -235,8 +264,8 @@ mod tests {
             producer.store(Arc::new(snapshot(2)));
         });
         let got = mailbox
-            .wait_for_tick(1, Duration::from_secs(2))
-            .expect("waiter should be woken by store");
+            .wait_for_tick(2, Duration::from_secs(2))
+            .expect("waiter should be woken until tick 2 is stored");
         assert_eq!(got.tick, 2, "只保留最新一份快照");
         handle.join().unwrap();
         assert_eq!(mailbox.load().unwrap().tick, 2);

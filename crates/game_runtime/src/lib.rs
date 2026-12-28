@@ -9,6 +9,8 @@ pub mod logging;
 pub mod audio_runtime;
 /// 逻辑线程 → 渲染线程的拥有所有权帧快照。
 pub mod frame;
+/// 原生预览路径的三线程运行时（逻辑 / 渲染 / 物理）。
+mod preview;
 
 #[cfg(feature = "python-runtime")]
 pub mod python_runtime;
@@ -82,6 +84,8 @@ impl GameCamera {
     pub fn update_aspect(&mut self, w: u32, h: u32) { self.inner.update_aspect(w, h); }
     pub fn view_projection(&self) -> [[f32;4];4] { self.inner.view_projection_raw() }
     pub fn camera_position(&self) -> [f32;3] { self.inner.camera_position_raw() }
+    /// 底层 `camera::Camera`（帧提取器用）。
+    pub(crate) fn inner(&self) -> &Camera { &self.inner }
 
     /// 视图投影矩阵的逆（地形/粒子相机 uniform 用）。
     pub fn inverse_view_projection(&self) -> [[f32; 4]; 4] {
@@ -1251,6 +1255,18 @@ fn shutdown_behaviors(state: &mut GameState) {
 fn shutdown_behaviors(_state: &mut GameState) {}
 
 pub fn run_event_loop(
+    event_loop: EventLoop<()>,
+    window: winit::window::Window,
+    project_dir: &str,
+    scene_file: &str,
+) {
+    crate::preview::run_preview(event_loop, window, project_dir, scene_file);
+}
+
+/// 旧单线程实现（桌面预览已改走 [`run_event_loop`] 的三线程 preview 路径；
+/// 保留给 iOS / WASM stub 引用的 `GameState` 编译兼容）。
+#[allow(dead_code)]
+fn legacy_run_event_loop(
     event_loop: EventLoop<()>,
     window: winit::window::Window,
     project_dir: &str,

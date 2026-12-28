@@ -1,9 +1,10 @@
 //! 运行时音频：rodio 后端初始化、场景音频自动播放、Python 脚本播放/停止命令队列。
 //!
-//! `AudioSystem`（rodio 的 `OutputStream`）不跨线程，所以音频系统只活在主线程的
-//! [`AudioRuntime`] 里；Python 脚本侧通过无锁命令队列（[`enqueue_play`] / [`enqueue_stop`]）
-//! 提交播放/停止请求，由 `GameState::update` 每帧 [`AudioRuntime::process_commands`] 消费。
-//! 没有可用音频设备（headless / 无声卡）时自动退回静默后端，不会崩。
+//! `AudioSystem`（rodio 的 `OutputStream`）不跨线程，所以 [`AudioRuntime`] 必须在
+//! 创建它的线程里更新和销毁。Python 脚本侧通过无锁命令队列（[`enqueue_play`] /
+//! [`enqueue_stop`]）提交播放/停止请求，由该线程每帧
+//! [`AudioRuntime::process_commands`] 消费：Native 预览路径的逻辑线程现在创建并
+//! 更新它。没有可用音频设备（headless / 无声卡）时自动退回静默后端，不会崩。
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
