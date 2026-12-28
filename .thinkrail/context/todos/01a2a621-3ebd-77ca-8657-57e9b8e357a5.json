@@ -112,11 +112,14 @@
         {
           "id": "t_9d8376f3a702",
           "title": "音频接入运行时与脚本 API",
-          "status": "pending",
+          "status": "done",
           "origin": "agent",
           "createdAt": "2026-12-24T05:54:42.031Z",
-          "updatedAt": "2026-12-24T05:54:42.031Z",
-          "note": "game_runtime 依赖 audio；场景或 Python 脚本可播放/停止音效；rodio 后端初始化"
+          "updatedAt": "2026-12-25T04:55:19.375Z",
+          "note": "game_runtime 依赖 audio；场景或 Python 脚本可播放/停止音效；rodio 后端初始化",
+          "summary": "- **`game_runtime::audio_runtime`**：`AudioRuntime::new` 尝试 `AudioSystem::try_with_rodio()`，无音频设备/失败退回静默 `with_null()` 并 warn；维护源缓存（路径→`SourceId`）与播放实例表（token→`Arc<dyn Sound>`）。\n- **场景音频**：`SceneManifest.audio: Vec<AudioClipDef>`（id/path/volume/looping/autoplay/channel，路径相对工程根）；`GameState::new` 自动播放 `autoplay`（缺省 true）条目，场景热重载时 `stop_all()` 后重播新清单。\n- **Python 脚本 API**：内置 `geese` 模块新增 `audio_play(path, volume=1.0, looping=false, channel=\"sfx\") -> token` 与 `audio_stop(token)`，并注入脚本全局可直接调用；脚本侧只写全局命令队列，主线程 `GameState::update` 每帧 `process_commands()` 消费（避免非 Send 的 rodio stream 跨线程）；失败只记日志不崩；每帧用相机位置更新 `Listener`。\n- 同步 `crates/game_runtime/SPEC.md`「音频」章节。测试用最小 WAV 在 null 后端验证自动播放/命令队列播放/停止/坏路径不 panic。",
+          "verification": "- `cd crates/game_runtime && cargo test --lib` → 25 passed, 0 failed（含 `audio_runtime::tests::scene_clips_autoplay_with_null_backend`、`python_command_queue_plays_and_stops`）\n- `bash scripts/test-all.sh` → exit 0（全部 crate 测试通过）",
+          "commitSubject": "运行时接入音频系统与脚本播放 API"
         },
         {
           "id": "t_babcb30d20eb",
@@ -232,29 +235,38 @@
         {
           "id": "t_ee6f139e6203",
           "title": "统一 cargo test 脚本与 CI 配置",
-          "status": "pending",
+          "status": "done",
           "origin": "agent",
           "createdAt": "2026-12-24T05:54:42.031Z",
-          "updatedAt": "2026-12-24T05:54:42.031Z",
-          "note": "枚举各 crate 测试（避开 tools 静态 CRT 污染）；CI 跑 validate/shader check/生成一致性"
+          "updatedAt": "2026-12-25T04:55:32.238Z",
+          "note": "枚举各 crate 测试（避开 tools 静态 CRT 污染）；CI 跑 validate/shader check/生成一致性",
+          "summary": "- 新增统一测试脚本 `scripts/test-all.sh`（bash）与 `scripts/test-all.ps1`（PowerShell）：逐个运行 `crates/` 下 19 个有测试的 crate + `crates/game_runtime` + `tools/cli` 的 `cargo test`，任一失败立即以非零退出。\n- 新增 `.github/workflows/ci.yml`：`test` job 在 ubuntu-latest / windows-latest 矩阵上跑统一测试脚本（Linux 预装 xkbcommon/wayland/x11/xcb/asound/pkg-config，rust 1.96.0 + rust-cache）；`tools` job 构建 `geese` CLI 与 `geese-shader-check`，跑 `geese shader check`、临时工程 `geese create proj → validate → cook → cook --check`，并对 `rpc/` Python 生成器做 `compileall -q` 语法检查。\n- 顺带修复 `asset::AsyncAssetCache::new`：改用多线程 tokio runtime（`worker_threads(1)`，asset 开 `rt-multi-thread`）——原来 current_thread runtime 的任务不会推进，导致 `async_loader` 3 个计时测试失败；现在全部通过。\n- 未完成（已披露）：CI 里的「RPC/Proto 生成后 diff 检查」只做了生成器脚本语法检查（生成器需要具体 IDL 输入/外部 protoc，未接入自动重生成 diff）。",
+          "verification": "- `bash scripts/test-all.sh` → exit 0；asset 35 / audio 19 / avatar 25 / camera 24 / config 4 / ecs 8 / event 10+1 / i18n 9 / input 16 / material 29 / math 10 / navmesh 7 / physics 5+4 / render 118 / save 5 / scene 63+4 / terrain 19 / ui 30 / vfx 10 / game_runtime 25 / tools/cli 76，全部 0 failed\n- GitHub Actions 工作流未在真实 GitHub runner 上执行（本机仅验证脚本与命令）",
+          "commitSubject": "新增统一 crate 测试脚本与 GitHub Actions CI"
         },
         {
           "id": "t_2f911b2116bb",
           "title": "geese shader check 离线校验",
-          "status": "pending",
+          "status": "done",
           "origin": "agent",
           "createdAt": "2026-12-24T05:54:42.031Z",
-          "updatedAt": "2026-12-24T05:54:42.031Z",
-          "note": "WESL 全量 root×variant 链接 + naga 校验；报告错误与变体统计；退出码供 CI"
+          "updatedAt": "2026-12-25T04:55:26.265Z",
+          "note": "WESL 全量 root×variant 链接 + naga 校验；报告错误与变体统计；退出码供 CI",
+          "summary": "- **`render::shader::check_all_shaders(Option<&Path>) -> ShaderCheckReport`**：枚举 `ShaderRoot::ALL`（29 个根）× 4 个使用变体（base/instanced/skin/shadow），逐项做 WESL 链接 → naga WGSL 解析 → naga 校验，收集 `{root, variant, stage, message}` 失败项与耗时/统计；工程存在 `assets/shaders/` 用磁盘源，否则内嵌源（不写盘）。\n- **二进制 `geese-shader-check`**（`crates/render/src/bin`）：`--workdir <工程根>` / `--help`，打印统计与失败明细；退出码 0 全过 / 1 有失败 / 2 参数错误。`naga` 从 dev-dependency 提升为 render 常规依赖。\n- **CLI `geese shader check`**：`binaries::Binary::ShaderCheck`（`crates/render/target/{debug,release}` 查找 + 构建提示）、`geese build shaders` 目标（`all` 展开包含 shaders）；USAGE、parse 单测与 `tools/cli/SPEC.md` 已更新。\n- 同步 render 单测 `check_all_shaders_embedded_passes`（断言 `checks == roots * variants` 且无失败）。",
+          "verification": "- `cd crates/render && cargo test` → 118 passed（含 `check_all_shaders_embedded_passes`）\n- `cd crates/render && cargo build --bin geese-shader-check && ./target/debug/geese-shader-check` → `根 29 个，变体 4 个，检查 116 项，通过 116，失败 0`，exit 0\n- CLI 实跑 `geese shader check`（临时工程）→ 同上输出，exit 0\n- `bash scripts/test-all.sh` → exit 0（tools/cli 76 passed，含 shader/build 解析单测）",
+          "commitSubject": "新增 geese shader check 离线着色器校验"
         },
         {
           "id": "t_b7eff25c15e5",
           "title": "最小测试资产库与 headless 离屏渲染 golden",
-          "status": "pending",
+          "status": "done",
           "origin": "agent",
           "createdAt": "2026-12-24T05:54:42.031Z",
-          "updatedAt": "2026-12-24T05:54:42.031Z",
-          "note": "最小 glTF/纹理/材质/场景样例；headless wgpu 渲染读回像素对比"
+          "updatedAt": "2026-12-25T04:55:37.086Z",
+          "note": "最小 glTF/纹理/材质/场景样例；headless wgpu 渲染读回像素对比",
+          "summary": "- 新增最小测试资产库 `tests/assets/`：`models/triangle.gltf` + `triangle.bin`、`textures/red.png`、`materials/red.material.json`（v2 贴图槽引用）、`scenes/basic.scene.json`（模型 + 程序化立方体 + 环境光/方向光）；`tests/README.md` 说明用途与 golden 更新方式。\n- 新增离屏渲染 golden 测试（`game_runtime::tests::headless_scene_render_matches_golden`）：headless wgpu 创建 Forward+ `WgpuSceneRenderer`，把 `basic.scene.json` 渲染到 128×96 `Rgba8UnormSrgb` 离屏目标并读回像素，与基线 `tests/golden/basic_128x96.rgba` 做带容差比较（平均通道差 < 3.0、大差异像素占比 ≤ 2%，且非背景像素 > 3%）；无 GPU 适配器自动跳过；`GEESE_UPDATE_GOLDEN=1` 重写基线。基线已生成并转 PNG 人工查看确认可见灰色三角形 + 红色立方体。\n- 顺带修复 `render::GpuProfiler::new`：设备未启用 `TIMESTAMP_QUERY` 时尚无条件创建 Timestamp QuerySet 会触发 wgpu 校验 panic；改为 query_set/resolve_buffer 存 `Option`，不支持时整体 no-op（使 Forward+ 在未开 timestamp 的测试设备/CI 上可正常渲染）。",
+          "verification": "- `cd crates/game_runtime && GEESE_UPDATE_GOLDEN=1 cargo test --lib headless_scene_render_matches_golden` → ok（生成 `tests/golden/basic_128x96.rgba`，49152 字节）\n- `cd crates/game_runtime && cargo test --lib headless_scene_render_matches_golden` → ok（基线比对通过）\n- `bash scripts/test-all.sh` → exit 0（game_runtime 25 passed，含 golden 测试）",
+          "commitSubject": "新增最小测试资产库与 headless 离屏渲染 golden"
         }
       ]
     },
@@ -265,29 +277,38 @@
         {
           "id": "t_9c73a444a755",
           "title": "scene 编辑器程序化 scale 修复与 glTF 导入缓存",
-          "status": "pending",
+          "status": "done",
           "origin": "agent",
           "createdAt": "2026-12-24T05:54:42.031Z",
-          "updatedAt": "2026-12-24T05:54:42.031Z",
-          "note": "loader 让 scale 作用到程序化网格；按内容哈希缓存 glTF 导入；只重建变化对象"
+          "updatedAt": "2026-12-25T04:55:41.755Z",
+          "note": "loader 让 scale 作用到程序化网格；按内容哈希缓存 glTF 导入；只重建变化对象",
+          "summary": "- **程序化物体 scale 修复**：`scene::loader` 所有程序化物体统一使用单位网格（plane 1×1、cube 1×1×1、sphere r=0.5、cylinder r=0.5 h=1）并把 `manifest.scale` 放到节点 `transform.scale`，修复 sphere/cylinder 忽略 scale（预览 1 倍尺寸）的问题；`local_aabb([-0.5,0.5]^3)` 经 world scale 后与几何一致。新增测试断言 sphere/cylinder/plane 的 AABB 尺寸与 `scale` 一致。\n- **glTF 导入缓存**：`scene::loader` 新增 `GltfImportCache`（按「路径 + FNV 内容哈希」缓存 `ImportedModel`：nodes/objects/materials/animations/skins/bounds，`stats()` 记录 miss/hit）；新增 `load_scene_from_manifest_cached(..., Option<&mut GltfImportCache>)`，原 `load_scene_from_manifest` 保持兼容（内部传 None）；`tools/edit/scene` 的 `SceneApp` 持有跨重建复用的 `import_cache`，未变化的 glTF 不再重新解析/构建。\n- 已披露取舍：每次编辑仍重建合并后的 `Scene` 与 GPU 队列（增量只在 glTF 导入层，未做对象级局部重建）。更新 `tools/edit/SPEC.md` 的已知限制说明。",
+          "verification": "- `cd crates/scene && cargo test --lib` → 63 passed（含新增 `procedural_primitives_apply_manifest_scale_via_node_transform`、`gltf_import_cache_hits_unchanged_and_misses_when_content_changes`）\n- `cd tools/edit/scene && cargo check` → 通过\n- `bash scripts/test-all.sh` → exit 0（scene 63+4、tools/cli 76 等全部通过）",
+          "commitSubject": "修复程序化物体缩放并新增 glTF 导入缓存"
         },
         {
           "id": "t_bb94f5fe989f",
           "title": "geese set/inspect/format 与共享原子写回",
-          "status": "pending",
+          "status": "done",
           "origin": "agent",
           "createdAt": "2026-12-24T05:54:42.031Z",
-          "updatedAt": "2026-12-24T05:54:42.031Z",
-          "note": "geese set <file> <json-path> <value>（--dry-run）；geese inspect scene/material；geese format --check；write_if_changed + 规范化 JSON + 原子 rename"
+          "updatedAt": "2026-12-25T04:55:46.443Z",
+          "note": "geese set <file> <json-path> <value>（--dry-run）；geese inspect scene/material；geese format --check；write_if_changed + 规范化 JSON + 原子 rename",
+          "summary": "- 新增 `tools/cli/src/jsonedit.rs` 公共编辑底座：JSON 路径 `parse_path`（`objects[0].position` / 键/下标）、`set_json_path`（缺键创建、下标越界报错）、`parse_value`（优先 JSON 否则字符串）、`normalize_json`（2 空格 + 固定键序 + 末尾换行）、`write_if_changed`（内容相同跳过 + 同目录 `.tmp` + rename 原子替换）、`collect_asset_json_files`、`read_json_file` 及 `summarize_file/scene/material/ui` 摘要；带完整单测。\n- CLI 新增子命令：`geese set <文件> <json路径> <值> [--dry-run]`、`geese format [--check] [路径...]`（缺省扫 `assets/` 下全部 `.json`；`--check` 有差异退出码 1）、`geese inspect <文件>`（场景/材质/UI 摘要）；USAGE、parse 单测、`tools/cli/SPEC.md` 同步。\n- 实跑临时工程：`set --dry-run` 不写盘、`set` 写入 `[1,2,3]`、`inspect` 输出场景摘要、未格式化 JSON 被 `format --check` 报告退出码 1、`format` 修复后再次 `--check` 退出 0。",
+          "verification": "- `cd tools/cli && cargo test` → 76 passed, 0 failed（含 jsonedit 路径/赋值/写回/收集/摘要、set/format/inspect 解析单测）\n- 临时工程实跑：`geese set … --dry-run`（文件不变）、`geese set …`（写入成功）、`geese inspect …`（摘要正确）、`geese format --check`（未格式化文件 → exit 1，格式化后 → exit 0）\n- `bash scripts/test-all.sh` → exit 0",
+          "commitSubject": "新增 geese set/format/inspect 与共享 JSON 原子写回"
         },
         {
           "id": "t_7b35d3e92c64",
           "title": "bundle 产物去时间戳与确定性测试",
-          "status": "pending",
+          "status": "done",
           "origin": "agent",
           "createdAt": "2026-12-24T05:54:42.031Z",
-          "updatedAt": "2026-12-24T05:54:42.031Z",
-          "note": "移除 BundleManifest.created_at；排序固定；同输入同字节。"
+          "updatedAt": "2026-12-25T04:55:50.327Z",
+          "note": "移除 BundleManifest.created_at；排序固定；同输入同字节。",
+          "summary": "- `crates/asset/src/bundle.rs`：`BundleManifest` 移除 `created_at`（原先写入 UNIX 秒导致同输入不同字节）；依赖闭包收集后按 UUID 排序再复制；`bundle.json` 的资产条目按 `(path, uuid)` 排序并加末尾换行，保证同输入产出同一份清单。\n- 新增单测 `bundle_manifest_is_deterministic_and_timestamp_free`：临时工程建两个资产 + `.meta`，连续打包两次，断言清单不含 `created_at`、除 `name` 外 JSON 完全一致、资产按 path 排序。\n- 范围说明：这一步只改 `BundleBuilder` 核心确定性；`geese bundle`/`geese package` CLI 入口仍留待 M1 打包步骤。",
+          "verification": "- `cd crates/asset && cargo test --lib` → 35 passed, 0 failed（含新 bundle 确定性测试与修复后的 async_loader 测试）\n- `bash scripts/test-all.sh` → exit 0（asset 35 / 其余 crate 全部通过）",
+          "commitSubject": "bundle 清单去时间戳并保证确定性输出"
         }
       ]
     },
@@ -298,29 +319,55 @@
         {
           "id": "t_55072c77845a",
           "title": "层级大纲：展示/选中/增删/改父级",
-          "status": "pending",
+          "status": "done",
           "origin": "agent",
           "createdAt": "2026-12-24T05:54:42.031Z",
-          "updatedAt": "2026-12-24T05:54:42.031Z",
-          "note": "scene 工具显示节点树并同步选中；增删对象/复制/改父级；搜索/过滤"
+          "updatedAt": "2026-12-25T05:55:30.956Z",
+          "note": "scene 工具显示节点树并同步选中；增删对象/复制/改父级；搜索/过滤",
+          "summary": "- **场景清单/加载层级支持**：`ModelRef.parent`、`SceneObjectDef.{id,parent}` 可选字段（缺省不序列化，旧文件兼容）；`scene::loader` 记录 model 根节点与 object 根节点的 `id -> 节点下标`，所有节点建好后解析 parent（跳过缺失父级/自引用/成环），设置子节点 `parent` 并加入父节点 `children`，由 `update_world_transforms` 传播世界变换。新增 loader 测试验证 object 与 glTF model 根节点父级平移继承。\n- **场景编辑器层级大纲**（`tools/edit/scene/src/hierarchy.rs` 纯 JSON 逻辑 + `app.rs` 左侧面板）：从当前 JSON 文本构建 models/objects/prefab_instances 树（父在前、子缩进、深度遍历、成环退化根），支持搜索过滤保留祖先；点击选中（`Selection` 枚举，与后续视口/Inspector 共用）；新增程序化物体 `+cube/sphere/cylinder/plane`（选中 model/object 时自动补 id 并挂到其下）、复制（`<id>_copy` 去重）、删除（清理指向被删 id 的 parent）、改父级 ComboBox（校验存在/自引用/成环/排除后代候选）；所有修改走 JSON 文本真源 + `request_apply()` 立即应用/自动保存。预览中以黄色方框标出选中条目的本地平移位置。\n- 更新 `tools/edit/SPEC.md` 的 `scene` 章节。",
+          "verification": "- `cd tools/edit/scene && cargo test` → 24 passed（新增 hierarchy 8 个单测：树构建/过滤/新增/复制/删除清理/父级校验/候选排除/旧对象补 id/循环输入不挂死）\n- `cd crates/scene && cargo test --lib` → 64 passed（新增 `manifest_parent_links_objects_and_model_roots`）\n- `bash scripts/test-all.sh`（待本组完成后复跑；本步改了 scene/tools 编辑源码并已通过局部测试）",
+          "commitSubject": "场景清单支持父子层级并新增编辑器层级大纲",
+          "artifacts": [
+            {
+              "kind": "commit",
+              "sha": "c7fc3a632eda4e702486bb27a725ecedd110ffcc",
+              "label": "层级大纲：展示/选中/增删/改父级"
+            }
+          ]
         },
         {
           "id": "t_7e2a8dfc4405",
           "title": "视口拾取/多选与 Transform Gizmo",
-          "status": "pending",
+          "status": "done",
           "origin": "agent",
           "createdAt": "2026-12-24T05:54:42.031Z",
-          "updatedAt": "2026-12-24T05:54:42.031Z",
-          "note": "射线/包围盒拾取、框选多选、移动/旋转/缩放手柄、local/world、吸附、F 聚焦"
+          "updatedAt": "2026-12-25T06:14:43.553Z",
+          "note": "射线/包围盒拾取、框选多选、移动/旋转/缩放手柄、local/world、吸附、F 聚焦",
+          "summary": "视口交互层已落地：\n- **拾取与多选**：`pick.rs` 新增 `screen_ray`/`ray_aabb`；`BuiltScene.object_map` 把运行时 SceneObject 映射回清单条目（程序化物体按 objects 顺序、模型按根对象出现顺序）；视口单击用 AABB 射线拾取，Shift/Ctrl/Command 切换多选，空白处清空；选中项叠画蓝色 AABB 线框与黄色位置框（改用含父级的世界坐标）。\n- **Transform Gizmo**：支持移动/旋转/缩放（W/E/R），世界/本地轴切换（X）、吸附（平移 0.25 / 旋转 15° / 缩放 0.1）、F 聚焦。平移对多选整体生效（`local_translation_for_world` 换算本地平移），旋转/缩放只作用于主选中。拖拽每帧从开始快照重算并仅改文本，松手才 `request_apply`；拖拽期间 `main.rs` 相机旋转被抑制，避免与手柄冲突。\n- **撤销/重做**：JSON 文本快照栈（100 步），层级增删/复制/改父级及 Gizmo 拖拽前压栈；Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y 与工具栏按钮；Delete/Backspace 删除选中。\n- 同步更新 `tools/edit/SPEC.md`（含已知限制：仅 AABB 拾取、多选旋转缩放仅主选中、Gizmo 非屏幕恒定像素）。",
+          "verification": "cd tools/edit/scene && cargo test → 30 passed（含新增 Gizmo 平移/旋转命中测试）",
+          "commitSubject": "场景编辑器支持视口拾取、多选与 Transform Gizmo"
         },
         {
           "id": "t_b1f664f015cb",
           "title": "Inspector 表单与快照撤销/脏状态",
-          "status": "pending",
+          "status": "done",
           "origin": "agent",
           "createdAt": "2026-12-24T05:54:42.031Z",
-          "updatedAt": "2026-12-24T05:54:42.031Z",
-          "note": "按对象类型/schema 生成表单（transform/材质/物理/脚本/灯光/相机）；.geese/history 快照或 git 回滚；脏状态保存提示"
+          "updatedAt": "2026-12-25T06:20:53.132Z",
+          "note": "按对象类型/schema 生成表单（transform/材质/物理/脚本/灯光/相机）；.geese/history 快照或 git 回滚；脏状态保存提示",
+          "summary": "Inspector 表单与脏状态已落地：\n- **Inspector 逻辑**（新增 `tools/edit/scene/src/inspector.rs`）：`EntryInfo` + `read_entry` 读取 id/父级/变换/类型/颜色/tag/模型 path/prefab_uuid/脚本数；`apply_edit` 只写 `before` → `after` 变化的字段，id 改名同步改写子条目 `parent` 并校验重名/空 id/被引用禁清空，父级改用 `hierarchy::set_parent` 校验成环。\n- **Inspector UI**：右侧面板在 JSON 上方新增可调高度 Inspector——id、父级 ComboBox、位置/旋转/缩放三轴 DragValue、物件类型/颜色/tag、模型 path、Prefab uuid；多选仅编辑主选中并提示；改动 400ms 防抖重建、700ms 合并撤销快照，非法输入写错误并保持 JSON 原值。\n- **脏状态修复**：`SceneDoc::open` 不再把 `saved_text` 置空（刚打开的文件此前恒显示未保存）；`is_dirty` 按 `text != saved_text` 判断，撤销回磁盘文本会自动恢复「已保存」。移除未用的 `selected_id`。\n- 新增 Inspector 渲染 smoke test（egui headless）与 undo/redo/脏状态测试；同步更新 `tools/edit/SPEC.md`。",
+          "verification": "cd tools/edit/scene && cargo test → 39 passed（含 inspector 6 个纯逻辑测试、Inspector 渲染与 undo/redo 测试）",
+          "commitSubject": "场景编辑器新增 Inspector 表单并修复打开时的脏状态",
+          "artifacts": [
+            {
+              "kind": "change",
+              "path": "tools/edit/scene/src/doc.rs"
+            },
+            {
+              "kind": "change",
+              "path": "tools/edit/scene/src/inspector.rs"
+            }
+          ]
         }
       ]
     },
@@ -331,20 +378,33 @@
         {
           "id": "t_bed463353af5",
           "title": "geese script schema：Python props 反射",
-          "status": "pending",
+          "status": "done",
           "origin": "agent",
           "createdAt": "2026-12-24T05:54:42.031Z",
-          "updatedAt": "2026-12-24T05:54:42.031Z",
-          "note": "从 Python behavior 类读取 props/类型导出 schema；Inspector 脚本面板用"
+          "updatedAt": "2026-12-25T06:40:28.422Z",
+          "note": "从 Python behavior 类读取 props/类型导出 schema；Inspector 脚本面板用",
+          "summary": "新增 `geese script schema <py> [--class <类>]`：\n- CLI 新增 `tools/cli/src/script.rs`：启动 `python -c <反射脚本>` 子进程（`$GEESE_PYTHON` → `python` → `python3`，强制 UTF-8 I/O），注入仅含 `behavior`/`audio_play`/`audio_stop` 的 `geese` shim 后执行目标脚本，用 `inspect` 扫描全部 `behavior` 子类；脚本顶层 stdout 重定向到 stderr，保证 stdout 只有 JSON。\n- props 推导覆盖 `__init__` 关键字参数、类类型注解与类默认值，沿 MRO 合并继承；`type` 归一化为 int/float/str/bool/list/dict/any，保留 `annotation`、`default`、`required`；`--class` 过滤并列出可用类名；Python 错误透传 traceback。\n- 接入 `cli.rs` 解析/用法与 `main.rs` 执行，补 `tools/cli/SPEC.md` 契约与 4 个反射/过滤/错误测试。",
+          "verification": "cd tools/cli && cargo test script → 5 pass（含反射/继承/过滤/语法错误）；手动 `geese script schema` 输出 JSON 校验通过",
+          "commitSubject": "新增 geese script schema 反射 Python behavior props",
+          "artifacts": [
+            {
+              "kind": "commit",
+              "sha": "8a1821cf30a86a95c09d6a62727dc1b33364720f",
+              "label": "新增 geese script schema 反射 Python behavior props"
+            }
+          ]
         },
         {
           "id": "t_64871d6b9d3f",
           "title": "脚本异常 Console、可配置不崩与热重载",
-          "status": "pending",
+          "status": "done",
           "origin": "agent",
           "createdAt": "2026-12-24T05:54:42.031Z",
-          "updatedAt": "2026-12-24T05:54:42.031Z",
-          "note": "traceback 进 Console 可定位；默认错误退出改为可配置；脚本热重载重新实例化"
+          "updatedAt": "2026-12-25T07:04:25.971Z",
+          "note": "traceback 进 Console 可定位；默认错误退出改为可配置；脚本热重载重新实例化",
+          "summary": "脚本错误反馈与不崩模式已落地：\n- **traceback 进 Console/日志**：Python 脚本用 `builtins.compile(filename=真实路径)` 执行，修掉原先 `<string>` 与丢 traceback 的问题；`script_error` / 加载错误通过 `traceback.format_exception` 生成带 `File \"…\", line N` 的标准 traceback，写入 `log::error!` → 终端与 `.geese/log/latest.ndjson` / `geese log --level error` 可定位。\n- **可配置错误策略**：`GEESE_SCRIPT_ON_ERROR`（默认 `exit` 保持原契约；`continue`/`log`/`keep`/`ignore` 切开发模式；非法值 warning 后回落 exit）。`BehaviorHost::new_with_policy` 可显式指定。`GameState` 与 `python_runtime` 事件循环、`shutdown_behaviors` 均按策略决定是否非零退出。\n- **Continue 模式语义**：`__init__`/`start` 失败跳过实例；`update` 失败记 traceback 并停用该实例（不再每帧刷日志），其它脚本继续；`end` 失败记日志继续清理；场景/首次加载失败清旧实例并记住签名不重试；热重载 `.py` 准备失败保留上一版实例继续运行，修复后再改文件自动恢复。\n- **热重载事务化**：`BehaviorHost` 的 rebuild 改为先准备新实例（新模块缓存，重新从磁盘读源码）→ 旧实例逆序 `end()` → 换入 → 正序 `start()`，避免失败重载清掉正在运行的脚本。\n- 新增策略解析测试、`geese log` 多行 traceback 文本输出测试；更新 `crates/game_runtime/SPEC.md`、`tools/cli/SPEC.md` 与 CLI 环境变量提示。临时 probe 验证 Exit traceback/Continue 停用/失败重载保留旧实例/修复恢复全部通过。",
+          "verification": "- `cd tools/cli && cargo test` → 82 passed（含新增 logview 多行 traceback 测试）\n- `cd crates/game_runtime && cargo test` → 26 passed（含策略解析测试）\n- 临时 `cargo run --example script_probe` → Exit traceback 定位真实路径/行号、Continue 不退出、坏脚本重载保留旧实例、修复后热重载生效全部断言通过（临时文件已删除）\n- `bash scripts/test-all.sh` → 全部 crate 测试通过",
+          "commitSubject": "脚本错误写入 traceback 日志并支持 continue 策略与热重载恢复"
         }
       ]
     },
@@ -355,38 +415,50 @@
         {
           "id": "t_e009ed761907",
           "title": "场景 Prefab 实例化预览与覆写表",
-          "status": "pending",
+          "status": "done",
           "origin": "agent",
           "createdAt": "2026-12-24T05:54:42.031Z",
-          "updatedAt": "2026-12-24T05:54:42.031Z",
-          "note": "场景编辑器调用 prefab_loader 实例化 preview；覆写写成声明式 override 并支持还原/应用"
+          "updatedAt": "2026-12-25T07:17:37.500Z",
+          "note": "场景编辑器调用 prefab_loader 实例化 preview；覆写写成声明式 override 并支持还原/应用",
+          "summary": "场景 Prefab 实例化预览与覆写表已落地：\n- **清单与加载**：`PrefabInstanceDef` 新增 `overrides: PrefabOverrideTable`（`BTreeMap<节点路径, PrefabNodeOverride>`，字段 `translation/rotation/scale/color` 可选）；`prefab_loader::instantiate_prefab_with_overrides` 按节点路径（兼容裸节点名）应用局部变换覆写和程序化网格颜色覆写，嵌套 Prefab 继续传递路径前缀与覆写表；场景 loader 调用它。顺带修复空场景 bounds 为哨兵时 `prefab_loader` 重建 octree 触发越界断言的问题（合并新对象 AABB 后再重建）。\n- **场景编辑器预览**：`rebuild()` 打开 `AssetDatabase`（自动补 `.meta`）并缓存 `assets/` 下 Prefab 清单，把 `prefab_instances` 通过 UUID + `prefab_loader` 实例化进预览场景；状态栏从「未预览」改为「Prefab 实例 N」。\n- **覆写表 UI/逻辑**：新增 `tools/edit/scene/src/prefab_overrides.rs`（节点路径遍历、覆写字段读写/还原/清空，纯 JSON 单测）；Inspector 的 Prefab 段列出 Prefab 节点，可编辑平移/旋转/缩放与程序化颜色，支持「还原该节点」「还原全部」，写回场景 JSON 走撤销快照并重建预览；缺失 UUID/清单时给出错误提示。\n- 更新 `tools/edit/SPEC.md`；新增 scene crate 覆写实例化测试与编辑器 UI/action 测试。",
+          "verification": "- `cd crates/scene && cargo test` → 67 passed + 4 integration（含 `scene_prefab_instance_applies_override_table`）\n- `cd tools/edit/scene && cargo test` → 44 passed（含 prefab_overrides 4 个单测与 Inspector 渲染/覆写 action 测试）",
+          "commitSubject": "场景编辑器实例化 Prefab 预览并支持声明式覆写表"
         },
         {
           "id": "t_2893df7140a6",
           "title": "prefab-editor 小窗口",
-          "status": "pending",
+          "status": "done",
           "origin": "agent",
           "createdAt": "2026-12-24T05:54:42.031Z",
-          "updatedAt": "2026-12-24T05:54:42.031Z",
-          "note": "独立单用途窗口编辑 .prefab.json；复用 prefab_loader；--workdir 约定"
+          "updatedAt": "2026-12-25T07:31:07.786Z",
+          "note": "独立单用途窗口编辑 .prefab.json；复用 prefab_loader；--workdir 约定",
+          "summary": "新增独立 `prefab-editor` 小窗口并接入 CLI 与校验：\n- **新工具 crate `tools/edit/prefab`**（bin `prefab-editor`，winit+wgpu+egui，纯 UI 无 3D 预览）：左侧 `assets/prefabs/*.prefab.json` 文件列表（新建/刷新/打开/上次文件记录）；中栏节点树（根/子缩进、孤儿/环安全显示）与节点表单；右栏 JSON 全文与实时结构校验问题；工具栏 新建/保存/重新载入/格式化/AI 助手 + `Ctrl+S`。保存规范化 2 空格 JSON + 末尾换行，并自动补 `.prefab.json.meta`（UUID 供场景编辑器/运行时引用）。\n- **纯逻辑 `prefab_edit.rs`**：节点树、新增（组/方块/球/模型引用/嵌套）、删除（子节点提升、下标重排）、改父级（自引用/成环拒绝）、名称/变换、几何类型切换（mesh/prefab_ref 互斥自动清理）、程序化颜色尺寸、模型引用、嵌套 prefab_ref 与 overrides、语义校验（下标、环、互斥、字段类型等）；6 个单测 + UI headless 渲染/action 测试。\n- **CLI**：新增 `geese prefab` 打开 prefab-editor（`Editor::Prefab`、二进制查找、`geese build editors` 含 `tools/edit/prefab`）；`geese validate` 增加 `.prefab.json` 校验（结构/环/mesh 与 prefab_ref 互斥/UUID 引用对 `assets/**/*.meta` 的存在性），并新增校验测试。\n- 同步 `tools/edit/SPEC.md` 与 `tools/cli/SPEC.md`。",
+          "verification": "- `cd tools/edit/prefab && cargo test` → 6 passed\n- `cd tools/cli && cargo test` → 83 passed（含 prefab validate 测试与 CLI 解析）\n- `cd crates/scene && cargo test` → 67 passed + 4 integration",
+          "commitSubject": "新增 prefab-editor 小窗口与 geese prefab / prefab 校验"
         },
         {
           "id": "t_7d1ec123c6d3",
           "title": "animation-editor：关键帧/事件/剪辑编辑",
-          "status": "pending",
+          "status": "done",
           "origin": "agent",
           "createdAt": "2026-12-24T05:54:42.031Z",
-          "updatedAt": "2026-12-24T05:54:42.031Z",
-          "note": "在 animation-preview 上升级：时间轴/曲线/缓动/事件/剪辑裁剪拼接；确定性 JSON 写回"
+          "updatedAt": "2026-12-25T08:09:15.538Z",
+          "note": "在 animation-preview 上升级：时间轴/曲线/缓动/事件/剪辑裁剪拼接；确定性 JSON 写回",
+          "summary": "动画编辑器（`animation-preview`）支持关键帧/事件/剪辑编辑，并以 `<model>.gltf.anim.json` 作为文本真源：\n- **sidecar 格式与导入接线**（`crates/scene/src/animation_manifest.rs`）：`AnimationSidecar`（version/model/clips）→ channels（target_node + target_node_name/property/interpolation/inputs/outputs）+ markers；translation/scale `[x,y,z]`、rotation 四元数 `[x,y,z,w]`、cubic_spline outputs 为 3×key；严格校验并转换到/从 `avatar::AnimationClip`。存在 sidecar 时 `scene::import_scene` 整套替换 glTF 动画；GltfImportCache 哈希纳入 sidecar，`GEESE_WATCH` 下 `.anim.json` 变化触发场景热重载。\n- **编辑逻辑**（`tools/edit/animation/src/edit.rs`，13 个测试）：剪辑新建/复制/删除/改名/时长；裁剪（Linear/Step 边界采样补关键帧，CubicSpline 保留范围内 key）；拼接（同通道按时间合并、marker 顺延）；通道插值切换（cubic 输出展开/收缩）；关键帧增删、改时间（自动重排）、改值（旋转四元数）、按时间采样；事件标记增删改排序。\n- **UI**：右侧「动画编辑」面板——剪辑操作、名称/时长/裁剪、通道列表与插值、关键帧列表与编辑器、事件标记列表与当前时间添加、保存 `.anim.json`（未保存标记）；编辑后同步剪辑列表并原地重采样预览。含改动补充 `LoadedModel` 剪辑同步/保存方法，修复 `swap.rs` 单测使用旧版 `ModelMesh.vertices` 的编译错误。\n- 同步更新 `tools/edit/SPEC.md`、`crates/game_runtime/SPEC.md`。",
+          "verification": "- `cd crates/scene && cargo test animation_manifest` → 3 passed\n- `cd crates/game_runtime && cargo test animation_sidecar_change_reloads_scene` → 1 passed\n- `cd tools/edit/animation && cargo test` → 13 passed\n- `cd tools/edit/animation && cargo check` → 无自身警告",
+          "commitSubject": "动画编辑器支持关键帧/事件/剪辑编辑并写入 .anim.json sidecar"
         },
         {
           "id": "t_5459be20ff39",
           "title": "动画图文本真源与 anim-graph validate",
-          "status": "pending",
+          "status": "done",
           "origin": "agent",
           "createdAt": "2026-12-24T05:54:42.031Z",
-          "updatedAt": "2026-12-24T05:54:42.031Z",
-          "note": "AnimationStateMachine/BlendTree 以 JSON/DSL 文本为真源；geese anim-graph validate 校验"
+          "updatedAt": "2026-12-25T08:11:18.477Z",
+          "note": "AnimationStateMachine/BlendTree 以 JSON/DSL 文本为真源；geese anim-graph validate 校验",
+          "summary": "动画图文本真源与校验已落地：\n- **schema 与运行时转换**（`crates/avatar/src/graph_doc.rs`，导出 `AnimationGraphDoc` 等类型）：`.anim-graph.json` 定义 version/name/initial_state、parameters（float/bool/trigger + default）、states（single / blend1d blend_tree + speed）、transitions（always/trigger/float_greater/float_less/float_in_range/bool condition）。`validate()` 校验结构、参数类型与默认值、状态重名、blend1d 阈值严格递增、迁移状态存在与条件参数类型匹配、不可达状态 warning；`to_state_machine(clip_names)` 校验剪辑引用后构建 `AnimationStateMachine`（参数默认值、state、transition 条件），缺失剪辑报错。\n- **CLI `geese anim-graph validate [--json] [路径...]`**（`tools/cli/src/animgraph.rs` + cli/main 接线）：默认扫描 `assets/anim_graphs/**/*.anim-graph.json`，可显式给文件/目录；JSON 解析/schema 错误记 issue；`--json` 输出 `{ok, checked_files, issues}`；有 error 退出码 1；`--help` 用法；与运行时共用 `avatar::AnimationGraphDoc` 校验避免漂移。\n- 新增 avatar 3 个测试（合法/非法图校验与状态机运行/缺失剪辑）与 CLI 3 个测试（合法/非法/显式路径），更新 `tools/cli/SPEC.md`（命令表 + 专门章节列出完整 schema 规则）。",
+          "verification": "- `cd crates/avatar && cargo test graph_doc` → 3 passed\n- `cd tools/cli && cargo test` → 87 passed（含 anim-graph validate 解析与校验测试）",
+          "commitSubject": "动画图以 .anim-graph.json 为文本真源并新增 geese anim-graph validate"
         }
       ]
     },
