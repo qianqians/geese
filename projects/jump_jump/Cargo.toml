@@ -13,4 +13,4 @@ bytemuck = { version = "1.16", features = ["derive"] }
 pollster = "0.3"
 env_logger = "0.11"
 log = "0.4"
-geese_game = { package = "game_runtime", path = "../../crates/game_runtime", features = ["python-runtime", "render-graph"] }
+geese_game = { package = "game_runtime", path = "../../crates/game_runtime", features = ["python-runtime"] }

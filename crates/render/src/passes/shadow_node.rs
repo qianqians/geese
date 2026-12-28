@@ -25,8 +25,19 @@ impl<'a> RenderPassNode<'a> for ShadowPassNode<'a> {
     }
 
     fn execute(&self, _ctx: &RenderGraphContext<'_>, encoder: &mut wgpu::CommandEncoder) {
-        // 短期：graph 路径下不传 timestamp_writes，profiling 仅统计整帧
-        self.shadow_pass
-            .render(encoder, &self.shadow_atlas.view, self.cache, self.commands, None);
+        #[cfg(feature = "profiling")]
+        let timestamp_writes = _ctx
+            .profiler()
+            .and_then(|profiler| profiler.render_pass_writes("shadow"));
+        #[cfg(not(feature = "profiling"))]
+        let timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>> = None;
+
+        self.shadow_pass.render(
+            encoder,
+            &self.shadow_atlas.view,
+            self.cache,
+            self.commands,
+            timestamp_writes,
+        );
     }
 }

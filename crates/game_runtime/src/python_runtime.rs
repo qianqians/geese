@@ -164,6 +164,8 @@ struct LogicState {
     #[cfg(feature = "behaviors")]
     behavior_host: crate::behaviors::BehaviorHost,
     physics: Arc<PhysicsClient>,
+    audio_api: Arc<py_engine::QueuedAudio>,
+    render_path: Arc<py_engine::RenderPathState>,
 }
 
 /// 逻辑线程句柄。析构时发送 Exit 并 join。
@@ -286,7 +288,9 @@ fn logic_thread_main(
                 state.physics.clone(),
                 &input_state as *const InputState,
                 &mut state.camera as *mut Camera,
-            );
+            )
+            .with_audio(state.audio_api.clone())
+            .with_render_path(state.render_path.clone());
             let bridge_py = Py::new(py, bridge).unwrap();
             let _ = state
                 .game
@@ -462,6 +466,16 @@ pub fn run_game(
 
     // ── 逻辑线程：Python + Scene + Camera + behavior 全部搬过去 ──
     // 主线程只保留 winit 事件泵（输入 / resize 转发）。
+    // 渲染路径初始值必须与 render_thread 读取到的 EngineConfig 默认值一致。
+    let audio_api = Arc::new(py_engine::QueuedAudio::new(
+        |path, volume, looping, channel| {
+            crate::audio_runtime::enqueue_play(path, volume, looping, channel)
+        },
+        crate::audio_runtime::enqueue_stop,
+    ));
+    let render_path = Arc::new(py_engine::RenderPathState::new(
+        py_engine::RenderPathKind::ForwardPlus,
+    ));
     let logic = LogicThread::spawn(LogicState {
         game: py_game,
         scene,
@@ -470,6 +484,8 @@ pub fn run_game(
         #[cfg(feature = "behaviors")]
         behavior_host,
         physics: physics_client,
+        audio_api,
+        render_path: render_path.clone(),
     });
 
     // ── 渲染线程：wgpu 资源全部搬过去 ──
@@ -479,6 +495,7 @@ pub fn run_game(
         window.clone(),
         logic.mailbox(),
         crate::behaviors::project_root(),
+        render_path,
     );
 
     let mut last_sent_tick: Option<u64> = None;

@@ -344,7 +344,7 @@ pub fn update(&mut self, dt: f32) {
 | feature | 启用情况 | 后果 |
 |---|---|---|
 | `instancing` | ✅ 被 `scene` / `game_runtime` / `editor` 启用 | 实际生效 |
-| `render-graph` | ⚠️ 仅 `projects/jump_jump/Cargo.toml:16` 启用 | 只有那个示例走渲染图，主路径走手写通道 |
+| `render-graph` | ✅ 已移除 feature | Forward+ / Deferred+ 均无条件走渲染图（原仅示例启用） |
 | `profiling` | ❌ **全仓库零启用** | `profiler.rs`（11.9KB）**在任何构建里都是死代码** |
 | `hi-z-occlusion` | ❌ **零启用** | `hiz.rs`（12.4KB）**从不参与编译** |
 | `particles` | ❌ **零启用** | `particle.rs` 从不参与编译 |

@@ -24,7 +24,7 @@
 | GPU 粒子 | ✅ | compute shader + 实例化 + indirect draw（feature-gated，默认关闭） |
 | Hi-Z 遮挡剔除 | ✅ | 深度金字塔 + AABB 投影测试（feature-gated，默认关闭） |
 | LOD | ✅ | camera_distance 选择 |
-| 渲染图 DAG | ✅ | 声明式 RenderGraphBuilder + Kahn 拓扑排序 + 自动 barrier |
+| 渲染图 DAG | ✅ | 资源读写自动推导依赖（RAW/WAW/WAR）+ 按图输出裁剪 pass + 临时资源区间复用池；barrier 由 wgpu 自动处理 |
 | Shader Graph | ✅ | 节点式编辑器 + WGSL 代码生成 |
 
 ### 2. 场景与资源

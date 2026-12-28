@@ -3,6 +3,15 @@
 //! 本 crate 只提供**机制**（Scene / Physics / Input / Camera 桥接），
 //! 不包含任何游戏特定逻辑。具体游戏通过 Python 脚本调用这些 API 实现。
 
+mod adapters;
+mod bindings;
+mod render_path;
+
+pub use engine_api;
+pub use engine_api::RenderPathKind;
+pub use adapters::QueuedAudio;
+pub use render_path::RenderPathState;
+
 use std::f32::consts::PI;
 use std::sync::{Arc, Mutex};
 
@@ -89,6 +98,7 @@ pub struct EngineBridge {
     physics: Arc<PhysicsClient>,
     input: *const InputState,
     camera: *mut Camera,
+    pub(crate) interfaces: crate::adapters::InterfaceProviders,
 }
 
 // 帧局部单线程使用，允许跨 Python/Rust 边界传递。
@@ -103,7 +113,13 @@ impl EngineBridge {
         input: *const InputState,
         camera: *mut Camera,
     ) -> Self {
-        Self { scene, physics, input, camera }
+        Self {
+            scene,
+            physics,
+            input,
+            camera,
+            interfaces: Default::default(),
+        }
     }
 
     unsafe fn scene(&self) -> &mut Scene {
@@ -638,6 +654,12 @@ impl EngineBridge {
             self.camera().fov = fov_degrees;
         }
     }
+
+    /// 统一的接口容器：`bridge.interfaces.physics.add_body(...)`。
+    #[getter]
+    fn interfaces(&self) -> crate::bindings::PyEngineInterfaces {
+        crate::bindings::engine_interfaces(self)
+    }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -995,6 +1017,7 @@ fn make_material(name: &str, r: f32, g: f32, b: f32) -> Py<PyAny> {
 #[pymodule]
 fn py_engine(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<EngineBridge>()?;
+    crate::bindings::register(m)?;
     m.add_function(wrap_pyfunction!(make_material, m)?)?;
     Ok(())
 }

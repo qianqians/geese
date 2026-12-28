@@ -17,7 +17,6 @@ python-scripting = []
 python-runtime = ["pyo3", "py_engine"]
 # 场景物件的 Python behavior 脚本；默认开启，让 `geese run` 直接能跑脚本。
 behaviors = ["python-runtime"]
-render-graph = ["render/render-graph"]
 
 [dependencies]
 winit = "0.30"

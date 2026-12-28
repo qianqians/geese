@@ -3,17 +3,10 @@
 use crate::common::{GpuResourceCache, WgpuRenderCommand};
 use crate::graph::{RenderGraphContext, RenderPassNode, ResourceId};
 
-/// G-Buffer 纹理视图引用集合。
-pub struct GBufferViews<'a> {
-    pub base: &'a wgpu::TextureView,
-    pub normal: &'a wgpu::TextureView,
-    pub emissive: &'a wgpu::TextureView,
-    pub depth: &'a wgpu::TextureView,
-}
-
 /// Deferred geometry pass 节点。
 ///
 /// 将场景 mesh 渲染到 G-Buffer（base color + normal + emissive + depth）。
+/// G-Buffer 视图是图分配的临时纹理，从 `RenderGraphContext` 按资源名取得。
 pub struct DeferredGeometryNode<'a> {
     /// 按 `(着色器变体, 顶点布局)` 分派的几何 pipeline（base / skin × 交错/分离）
     pub geometry_pipelines:
@@ -21,7 +14,6 @@ pub struct DeferredGeometryNode<'a> {
     pub geometry_frame_bind_group: &'a wgpu::BindGroup,
     pub commands: &'a [WgpuRenderCommand],
     pub cache: &'a GpuResourceCache,
-    pub gbuffer_views: GBufferViews<'a>,
 }
 
 impl<'a> RenderPassNode<'a> for DeferredGeometryNode<'a> {
@@ -38,12 +30,22 @@ impl<'a> RenderPassNode<'a> for DeferredGeometryNode<'a> {
         ]
     }
 
-    fn execute(&self, _ctx: &RenderGraphContext<'_>, encoder: &mut wgpu::CommandEncoder) {
+    fn execute(&self, ctx: &RenderGraphContext<'_>, encoder: &mut wgpu::CommandEncoder) {
+        let (Some(base), Some(normal), Some(emissive), Some(depth)) = (
+            ctx.transient_texture_view("gbuffer_base"),
+            ctx.transient_texture_view("gbuffer_normal"),
+            ctx.transient_texture_view("gbuffer_emissive"),
+            ctx.transient_texture_view("gbuffer_depth"),
+        ) else {
+            log::error!("[deferred_geometry] Missing G-Buffer transient textures, skipping pass");
+            return;
+        };
+
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("deferred+ geometry pass"),
             color_attachments: &[
                 Some(wgpu::RenderPassColorAttachment {
-                    view: self.gbuffer_views.base,
+                    view: base,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
@@ -51,7 +53,7 @@ impl<'a> RenderPassNode<'a> for DeferredGeometryNode<'a> {
                     },
                 }),
                 Some(wgpu::RenderPassColorAttachment {
-                    view: self.gbuffer_views.normal,
+                    view: normal,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
@@ -64,7 +66,7 @@ impl<'a> RenderPassNode<'a> for DeferredGeometryNode<'a> {
                     },
                 }),
                 Some(wgpu::RenderPassColorAttachment {
-                    view: self.gbuffer_views.emissive,
+                    view: emissive,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
@@ -73,7 +75,7 @@ impl<'a> RenderPassNode<'a> for DeferredGeometryNode<'a> {
                 }),
             ],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: self.gbuffer_views.depth,
+                view: depth,
                 depth_ops: Some(wgpu::Operations {
                     load: wgpu::LoadOp::Clear(1.0),
                     store: wgpu::StoreOp::Store,

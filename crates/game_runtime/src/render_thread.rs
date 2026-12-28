@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use config::{ConfigRenderingPath, EngineConfig};
+use py_engine::{RenderPathKind, RenderPathState};
 use render::{
     build_post_uniform, PostChain, PostEffect, PostProcessPipeline, WgpuSceneRenderer,
     WgpuSceneRendererDescriptor,
@@ -47,13 +48,22 @@ impl RenderThread {
         window: Arc<Window>,
         mailbox: Arc<SnapshotMailbox>,
         shader_project_root: PathBuf,
+        path_state: Arc<RenderPathState>,
     ) -> Self {
         // 有界：渲染落后时主线程丢弃多余的 Render 通知（最新快照始终在邮箱里）。
         let (tx, rx) = mpsc::sync_channel(4);
         let join = std::thread::Builder::new()
             .name("geese-render".to_string())
             .spawn(move || {
-                render_thread_main(instance, surface, window, mailbox, shader_project_root, rx);
+                render_thread_main(
+                    instance,
+                    surface,
+                    window,
+                    mailbox,
+                    shader_project_root,
+                    path_state,
+                    rx,
+                );
             })
             .expect("failed to spawn render thread");
         Self {
@@ -118,6 +128,7 @@ fn render_thread_main(
     window: Arc<Window>,
     mailbox: Arc<SnapshotMailbox>,
     shader_project_root: PathBuf,
+    path_state: Arc<RenderPathState>,
     rx: Receiver<RenderCommand>,
 ) {
     let size = window.inner_size();
@@ -226,18 +237,13 @@ fn render_thread_main(
     // 用 behaviors 已解析的工程根，未设置时退回当前目录）。
     render::shader::init(Some(&shader_project_root));
 
-    let renderer_desc = match engine_config.render.rendering_path {
-        ConfigRenderingPath::ForwardPlus => WgpuSceneRendererDescriptor::forward_plus(
-            surface_format,
-            config.width,
-            config.height,
-        ),
-        ConfigRenderingPath::DeferredPlus => WgpuSceneRendererDescriptor::deferred_plus(
-            surface_format,
-            config.width,
-            config.height,
-        ),
+    let mut active_path = match engine_config.render.rendering_path {
+        ConfigRenderingPath::ForwardPlus => RenderPathKind::ForwardPlus,
+        ConfigRenderingPath::DeferredPlus => RenderPathKind::DeferredPlus,
     };
+    path_state.set_active(active_path);
+    let renderer_desc =
+        renderer_descriptor(active_path, surface_format, config.width, config.height);
     let mut renderer = WgpuSceneRenderer::new(&device, &queue, renderer_desc);
     let mut post_chain = PostChain::new();
     post_chain
@@ -277,6 +283,18 @@ fn render_thread_main(
         }
 
         let mut force_render = false;
+        if let Some(requested) = path_state.take_requested() {
+            if requested != active_path {
+                let renderer_desc =
+                    renderer_descriptor(requested, surface_format, config.width, config.height);
+                renderer = WgpuSceneRenderer::new(&device, &queue, renderer_desc);
+                active_path = requested;
+                path_state.set_active(active_path);
+                // 新渲染器没有任何上一帧状态，必须重画当前快照。
+                last_drawn_tick = None;
+                force_render = true;
+            }
+        }
         if let Some((width, height)) = pending_resize {
             if width == 0 || height == 0 {
                 minimized = true;
@@ -356,6 +374,22 @@ fn render_thread_main(
         }
         if exit {
             break;
+        }
+    }
+}
+
+fn renderer_descriptor(
+    path: RenderPathKind,
+    surface_format: wgpu::TextureFormat,
+    width: u32,
+    height: u32,
+) -> WgpuSceneRendererDescriptor {
+    match path {
+        RenderPathKind::ForwardPlus => {
+            WgpuSceneRendererDescriptor::forward_plus(surface_format, width, height)
+        }
+        RenderPathKind::DeferredPlus => {
+            WgpuSceneRendererDescriptor::deferred_plus(surface_format, width, height)
         }
     }
 }

@@ -26,6 +26,7 @@ pub mod shadow;
 pub mod shadow_pass;
 pub mod skinning;
 pub mod reflection_probe;
+pub mod transient;
 pub mod water;
 pub mod wgpu_ibl_baker;
 pub mod wgpu_renderer;
@@ -67,6 +68,7 @@ pub use shadow::{
     CsmUniform, DirectionalShadowCaster, NullShadowAtlas, ShadowAtlas, MAX_CASCADES,
 };
 pub use shadow_pass::{ShadowPass, WgpuShadowAtlas, CascadeVp};
+pub use transient::{TransientBufferDesc, TransientResourcePool, TransientTextureDesc};
 pub use skinning::{
     compute_joint_matrices, GpuJointMatrix, JointPalette, MorphWeights, NullSkinningUploader,
     SkinningMode, SkinningUploader, MAX_MORPH_TARGETS,

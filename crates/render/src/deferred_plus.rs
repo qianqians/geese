@@ -3,7 +3,7 @@ use wgpu::util::DeviceExt;
 
 use crate::cluster::{ClusterUniform, TOTAL_CLUSTERS};
 use crate::common::{
-    CameraUniform, DefaultTextures, GpuResourceCache, GpuVertex, WgpuRenderQueue,
+    CameraUniform, DefaultTextures, GpuResourceCache, WgpuRenderQueue,
 };
 use crate::forward_plus::{
     build_command, material_layout_entries, storage_read_entry, storage_rw_entry, uniform_entry,
@@ -13,10 +13,10 @@ use crate::common::VertexLayoutKind;
 use crate::shader::{ShaderRoot, ShaderVariant};
 use crate::pipeline::{RenderingPath, ScenePipeline, ScenePipelineDescriptor};
 use crate::shadow::{CascadeConfig, CsmUniform};
+use crate::transient::{TransientBufferDesc, TransientResourcePool, TransientTextureDesc};
 use crate::{Light, MaterialLibrary, RenderQueue};
 
 const CLUSTER_BITMASK_SIZE: u64 = (TOTAL_CLUSTERS as u64) * 4;
-const CULLING_WORKGROUP_SIZE: u32 = 64;
 
 const GBUFFER_BASE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const GBUFFER_NORMAL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -40,15 +40,11 @@ pub struct DeferredPlusPipeline {
     camera_buffer: wgpu::Buffer,
     lights_buffer: wgpu::Buffer,
     cluster_buffer: wgpu::Buffer,
-    #[allow(dead_code)]
-    cluster_bitmask_buffer: wgpu::Buffer,
 
     // ---- layouts ----
     #[allow(dead_code)]
     geometry_frame_layout: wgpu::BindGroupLayout,
-    #[allow(dead_code)]
     lighting_frame_layout: wgpu::BindGroupLayout,
-    #[allow(dead_code)]
     culling_layout: wgpu::BindGroupLayout,
     material_bind_group_layout: wgpu::BindGroupLayout,
     object_bind_group_layout: wgpu::BindGroupLayout,
@@ -56,10 +52,6 @@ pub struct DeferredPlusPipeline {
 
     // ---- bind groups ----
     geometry_frame_bind_group: wgpu::BindGroup,
-    lighting_frame_bind_group: wgpu::BindGroup,
-    culling_bind_group: wgpu::BindGroup,
-    /// G-Buffer bind group 在 resize 时随 G-Buffer 一起重建
-    gbuffer_bind_group: wgpu::BindGroup,
 
     // ---- pipelines ----
     /// 按 `(着色器变体, 顶点布局)` 分派的 G-Buffer 几何 pipeline（base / skin × 交错/分离）
@@ -67,16 +59,13 @@ pub struct DeferredPlusPipeline {
     lighting_pipeline: wgpu::RenderPipeline,
     culling_pipeline: wgpu::ComputePipeline,
 
-    // ---- G-Buffer 资源（resize 重建）----
-    gbuffer_base: GBufferTexture,
-    gbuffer_normal: GBufferTexture,
-    gbuffer_emissive: GBufferTexture,
-    gbuffer_depth: GBufferTexture,
+    // G-Buffer 与 cluster bitmask 由 render graph 作为临时资源分配/复用。
     gbuffer_sampler: wgpu::Sampler,
 
     default_textures: DefaultTextures,
     prepared: WgpuRenderQueue,
     cache: GpuResourceCache,
+    transient_resources: TransientResourcePool,
 
     /// 是否已输出过阴影缺失警告
     shadow_warned: bool,
@@ -84,12 +73,6 @@ pub struct DeferredPlusPipeline {
     /// 构造参数与创建时的 shader 代次（着色器热重载时整体重建 pipeline）
     descriptor: ScenePipelineDescriptor,
     shader_generation: u64,
-}
-
-struct GBufferTexture {
-    #[allow(dead_code)]
-    texture: wgpu::Texture,
-    view: wgpu::TextureView,
 }
 
 /// 构建 deferred+ G-Buffer 几何 pipeline（`skin` 变体只是换一份着色器模块）。
@@ -323,13 +306,6 @@ impl DeferredPlusPipeline {
             contents: bytemuck::bytes_of(&cluster_uniform),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
-        let cluster_bitmask_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("deferred+ cluster bitmask buffer"),
-            size: CLUSTER_BITMASK_SIZE,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
         // ---- 静态 bind groups ----
         let geometry_frame_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("deferred+ geometry frame bind group"),
@@ -339,48 +315,7 @@ impl DeferredPlusPipeline {
                 resource: camera_buffer.as_entire_binding(),
             }],
         });
-        let lighting_frame_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("deferred+ lighting frame bind group"),
-            layout: &lighting_frame_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: camera_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: lights_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: cluster_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: cluster_bitmask_buffer.as_entire_binding(),
-                },
-            ],
-        });
-        let culling_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("deferred+ cluster culling bind group"),
-            layout: &culling_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: cluster_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: lights_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: cluster_bitmask_buffer.as_entire_binding(),
-                },
-            ],
-        });
-
-        // ---- G-Buffer ----
+        // ---- G-Buffer sampler ----
         let gbuffer_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("deferred+ G-Buffer sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -391,20 +326,6 @@ impl DeferredPlusPipeline {
             mipmap_filter: wgpu::FilterMode::Nearest,
             ..Default::default()
         });
-        let gbuffer_base = create_gbuffer_color(device, "deferred+ G-Buffer base", width, height, GBUFFER_BASE_FORMAT);
-        let gbuffer_normal = create_gbuffer_color(device, "deferred+ G-Buffer normal", width, height, GBUFFER_NORMAL_FORMAT);
-        let gbuffer_emissive = create_gbuffer_color(device, "deferred+ G-Buffer emissive", width, height, GBUFFER_EMISSIVE_FORMAT);
-        let gbuffer_depth = create_gbuffer_depth(device, "deferred+ G-Buffer depth", width, height, descriptor.depth_format);
-        let gbuffer_bind_group = create_gbuffer_bind_group(
-            device,
-            &gbuffer_bind_group_layout,
-            &gbuffer_base,
-            &gbuffer_normal,
-            &gbuffer_emissive,
-            &gbuffer_depth,
-            &gbuffer_sampler,
-        );
-
         let default_textures = DefaultTextures::new(device, queue);
 
         Self {
@@ -418,7 +339,6 @@ impl DeferredPlusPipeline {
             camera_buffer,
             lights_buffer,
             cluster_buffer,
-            cluster_bitmask_buffer,
             geometry_frame_layout,
             lighting_frame_layout,
             culling_layout,
@@ -426,20 +346,14 @@ impl DeferredPlusPipeline {
             object_bind_group_layout,
             gbuffer_bind_group_layout,
             geometry_frame_bind_group,
-            lighting_frame_bind_group,
-            culling_bind_group,
-            gbuffer_bind_group,
             geometry_pipelines,
             lighting_pipeline,
             culling_pipeline,
-            gbuffer_base,
-            gbuffer_normal,
-            gbuffer_emissive,
-            gbuffer_depth,
             gbuffer_sampler,
             default_textures,
             prepared: WgpuRenderQueue::default(),
             cache: GpuResourceCache::new(),
+            transient_resources: TransientResourcePool::new(),
             shadow_warned: false,
             descriptor: *descriptor,
             shader_generation: crate::shader::generation(),
@@ -480,54 +394,94 @@ impl DeferredPlusPipeline {
         // Deferred+ 尚未实现阴影，请使用 Forward+ 获得 CSM 支持。
     }
 
-    /// 构建本帧的渲染图（cluster culling → geometry → lighting）。
-    #[cfg(feature = "render-graph")]
+    /// 构建本帧的渲染图（cluster culling / geometry 的先后由资源依赖推导）。
     fn build_render_graph<'a>(&'a self) -> crate::graph::CompiledGraph<'a> {
-        use crate::graph::compile_graph;
-        use crate::passes::{
-            ClusterCullingNode, DeferredGeometryNode, DeferredLightingNode, GBufferViews,
-        };
+        use crate::graph::RenderGraphBuilder;
+        use crate::passes::{ClusterCullingNode, DeferredGeometryNode, DeferredLightingNode};
 
-        let passes = vec![
-            (
+        let color_usage =
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+        let mut builder = RenderGraphBuilder::new();
+        builder
+            .add_pass(
                 "cluster_culling",
                 Box::new(ClusterCullingNode {
                     culling_pipeline: &self.culling_pipeline,
-                    culling_bind_group: &self.culling_bind_group,
-                }) as Box<dyn crate::graph::RenderPassNode<'a> + 'a>,
-                vec![],
-            ),
-            (
+                    culling_layout: &self.culling_layout,
+                    cluster_buffer: &self.cluster_buffer,
+                    lights_buffer: &self.lights_buffer,
+                }),
+                &[],
+            )
+            .add_pass(
                 "deferred_geometry",
                 Box::new(DeferredGeometryNode {
                     geometry_pipelines: &self.geometry_pipelines,
                     geometry_frame_bind_group: &self.geometry_frame_bind_group,
                     commands: &self.prepared.commands,
                     cache: &self.cache,
-                    gbuffer_views: GBufferViews {
-                        base: &self.gbuffer_base.view,
-                        normal: &self.gbuffer_normal.view,
-                        emissive: &self.gbuffer_emissive.view,
-                        depth: &self.gbuffer_depth.view,
-                    },
-                }) as Box<dyn crate::graph::RenderPassNode<'a> + 'a>,
-                vec![],
-            ),
-            (
+                }),
+                &[],
+            )
+            .add_pass(
                 "deferred_lighting",
                 Box::new(DeferredLightingNode {
                     lighting_pipeline: &self.lighting_pipeline,
-                    lighting_frame_bind_group: &self.lighting_frame_bind_group,
-                    gbuffer_bind_group: &self.gbuffer_bind_group,
-                }) as Box<dyn crate::graph::RenderPassNode<'a> + 'a>,
-                vec![
-                    "cluster_culling".to_string(),
-                    "deferred_geometry".to_string(),
-                ],
-            ),
-        ];
+                    lighting_frame_bind_group_layout: &self.lighting_frame_layout,
+                    camera_buffer: &self.camera_buffer,
+                    lights_buffer: &self.lights_buffer,
+                    cluster_buffer: &self.cluster_buffer,
+                    gbuffer_bind_group_layout: &self.gbuffer_bind_group_layout,
+                    gbuffer_sampler: &self.gbuffer_sampler,
+                }),
+                &[],
+            )
+            .add_transient_texture(
+                "gbuffer_base",
+                TransientTextureDesc::new_2d(
+                    self.width,
+                    self.height,
+                    GBUFFER_BASE_FORMAT,
+                    color_usage,
+                ),
+            )
+            .add_transient_texture(
+                "gbuffer_normal",
+                TransientTextureDesc::new_2d(
+                    self.width,
+                    self.height,
+                    GBUFFER_NORMAL_FORMAT,
+                    color_usage,
+                ),
+            )
+            .add_transient_texture(
+                "gbuffer_emissive",
+                TransientTextureDesc::new_2d(
+                    self.width,
+                    self.height,
+                    GBUFFER_EMISSIVE_FORMAT,
+                    color_usage,
+                ),
+            )
+            .add_transient_texture(
+                "gbuffer_depth",
+                TransientTextureDesc::new_2d(
+                    self.width,
+                    self.height,
+                    self.depth_format,
+                    color_usage,
+                ),
+            )
+            .add_transient_buffer(
+                "cluster_bitmask",
+                TransientBufferDesc {
+                    size: CLUSTER_BITMASK_SIZE,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                },
+            )
+            .set_outputs(&["color_target"]);
 
-        compile_graph(passes).expect("deferred+ graph compile")
+        builder.compile().expect("deferred+ graph compile")
     }
 }
 
@@ -542,7 +496,7 @@ impl ScenePipeline for DeferredPlusPipeline {
 
     fn resize(
         &mut self,
-        device: &wgpu::Device,
+        _device: &wgpu::Device,
         queue: &wgpu::Queue,
         width: u32,
         height: u32,
@@ -555,49 +509,10 @@ impl ScenePipeline for DeferredPlusPipeline {
         self.z_far = z_far;
         let cluster = ClusterUniform::new(width, height, z_near, z_far, crate::common::identity_matrix());
         queue.write_buffer(&self.cluster_buffer, 0, bytemuck::bytes_of(&cluster));
-
-        // 仅在尺寸变化时重建 G-Buffer，避免每帧申请显存
-        if width != self.width || height != self.height {
-            self.gbuffer_base = create_gbuffer_color(
-                device,
-                "deferred+ G-Buffer base",
-                width,
-                height,
-                GBUFFER_BASE_FORMAT,
-            );
-            self.gbuffer_normal = create_gbuffer_color(
-                device,
-                "deferred+ G-Buffer normal",
-                width,
-                height,
-                GBUFFER_NORMAL_FORMAT,
-            );
-            self.gbuffer_emissive = create_gbuffer_color(
-                device,
-                "deferred+ G-Buffer emissive",
-                width,
-                height,
-                GBUFFER_EMISSIVE_FORMAT,
-            );
-            self.gbuffer_depth = create_gbuffer_depth(
-                device,
-                "deferred+ G-Buffer depth",
-                width,
-                height,
-                self.depth_format,
-            );
-            self.gbuffer_bind_group = create_gbuffer_bind_group(
-                device,
-                &self.gbuffer_bind_group_layout,
-                &self.gbuffer_base,
-                &self.gbuffer_normal,
-                &self.gbuffer_emissive,
-                &self.gbuffer_depth,
-                &self.gbuffer_sampler,
-            );
-            self.width = width;
-            self.height = height;
-        }
+        // G-Buffer 的尺寸来自 build_render_graph 中的临时资源描述；下一次
+        // acquire 时会为新尺寸建槽，并回收旧尺寸的槽位。
+        self.width = width;
+        self.height = height;
     }
 
     fn update_camera(
@@ -660,7 +575,7 @@ impl ScenePipeline for DeferredPlusPipeline {
 
     fn render(
         &self,
-        _device: &wgpu::Device,
+        device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         color_target: &wgpu::TextureView,
         _depth_target: Option<&wgpu::TextureView>,
@@ -674,134 +589,12 @@ impl ScenePipeline for DeferredPlusPipeline {
             );
         }
 
-        // ---- render-graph 路径 ----
-        #[cfg(feature = "render-graph")]
-        {
-            use crate::graph::RenderGraphContext;
+        use crate::graph::RenderGraphContext;
 
-            let graph = self.build_render_graph();
-            let ctx = RenderGraphContext {
-                device: _device,
-                queue: None,
-                color_target: Some(color_target),
-                depth_target: None,
-            };
-            graph.execute(&ctx, encoder);
-        }
-
-        // ---- 原有直接编码路径 ----
-        #[cfg(not(feature = "render-graph"))]
-        {
-            // ---- compute: cluster culling ----
-            {
-                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("deferred+ cluster culling"),
-                    timestamp_writes: None,
-                });
-                cpass.set_pipeline(&self.culling_pipeline);
-                cpass.set_bind_group(0, &self.culling_bind_group, &[]);
-                let groups = (TOTAL_CLUSTERS + CULLING_WORKGROUP_SIZE - 1) / CULLING_WORKGROUP_SIZE;
-                cpass.dispatch_workgroups(groups, 1, 1);
-            }
-
-            // ---- geometry pass: 写 G-Buffer ----
-            {
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("deferred+ geometry pass"),
-                    color_attachments: &[
-                        Some(wgpu::RenderPassColorAttachment {
-                            view: &self.gbuffer_base.view,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                                store: wgpu::StoreOp::Store,
-                            },
-                        }),
-                        Some(wgpu::RenderPassColorAttachment {
-                            view: &self.gbuffer_normal.view,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(wgpu::Color {
-                                    r: 0.5,
-                                    g: 0.5,
-                                    b: 1.0,
-                                    a: 1.0,
-                                }),
-                                store: wgpu::StoreOp::Store,
-                            },
-                        }),
-                        Some(wgpu::RenderPassColorAttachment {
-                            view: &self.gbuffer_emissive.view,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                                store: wgpu::StoreOp::Store,
-                            },
-                        }),
-                    ],
-                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: &self.gbuffer_depth.view,
-                        depth_ops: Some(wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(1.0),
-                            store: wgpu::StoreOp::Store,
-                        }),
-                        stencil_ops: None,
-                    }),
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                });
-                pass.set_bind_group(0, &self.geometry_frame_bind_group, &[]);
-                let mut active_variant: Option<(ShaderVariant, VertexLayoutKind)> = None;
-                for command in &self.prepared.commands {
-                    let mesh = match self.cache.mesh_buffers.get(&command.mesh_key) {
-                        Some(m) => m,
-                        None => continue,
-                    };
-                    let key = (
-                        ShaderVariant::for_gbuffer(command.variant),
-                        command.vertex_layout,
-                    );
-                    if active_variant != Some(key) {
-                        if let Some(pipeline) = self.geometry_pipelines.get(&key) {
-                            pass.set_pipeline(pipeline);
-                            active_variant = Some(key);
-                        }
-                    }
-                    pass.set_bind_group(1, &command.material_bind_group, &[]);
-                    pass.set_bind_group(2, &command.object_bind_group, &[]);
-                    mesh.binding.bind(&mut pass);
-                    pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                    pass.draw_indexed(0..command.index_count, 0, 0..1);
-                }
-            }
-
-            // ---- lighting pass: 全屏 quad → final color ----
-            {
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("deferred+ lighting pass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: color_target,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color {
-                                r: 0.02,
-                                g: 0.02,
-                                b: 0.03,
-                                a: 1.0,
-                            }),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                });
-                pass.set_pipeline(&self.lighting_pipeline);
-                pass.set_bind_group(0, &self.lighting_frame_bind_group, &[]);
-                pass.set_bind_group(1, &self.gbuffer_bind_group, &[]);
-                pass.draw(0..3, 0..1);
-            }
-        }
+        let graph = self.build_render_graph();
+        let ctx = RenderGraphContext::new(device, Some(color_target), None)
+            .with_transient_resources(&self.transient_resources);
+        graph.execute(&ctx, encoder);
     }
 }
 
@@ -839,100 +632,4 @@ fn gbuffer_layout_entries() -> [wgpu::BindGroupLayoutEntry; 5] {
             count: None,
         },
     ]
-}
-
-fn create_gbuffer_color(
-    device: &wgpu::Device,
-    label: &str,
-    width: u32,
-    height: u32,
-    format: wgpu::TextureFormat,
-) -> GBufferTexture {
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some(label),
-        size: wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-        view_formats: &[],
-    });
-    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-    GBufferTexture { texture, view }
-}
-
-fn create_gbuffer_depth(
-    device: &wgpu::Device,
-    label: &str,
-    width: u32,
-    height: u32,
-    format: wgpu::TextureFormat,
-) -> GBufferTexture {
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some(label),
-        size: wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-        view_formats: &[],
-    });
-    let view = texture.create_view(&wgpu::TextureViewDescriptor {
-        label: Some("deferred+ G-Buffer depth view"),
-        format: Some(format),
-        dimension: Some(wgpu::TextureViewDimension::D2),
-        aspect: wgpu::TextureAspect::DepthOnly,
-        base_mip_level: 0,
-        mip_level_count: None,
-        base_array_layer: 0,
-        array_layer_count: None,
-    });
-    GBufferTexture { texture, view }
-}
-
-fn create_gbuffer_bind_group(
-    device: &wgpu::Device,
-    layout: &wgpu::BindGroupLayout,
-    base: &GBufferTexture,
-    normal: &GBufferTexture,
-    emissive: &GBufferTexture,
-    depth: &GBufferTexture,
-    sampler: &wgpu::Sampler,
-) -> wgpu::BindGroup {
-    device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("deferred+ G-Buffer bind group"),
-        layout,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(&base.view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: wgpu::BindingResource::TextureView(&normal.view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: wgpu::BindingResource::TextureView(&emissive.view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 3,
-                resource: wgpu::BindingResource::TextureView(&depth.view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 4,
-                resource: wgpu::BindingResource::Sampler(sampler),
-            },
-        ],
-    })
 }

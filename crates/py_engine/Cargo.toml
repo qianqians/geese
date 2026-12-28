@@ -15,4 +15,5 @@ input = { path = "../input" }
 camera = { path = "../camera" }
 render = { path = "../render" }
 avatar = { path = "../avatar" }
+engine_api = { path = "../engine_api" }
 cgmath = "0.18"

@@ -1,7 +1,7 @@
 //! jump_jump - 跳一跳。
 //!
 //! 通过 game_runtime 的 Render Graph 管线运行 Python 游戏逻辑。
-//! 渲染路径：Forward+ (render-graph) → cluster culling → shadow → forward draw → post-process。
+//! 渲染路径：Forward+ render-graph（shadow / cluster culling / forward draw）→ post-process。
 //!
 //! 独立运行：`cargo run`（从项目根目录）
 //! 或通过编辑器 Play 按钮启动。
