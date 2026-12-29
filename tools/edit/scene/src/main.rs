@@ -13,6 +13,7 @@ mod inspector;
 mod models;
 mod pick;
 mod prefab_overrides;
+mod resources;
 
 use std::path::PathBuf;
 use std::sync::Arc;

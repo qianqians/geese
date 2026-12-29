@@ -19,9 +19,10 @@ use scene::manifest::{Environment, SceneManifest};
 use crate::doc::{self, DocError, SceneDoc};
 use crate::hierarchy::{self, EntryKind, HierarchyRow};
 use crate::inspector;
-use crate::models::{self, ModelEntry, ModelGroup};
+use crate::models::ModelEntry;
 use crate::pick;
 use crate::prefab_overrides::{self, OverrideField};
+use crate::resources::{self, ResourceEntry, ResourceKind};
 
 /// 记录文件：`<工作目录>/.data/scene.json`。
 const PREFS_APP: &str = "scene";
@@ -171,8 +172,11 @@ pub struct SceneApp {
     built: Option<BuiltScene>,
     /// 最近一次应用失败的原因。
     error: Option<DocError>,
-    /// 左栏模型（按目录分组）。
-    groups: Vec<ModelGroup>,
+    /// 左栏统一资源列表（assets/** + scripts/**/*.py）。
+    resources: Vec<ResourceEntry>,
+    /// 资源搜索过滤文本 / 类型筛选。
+    resource_filter: String,
+    resource_kind: Option<ResourceKind>,
     /// 一次性提示（加模型成功、保存成功等）。
     status: Option<String>,
     camera: Camera,
@@ -213,7 +217,9 @@ impl SceneApp {
         let aspect = 16.0 / 9.0;
         let agent = AgentPanel::new(workdir.clone());
         Self {
-            groups: models::scan_models(&workdir),
+            resources: resources::scan_resources(&workdir),
+            resource_filter: String::new(),
+            resource_kind: None,
             doc: SceneDoc::blank(),
             built: None,
             error: None,
@@ -899,9 +905,9 @@ impl SceneApp {
         );
     }
 
-    fn refresh_models(&mut self) {
-        self.groups = models::scan_models(&self.workdir);
-        self.status = Some(format!("模型 {} 个", models::count_entries(&self.groups)));
+    fn refresh_resources(&mut self) {
+        self.resources = resources::scan_resources(&self.workdir);
+        self.status = Some(format!("资源 {} 个", self.resources.len()));
     }
 
     // ── UI ──
@@ -978,11 +984,11 @@ impl SceneApp {
             .default_width(260.0)
             .width_range(210.0..=520.0)
             .show(ctx, |ui| self.hierarchy_ui(ui));
-        egui::SidePanel::left("scene_models")
+        egui::SidePanel::left("scene_resources")
             .resizable(true)
-            .default_width(200.0)
-            .width_range(150.0..=420.0)
-            .show(ctx, |ui| self.models_ui(ui));
+            .default_width(230.0)
+            .width_range(180.0..=480.0)
+            .show(ctx, |ui| self.resources_ui(ui));
         egui::SidePanel::right("scene_json")
             .resizable(true)
             .default_width(420.0)
@@ -1263,10 +1269,10 @@ impl SceneApp {
         }
     }
 
-    fn models_ui(&mut self, ui: &mut egui::Ui) {
+    fn resources_ui(&mut self, ui: &mut egui::Ui) {
         let mut refresh = false;
         ui.horizontal(|ui| {
-            ui.label(RichText::new("可选模型").strong());
+            ui.label(RichText::new("资源").strong());
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.small_button("刷新").clicked() {
                     refresh = true;
@@ -1274,42 +1280,91 @@ impl SceneApp {
             });
         });
         ui.separator();
+        ui.add(
+            egui::TextEdit::singleline(&mut self.resource_filter)
+                .desired_width(f32::INFINITY)
+                .hint_text("搜索路径/文件名"),
+        );
+        ui.horizontal(|ui| {
+            ui.label("类型");
+            let selected = self
+                .resource_kind
+                .map(|kind| kind.label())
+                .unwrap_or("全部类型");
+            egui::ComboBox::from_id_salt("scene_resource_kind")
+                .selected_text(selected)
+                .width(140.0)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.resource_kind, None, "全部类型");
+                    for kind in ResourceKind::ALL {
+                        ui.selectable_value(&mut self.resource_kind, Some(kind), kind.label());
+                    }
+                });
+        });
+        ui.separator();
 
-        if self.groups.is_empty() {
+        if self.resources.is_empty() {
+            ui.label(RichText::new("assets/ 与 scripts/ 下没有资源").color(DIM));
             ui.label(
-                RichText::new(format!("{} 下没有 glTF/GLB 文件", models::MODELS_DIR)).color(DIM),
-            );
-            ui.label(
-                RichText::new("把 .gltf/.glb 放进去后点「刷新」")
+                RichText::new("放入模型/贴图/脚本等后点「刷新」")
                     .small()
                     .color(DIM),
             );
         } else {
-            let groups = &self.groups;
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    for group in groups {
-                        egui::CollapsingHeader::new(group.title.clone())
+            let filtered = resources::filter_resources(
+                &self.resources,
+                &self.resource_filter,
+                self.resource_kind,
+            );
+            if filtered.is_empty() {
+                ui.label(RichText::new("没有匹配的资源").color(DIM));
+            } else {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for kind in ResourceKind::ALL {
+                            let entries: Vec<&ResourceEntry> = filtered
+                                .iter()
+                                .copied()
+                                .filter(|entry| entry.kind == kind)
+                                .collect();
+                            if entries.is_empty() {
+                                continue;
+                            }
+                            egui::CollapsingHeader::new(format!(
+                                "{} ({})",
+                                kind.label(),
+                                entries.len()
+                            ))
                             .default_open(true)
                             .show(ui, |ui| {
-                                for entry in &group.entries {
-                                    let id = ui.make_persistent_id(("model", &entry.label));
-                                    ui.dnd_drag_source(id, entry.clone(), |ui| {
-                                        ui.label(format!("▣ {}", entry.file_name()));
-                                    })
-                                    .response
-                                    .on_hover_text(entry.label.clone());
+                                for entry in entries {
+                                    let tooltip = resources::entry_tooltip(entry);
+                                    if let Some(model) = &entry.model {
+                                        let id = ui.make_persistent_id((
+                                            "resource_model",
+                                            &entry.rel,
+                                        ));
+                                        ui.dnd_drag_source(id, model.clone(), |ui| {
+                                            ui.label(format!("▣ {}", entry.file_name()));
+                                        })
+                                        .response
+                                        .on_hover_text(tooltip);
+                                    } else {
+                                        ui.label(format!("▫ {}", entry.file_name()))
+                                            .on_hover_text(tooltip);
+                                    }
                                 }
                             });
-                    }
-                });
+                        }
+                    });
+            }
         }
 
         ui.separator();
         ui.label(RichText::new("把模型拖到中间画面放置").small().color(DIM));
         if refresh {
-            self.refresh_models();
+            self.refresh_resources();
         }
     }
 
@@ -2691,6 +2746,42 @@ mod tests {
                 .show(ctx, |ui| app.inspector_ui(ui));
         });
         assert!(!output.shapes.is_empty());
+    }
+
+    #[test]
+    fn resources_ui_renders_unified_asset_list() {
+        let workdir = test_workdir("resources-ui");
+        std::fs::create_dir_all(workdir.join("assets/models")).unwrap();
+        std::fs::create_dir_all(workdir.join("assets/textures")).unwrap();
+        std::fs::create_dir_all(workdir.join("scripts")).unwrap();
+        std::fs::write(workdir.join("assets/models/hero.glb"), b"glb").unwrap();
+        std::fs::write(workdir.join("assets/textures/red.png"), b"png").unwrap();
+        std::fs::write(workdir.join("scripts/spin.py"), "class Spin(behavior):\n    pass\n").unwrap();
+
+        let mut app = SceneApp::new(workdir);
+        assert_eq!(app.resources.len(), 3);
+        app.resource_filter = "hero".into();
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        let output = ctx.run(input, |ctx| {
+            egui::SidePanel::left("test_resources")
+                .show(ctx, |ui| app.resources_ui(ui));
+        });
+        assert!(!output.shapes.is_empty(), "统一资源列表应产生绘制内容");
+
+        // 清空搜索后按类型过滤
+        app.resource_filter.clear();
+        app.resource_kind = Some(ResourceKind::Texture);
+        assert_eq!(
+            resources::filter_resources(&app.resources, &app.resource_filter, app.resource_kind).len(),
+            1
+        );
     }
 
     #[test]

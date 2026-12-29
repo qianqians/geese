@@ -96,6 +96,22 @@ pub struct InspectOptions {
     pub file: String,
 }
 
+/// `assets` 命令的参数。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AssetsOptions {
+    pub json: bool,
+    /// 只列这个类型（model/texture/material/scene/prefab/animation/anim_graph/ui/script/audio/shader/font/other）。
+    pub kind: Option<String>,
+}
+
+/// `find` 命令的参数。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FindOptions {
+    pub pattern: String,
+    pub json: bool,
+    pub kind: Option<String>,
+}
+
 /// `script schema` 命令的参数。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScriptSchemaOptions {
@@ -158,6 +174,12 @@ pub enum Command {
     CookHelp,
     /// `log [--follow] [--level 级别] [--json]`
     Log(LogOptions),
+    /// `assets [--json] [--type 类型]`
+    Assets(AssetsOptions),
+    /// `find <关键词> [--json] [--type 类型]`
+    Find(FindOptions),
+    /// `assets --help` / `find --help`
+    AssetsHelp,
     /// `script schema <py> [--class <类>]`
     ScriptSchema(ScriptSchemaOptions),
     /// `script --help` / `script schema --help`
@@ -200,6 +222,8 @@ pub const USAGE: &str = "\
   build         构建工程需要的运行时/编辑器/烘焙/校验工具（`geese build [--release] [game|editors|cook|shaders|all]`，见 `geese build --help`）
   cook [--force] [--check] [路径...]  烘焙资产到 .geese/cooked（内容哈希增量；--check 只检查不改盘）
   log [--follow] [--level 级别] [--json]  查看运行时结构化日志 .geese/log/latest.ndjson
+  assets [--json] [--type 类型]  列出工程全部资产（类型/大小/引用/cooked 状态）
+  find <关键词> [--json] [--type 类型]  按路径/文件名/类型/扩展名搜索资产
   script schema <py> [--class <类>]  反射 Python behavior 类的 props/类型，输出 JSON schema
   anim-graph validate [--json] [路径...]  校验动画图 .anim-graph.json（缺省扫 assets/anim_graphs）
   shader check  离线校验全部 WESL 着色器（链接 + naga 校验，CI 可调）
@@ -234,6 +258,27 @@ pub const BUILD_USAGE: &str = "\
 
 每个目标在各自 crate 目录里运行 `cargo build`，因此 `tools/.cargo/config.toml` 的静态 CRT
 等按目录查找的配置照常生效。`geese run` / 编辑器 / `geese cook` 本身不会自动构建，先跑 `geese build`。
+";
+
+/// `assets` / `find` 子命令的用法（`geese assets --help` / `geese find --help`）。
+pub const ASSETS_USAGE: &str = "\
+用法：geese assets [--json] [--type 类型]
+      geese find <关键词> [--json] [--type 类型]
+
+只读列出工程全部资产（assets/** 与 scripts/**/*.py，排除 .meta 与 *.import.json）：
+- 类型：model / texture / material / scene / prefab / animation / anim_graph /
+        ui / script / audio / shader / font / other
+- 引用：同时给出 dependencies（本资产引用的其它资产）与 referenced_by（谁引用它）；
+        找不到目标的引用记入 missing_references
+- cooked：仅纹理/模型，对照 .geese/cooked/cook.manifest.json 与源旁 .import.json 生效设置，
+          输出 up_to_date / needs_cook / error
+
+find 对同一份清单做大小写不敏感过滤（匹配相对路径/文件名/类型/扩展名）。
+
+选项：
+  --json         输出 { assets: [...] } 结构化清单
+  --type <类型>  只保留指定类型
+  --help         显示本用法
 ";
 
 /// `anim-graph` 子命令的用法（`geese anim-graph --help`）。
@@ -340,6 +385,8 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             parse_cook(rest)
         }
         "log" => parse_log(rest),
+        "assets" => parse_assets(rest),
+        "find" => parse_find(rest),
         "script" => parse_script(rest),
         "anim-graph" => parse_anim_graph(rest),
         "set" => parse_set(rest),
@@ -388,6 +435,91 @@ fn parse_daemon(rest: &[String]) -> Result<Command, String> {
             "未知的 daemon 子命令：{other}（可用：start / stop / status）"
         )),
     }
+}
+
+fn parse_type_flag(arg: &str, iter: &mut std::slice::Iter<'_, String>) -> Result<Option<String>, String> {
+    if arg == "--type" {
+        let Some(value) = iter.next() else {
+            return Err("`--type` 缺少类型参数".to_string());
+        };
+        if value.starts_with('-') {
+            return Err("`--type` 缺少类型参数".to_string());
+        }
+        Ok(Some(value.clone()))
+    } else if let Some(value) = arg.strip_prefix("--type=") {
+        if value.is_empty() {
+            return Err("`--type=` 缺少类型".to_string());
+        }
+        Ok(Some(value.to_string()))
+    } else {
+        Ok(None)
+    }
+}
+
+/// 解析 `assets` 的参数：`[--json] [--type 类型]`。
+fn parse_assets(rest: &[String]) -> Result<Command, String> {
+    if rest
+        .iter()
+        .any(|arg| matches!(arg.as_str(), "help" | "--help" | "-h"))
+    {
+        return Ok(Command::AssetsHelp);
+    }
+    let mut options = AssetsOptions {
+        json: false,
+        kind: None,
+    };
+    let mut iter = rest.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--json" {
+            options.json = true;
+        } else if let Some(kind) = parse_type_flag(arg, &mut iter)? {
+            options.kind = Some(kind);
+        } else if arg.starts_with('-') {
+            return Err(format!(
+                "`assets` 不认识参数：{arg}（可用：--json、--type <类型>）"
+            ));
+        } else {
+            return Err(format!("`assets` 不接受位置参数：{arg}（搜索请用 `geese find <关键词>`）"));
+        }
+    }
+    Ok(Command::Assets(options))
+}
+
+/// 解析 `find` 的参数：`<关键词> [--json] [--type 类型]`。
+fn parse_find(rest: &[String]) -> Result<Command, String> {
+    if rest
+        .iter()
+        .any(|arg| matches!(arg.as_str(), "help" | "--help" | "-h"))
+    {
+        return Ok(Command::AssetsHelp);
+    }
+    let mut json = false;
+    let mut kind = None;
+    let mut pattern: Option<String> = None;
+    let mut iter = rest.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--json" {
+            json = true;
+        } else if let Some(value) = parse_type_flag(arg, &mut iter)? {
+            kind = Some(value);
+        } else if arg.starts_with('-') {
+            return Err(format!(
+                "`find` 不认识参数：{arg}（可用：--json、--type <类型>）"
+            ));
+        } else if pattern.is_none() {
+            pattern = Some(arg.clone());
+        } else {
+            return Err(format!("`find` 只接受一个关键词参数（多余：{arg}）"));
+        }
+    }
+    let Some(pattern) = pattern else {
+        return Err("`find` 需要关键词：geese find <关键词>".to_string());
+    };
+    Ok(Command::Find(FindOptions {
+        pattern,
+        json,
+        kind,
+    }))
 }
 
 /// 解析 `anim-graph` 的参数：`validate [--json] [路径...]` 或 `--help`。
@@ -882,6 +1014,43 @@ mod tests {
         assert!(parse(&args(&["shader", "bogus"])).is_err());
         assert!(parse(&args(&["shader", "check", "extra"])).is_err());
         assert!(parse(&args(&["build", "shaders"])).is_ok());
+    }
+
+    #[test]
+    fn assets_and_find_parse_flags_and_help() {
+        assert_eq!(
+            parse(&args(&["assets"])).unwrap(),
+            Command::Assets(AssetsOptions { json: false, kind: None })
+        );
+        assert_eq!(
+            parse(&args(&["assets", "--json", "--type", "model"])).unwrap(),
+            Command::Assets(AssetsOptions {
+                json: true,
+                kind: Some("model".into()),
+            })
+        );
+        assert_eq!(
+            parse(&args(&["assets", "--type=texture", "--json"])).unwrap(),
+            Command::Assets(AssetsOptions {
+                json: true,
+                kind: Some("texture".into()),
+            })
+        );
+        assert_eq!(
+            parse(&args(&["find", "hero", "--json", "--type", "model"])).unwrap(),
+            Command::Find(FindOptions {
+                pattern: "hero".into(),
+                json: true,
+                kind: Some("model".into()),
+            })
+        );
+        assert_eq!(parse(&args(&["assets", "--help"])).unwrap(), Command::AssetsHelp);
+        assert_eq!(parse(&args(&["find", "--help"])).unwrap(), Command::AssetsHelp);
+        assert!(parse(&args(&["assets", "extra"])).is_err());
+        assert!(parse(&args(&["assets", "--bogus"])).is_err());
+        assert!(parse(&args(&["assets", "--type"])).is_err());
+        assert!(parse(&args(&["find"])).is_err());
+        assert!(parse(&args(&["find", "a", "b"])).is_err());
     }
 
     #[test]

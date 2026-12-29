@@ -102,9 +102,9 @@ references: [render-gpu-cache]
 
 ### `scene`
 
-用法 `scene --workdir <工作目录>`（包 `edit-scene`），记录键 `scene`，记录的是上次编辑的场景文件。三栏：左可选模型、中场景预览、右场景 JSON。
+用法 `scene --workdir <工作目录>`（包 `edit-scene`），记录键 `scene`，记录的是上次编辑的场景文件。三栏：左层级大纲与统一资源列表、中场景预览、右 Inspector/JSON。
 
-- **输入**：左栏递归扫 `<工作目录>/assets/models` 的 `.gltf`/`.glb`（跳过隐藏目录与符号链接、深度上限 8，按子目录分组）；场景文件从记录/本工作目录下的 `assets/scenes` 选，`新建` 从 `SceneManifest::empty` 开一个无路径的文档。
+- **输入**：左栏「资源」统一列表递归扫 `<工作目录>/assets/**` 与 `<工作目录>/scripts/**/*.py`（跳过隐藏目录/符号链接/`.meta`/`*.import.json`，深度上限 8），按类型分组（模型/贴图/材质/场景/Prefab/动画/动画图/UI/脚本/音频/着色器/字体/其他），顶部搜索框按相对路径/类型大小写不敏感过滤 + 类型 ComboBox；模型条目保留拖到中间视口放置（payload 为 `ModelEntry`），其它类型只读展示，悬停 tooltip 显示相对路径/大小/cooked 状态（纹理/模型对照 `.geese/cooked/cook.manifest.json` + `.import.json` 生效设置哈希，非法导入设置标错）；扫描纯只读不写 `.meta`。场景文件从记录/本工作目录下的 `assets/scenes` 选，`新建` 从 `SceneManifest::empty` 开一个无路径的文档。
 - **层级大纲**（左栏第一列）：从当前 JSON 文本构建 `models`/`objects`/`prefab_instances` 树——`parent` 字段引用另一条目的 `id`（`ModelRef.parent`、`SceneObjectDef.{id,parent}` 都是清单可选字段；旧文件对象无 id 时显示 `#下标`）。支持搜索过滤（命中项保留祖先）、点击选中（与视口/Inspector 共用选中状态）、`+cube/sphere/cylinder/plane` 新增（选中 model/object 时挂到它下面，缺 id 先自动补）、复制（`<id>_copy` 去重）、删除（清理指向被删条目的 `parent`）、ComboBox 改父级（校验父级存在、不自引用、不成环）。所有改动走 JSON 文本真源并自动应用/保存。预览里用黄色方框标出选中条目的世界位置（含父级层级变换）。
 - **视口交互**：单击（未拖拽相机）用相机射线拾取运行时 `SceneObject` 的 AABB，命中映射回清单条目——程序化物体按 `manifest.objects` 顺序，模型按根对象（`entity_type == "model"` 且节点无父级）出现顺序；Shift/Ctrl/Command 点击切换多选，点空白清空。选中项叠画蓝色 AABB 线框。左键拖拽旋转轨道相机、中键平移、滚轮缩放；Gizmo 拖拽期间相机不跟随旋转。
 - **Transform Gizmo**：主选中条目上画世界轴手柄，工具栏/快捷键切换模式与坐标系——`W` 移动（轴线段+圆头）、`E` 旋转（三环）、`R` 缩放（轴线段+方块）；`X` 切换世界/本地轴（本地轴取条目世界矩阵列方向归一化）；工具栏「吸附」开关让平移按 0.25、旋转按 15°、缩放按 0.1 步进。平移同时移动多选条目（通过 `local_translation_for_world` 换算本地平移保留父级世界增量），旋转/缩放只作用于主选中。拖拽期间每帧从开始快照重算并只改文本不重建，松手才 `request_apply` 触发场景重建。`F` 聚焦主选中（轨道焦点移到条目世界位置），`Delete`/`Backspace` 删除选中并自动压快照。

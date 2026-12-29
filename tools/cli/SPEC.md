@@ -28,6 +28,8 @@ references: [tools-edit]
 | `geese anim-graph validate [--json] [路径...]` | 校验 `.anim-graph.json` 动画图文本真源（schema 与运行时共用 `avatar::AnimationGraphDoc`）：version/name/initial_state、参数类型/default、状态重名/speed/blend_tree（single、blend1d 参数与严格递增阈值）、迁移 from/to 与条件参数类型、不可达状态 warning；缺省扫描 `assets/anim_graphs`，给路径时只校验文件/目录；`--json` 输出 `{ok,checked_files,issues}`；有 error 退出码 1 | 不在工程内 / 参数错误 |
 | `geese set <文件> <json路径> <值> [--dry-run]` | 设置 JSON 字段（路径如 `objects[0].position`；值先按 JSON 解析否则按字符串）；规范化写回 + 只写变化 + 原子替换；`--dry-run` 不写盘 | 不在工程内 / 文件或路径/下标错误 |
 | `geese format [--check] [路径...]` | 规范化工程 `assets/` 下 `.json`（缺省全部；固定键序 + 2 空格 + 末尾换行，只写变化）；`--check` 只检查，有差异退出码 1 | 不在工程内 / JSON 解析失败 |
+| `geese assets [--json] [--type 类型]` | 只读列出工程全部资产（`assets/**` + `scripts/**/*.py`，排除 `.meta` 与 `*.import.json`）：类型、字节大小、`.meta` UUID、`dependencies`（本资产引用的资产）、`referenced_by`（谁引用它）、`missing_references`（未解析引用）、cooked 状态（纹理/模型：`up_to_date`/`needs_cook`/`error`）及 `.import.json` 状态；文本输出为表格行，`--json` 输出 `{assets:[...]}` | 不在工程内 / `--type` 非法 |
+| `geese find <关键词> [--json] [--type 类型]` | 对同一份资产清单做大小写不敏感过滤（相对路径/文件名/类型/扩展名）；选项与输出同 `geese assets` | 不在工程内 / 缺少关键词 / `--type` 非法 |
 | `geese inspect <文件>` | 摘要打印 `.scene.json`（模型/物件/Prefab/地形/粒子/音频/出生点）、`.material.json`（标量 + 贴图槽）、`.ui.json`（控件树） | 不在工程内 / JSON 解析失败 |
 | `geese script schema <py> [--class <类>]` | 在 `python -c` 子进程里反射脚本内所有 `behavior` 子类的 props schema（`__init__` 关键字参数 + 类注解/类默认值），stdout 输出 JSON（`{path, classes:[{name,doc,props:[{name,type,annotation,default,required}]}]}`）；`--class` 只保留一个类 | 不在工程内 / 脚本文件不存在 / Python 反射失败（透传 traceback） |
 | `geese ai [参数...]` | 把工程根作为工作目录前台启动内置 `geese-agent`（无参进入交互式 TUI，带参数原样透传），退出码跟随子进程 | 不在工程内 / 找不到二进制 |
@@ -97,6 +99,16 @@ references: [tools-edit]
 运行时脚本错误策略由环境变量 `GEESE_SCRIPT_ON_ERROR` 控制并原样透传给调试窗口：缺省 `exit`（脚本错误写 traceback 日志后非零退出）；设为 `continue` 时错误写入 `.geese/log/latest.ndjson` 后继续运行，配合 `geese run --watch` 可在修好脚本后热重载恢复（见 `game-runtime-behaviors`）。
 
 启动 `geese ai` 时会把 `GEESE_CLI_BIN` 环境变量指向当前 `geese` 可执行文件，并将所在目录前置到 `PATH`，供 Agent 内部专属工具直接调用 `geese reload`。
+
+## `assets` / `find` 子命令
+
+`geese assets [--json] [--type 类型]` 与 `geese find <关键词> [--json] [--type 类型]` 只读列出工程资产（`tools/cli/src/assets.rs`）：
+
+- **扫描范围**：`<工程>/assets/**`（深度 8，跳过隐藏文件/目录与符号链接）以及 `<工程>/scripts/**/*.py`；排除 `.meta`、`*.import.json` 侧车（不作为资产条目）。
+- **类型**（`--type` 取值）：`model`（gltf/glb）、`texture`（png/jpg/jpeg）、`material`（.material.json）、`scene`（.scene.json）、`prefab`（.prefab.json）、`animation`（.anim.json/.avatar.json）、`anim_graph`（.anim-graph.json）、`ui`（.ui.json）、`script`（.py）、`audio`（wav/ogg/mp3）、`shader`（wesl/wgsl）、`font`（ttf/otf/ttc）、`other`。
+- **引用（双向）**：读 `<文件>.meta` 的 UUID 建 uuid→路径映射；解析 scene（`models[].path` 相对场景目录、`prefab_instances[].prefab_uuid`、`script[].path` 相对工程根）、material（`textures.*.path`）、prefab（`model_uuid`/`prefab_ref`）、glTF（`buffers/images[].uri` 相对 gltf 目录，跳过 data URI）、avatar（`gltf_path` 相对清单目录）、`.anim.json`→同名源模型；解析到的路径写入 `dependencies`，反向建立 `referenced_by`，找不到目标的写入 `missing_references`（UUID 找不到保留 UUID 文本，路径找不到保留相对候选路径）。路径统一 `/` 相对工程根、排序去重。
+- **cooked 状态**：仅纹理/模型；读 `.geese/cooked/cook.manifest.json`（缺失/损坏视作空清单）与源旁 `.import.json` 的生效设置（`config::import_settings`），比较源内容哈希（FNV-1a）、设置哈希、清单 `outputs` 与 `.geese/cooked/...gtex|.gmesh` 文件存在性：一致为 `up_to_date`，否则 `needs_cook`；导入设置非法时 `cooked=error` 并带 `import_file`/`import_error`。不可烘焙类型 cooked 字段缺省。
+- **输出**：`--json` 输出 `{ "assets": [{path,kind,size,uuid?,dependencies,referenced_by,missing_references,cooked?,import_file?,import_error?}] }`；文本表格列 `TYPE/SIZE/COOKED/REFS/PATH`（`REFS` 为 `dN/rM`），缺失引用追加 `!missing=[...]`、导入错误追加 `!import=...`。只读，不创建 `.meta` 或写任何文件；退出码 0（列表为空也 0），不在工程内/参数错误非零。
 
 ## `anim-graph validate` 子命令
 
