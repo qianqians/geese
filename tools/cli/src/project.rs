@@ -229,6 +229,325 @@ pub fn default_scene_json(name: &str) -> String {
     text
 }
 
+fn as_finite_number(value: &toml::Value) -> Option<f64> {
+    match value {
+        toml::Value::Float(f) if f.is_finite() => Some(*f),
+        toml::Value::Integer(i) => Some(*i as f64),
+        _ => None,
+    }
+}
+
+fn check_numeric_field(
+    table: &toml::Table,
+    field: &str,
+    label: &str,
+    issues: &mut Vec<String>,
+    predicate: impl Fn(f64) -> bool,
+    rule: &str,
+) -> Option<f64> {
+    let value = table.get(field)?;
+    let Some(number) = as_finite_number(value) else {
+        issues.push(format!("{label} 必须是有限数字"));
+        return None;
+    };
+    if !predicate(number) {
+        issues.push(format!("{label}={number} 不合法（{rule}）"));
+    }
+    Some(number)
+}
+
+/// 校验 `config/project.toml` 文本：只检查已知字段/引用，未知段与未知字段原样保留不报错。
+///
+/// 被 `geese validate` 与 `geese config set`（写前校验）共用，返回所有 error 级问题说明。
+pub fn validate_project_toml_text(root: &Path, text: &str) -> Vec<String> {
+    let mut issues = Vec::new();
+    let value: toml::Value = match toml::from_str(text) {
+        Ok(value) => value,
+        Err(error) => return vec![format!("TOML 解析失败：{error}")],
+    };
+    if let Err(error) = config::EngineConfig::load_toml_from_str(text) {
+        issues.push(format!("引擎配置字段非法：{error}"));
+    }
+    let Some(table) = value.as_table() else {
+        issues.push("顶层必须是 TOML 表".to_string());
+        return issues;
+    };
+
+    match table.get("project") {
+        Some(toml::Value::Table(project)) => {
+            match project.get("name") {
+                Some(toml::Value::String(name)) if !name.trim().is_empty() => {}
+                Some(toml::Value::String(_)) => issues.push("project.name 不能为空".to_string()),
+                Some(_) => issues.push("project.name 必须是字符串".to_string()),
+                None => issues.push("缺少 project.name".to_string()),
+            }
+            if let Some(template) = project.get("template") {
+                match template {
+                    toml::Value::String(s) if !s.trim().is_empty() => {}
+                    toml::Value::String(_) => issues.push("project.template 不能为空".to_string()),
+                    _ => issues.push("project.template 必须是字符串".to_string()),
+                }
+            }
+            let scene = match project.get("scene") {
+                Some(toml::Value::String(scene)) if !scene.trim().is_empty() => {
+                    Some(scene.clone())
+                }
+                Some(toml::Value::String(_)) => {
+                    issues.push("project.scene 不能为空".to_string());
+                    None
+                }
+                Some(_) => {
+                    issues.push("project.scene 必须是字符串".to_string());
+                    None
+                }
+                None => Some(DEFAULT_SCENE.to_string()),
+            };
+            if let Some(scene) = scene {
+                let full = if Path::new(&scene).is_absolute() {
+                    PathBuf::from(&scene)
+                } else {
+                    root.join(&scene)
+                };
+                if !full.is_file() {
+                    issues.push(format!("project.scene 指向的场景文件不存在：{scene}"));
+                }
+            }
+        }
+        Some(_) => issues.push("project 必须是表（[project]）".to_string()),
+        None => issues.push("缺少 [project] 段".to_string()),
+    }
+
+    if let Some(game) = table.get("game") {
+        match game.as_table() {
+            Some(game) => {
+                let game_type = match game.get("type") {
+                    None => "scene".to_string(),
+                    Some(toml::Value::String(s)) if s.trim().is_empty() => "scene".to_string(),
+                    Some(toml::Value::String(s)) => s.clone(),
+                    Some(_) => {
+                        issues.push("game.type 必须是字符串".to_string());
+                        String::new()
+                    }
+                };
+                let is_python = if game_type.is_empty() {
+                    false
+                } else if game_type.eq_ignore_ascii_case("python") {
+                    true
+                } else if game_type.eq_ignore_ascii_case("scene") {
+                    false
+                } else {
+                    issues.push(format!(
+                        "game.type 只支持 scene/python（收到：{game_type}）"
+                    ));
+                    false
+                };
+                if is_python {
+                    for key in ["width", "height"] {
+                        if let Some(value) = game.get(key) {
+                            match value {
+                                toml::Value::Integer(n) if *n > 0 => {}
+                                _ => issues.push(format!("game.{key} 必须是正整数")),
+                            }
+                        }
+                    }
+                    for key in ["module", "class_name"] {
+                        if let Some(value) = game.get(key) {
+                            match value {
+                                toml::Value::String(s) if !s.trim().is_empty() => {}
+                                _ => issues.push(format!("game.{key} 必须是非空字符串")),
+                            }
+                        }
+                    }
+                    if game.get("title").is_some_and(|title| !title.is_str()) {
+                        issues.push("game.title 必须是字符串".to_string());
+                    }
+                }
+            }
+            None => issues.push("game 必须是表（[game]）".to_string()),
+        }
+    }
+
+    if let Some(camera) = table.get("camera") {
+        match camera.as_table() {
+            Some(camera) => {
+                if let Some(kind) = camera.get("type") {
+                    match kind {
+                        toml::Value::String(s) if !s.trim().is_empty() => {}
+                        toml::Value::String(_) => {
+                            issues.push("camera.type 不能为空".to_string())
+                        }
+                        _ => issues.push("camera.type 必须是字符串".to_string()),
+                    }
+                }
+                check_numeric_field(
+                    camera,
+                    "fov",
+                    "camera.fov",
+                    &mut issues,
+                    |v| v > 0.0 && v < 180.0,
+                    "需 0<fov<180",
+                );
+                let z_near = check_numeric_field(
+                    camera,
+                    "z_near",
+                    "camera.z_near",
+                    &mut issues,
+                    |v| v > 0.0,
+                    "需 >0",
+                );
+                let z_far = check_numeric_field(
+                    camera,
+                    "z_far",
+                    "camera.z_far",
+                    &mut issues,
+                    |v| v > 0.0,
+                    "需 >0",
+                );
+                if let (Some(z_near), Some(z_far)) = (z_near, z_far) {
+                    if z_far <= z_near {
+                        issues.push("camera.z_far 必须大于 camera.z_near".to_string());
+                    }
+                }
+                check_numeric_field(
+                    camera,
+                    "eye_height",
+                    "camera.eye_height",
+                    &mut issues,
+                    |v| v >= 0.0,
+                    "需 >=0",
+                );
+                check_numeric_field(
+                    camera,
+                    "follow_smooth",
+                    "camera.follow_smooth",
+                    &mut issues,
+                    |v| v >= 0.0,
+                    "需 >=0",
+                );
+                if let Some(offset) = camera.get("follow_offset") {
+                    let valid = offset
+                        .as_array()
+                        .map(|arr| {
+                            arr.len() == 3 && arr.iter().all(|v| as_finite_number(v).is_some())
+                        })
+                        .unwrap_or(false);
+                    if !valid {
+                        issues.push("camera.follow_offset 必须是 3 个有限数字".to_string());
+                    }
+                }
+            }
+            None => issues.push("camera 必须是表（[camera]）".to_string()),
+        }
+    }
+
+    if let Some(player) = table.get("player") {
+        match player.as_table() {
+            Some(player) => {
+                for key in [
+                    "move_speed",
+                    "jump_impulse",
+                    "capsule_radius",
+                    "capsule_height",
+                    "mouse_sensitivity",
+                ] {
+                    check_numeric_field(
+                        player,
+                        key,
+                        &format!("player.{key}"),
+                        &mut issues,
+                        |v| v > 0.0,
+                        "需 >0",
+                    );
+                }
+            }
+            None => issues.push("player 必须是表（[player]）".to_string()),
+        }
+    }
+
+    if let Some(render) = table.get("render").and_then(toml::Value::as_table) {
+        if let Some(msaa) = render.get("msaa_samples") {
+            match msaa {
+                toml::Value::Integer(n)
+                    if *n > 0 && *n <= 16 && (*n as u64).is_power_of_two() => {}
+                _ => issues.push("render.msaa_samples 必须是 1/2/4/8/16".to_string()),
+            }
+        }
+        for key in ["shadow_map_size", "default_width", "default_height"] {
+            if let Some(value) = render.get(key) {
+                match value {
+                    toml::Value::Integer(n) if *n > 0 => {}
+                    _ => issues.push(format!("render.{key} 必须是正整数")),
+                }
+            }
+        }
+    }
+    if let Some(physics) = table.get("physics").and_then(toml::Value::as_table) {
+        check_numeric_field(
+            physics,
+            "fixed_timestep",
+            "physics.fixed_timestep",
+            &mut issues,
+            |v| v >= 0.0,
+            "需 >=0",
+        );
+        if let Some(gravity) = physics.get("gravity") {
+            let valid = gravity
+                .as_array()
+                .map(|arr| arr.len() == 3 && arr.iter().all(|v| as_finite_number(v).is_some()))
+                .unwrap_or(false);
+            if !valid {
+                issues.push("physics.gravity 必须是 3 个有限数字".to_string());
+            }
+        }
+    }
+    if let Some(audio) = table.get("audio").and_then(toml::Value::as_table) {
+        check_numeric_field(
+            audio,
+            "master_volume",
+            "audio.master_volume",
+            &mut issues,
+            |v| v >= 0.0,
+            "需 >=0",
+        );
+        if let Some(value) = audio.get("max_sources") {
+            match value {
+                toml::Value::Integer(n) if *n > 0 => {}
+                _ => issues.push("audio.max_sources 必须是正整数".to_string()),
+            }
+        }
+    }
+    if let Some(editor) = table.get("editor").and_then(toml::Value::as_table) {
+        if let Some(value) = editor.get("undo_depth") {
+            match value {
+                toml::Value::Integer(n) if *n > 0 => {}
+                _ => issues.push("editor.undo_depth 必须是正整数".to_string()),
+            }
+        }
+        check_numeric_field(
+            editor,
+            "autosave_interval_secs",
+            "editor.autosave_interval_secs",
+            &mut issues,
+            |v| v > 0.0,
+            "需 >0",
+        );
+    }
+    if let Some(log) = table.get("log").and_then(toml::Value::as_table) {
+        if let Some(value) = log.get("level") {
+            match value {
+                toml::Value::String(level)
+                    if matches!(
+                        level.to_ascii_lowercase().as_str(),
+                        "trace" | "debug" | "info" | "warn" | "error"
+                    ) => {}
+                _ => issues.push("log.level 必须是 trace/debug/info/warn/error".to_string()),
+            }
+        }
+    }
+
+    issues
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

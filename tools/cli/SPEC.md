@@ -9,7 +9,7 @@ references: [tools-edit]
 
 ## 是什么
 
-`tools/cli` 产出 `geese`：把「找工程」「拉起别的可执行文件」「显式构建（`geese build`）」收在一处。它**不链接引擎**（依赖只有 `serde` / `serde_json` / `toml` / `log`）；`run` / 编辑器不会自动构建，产物要先 `geese build` 或各自 `cargo build`（见下）。
+`tools/cli` 产出 `geese`：把「找工程」「拉起别的可执行文件」「显式构建（`geese build`）」收在一处。它**不链接引擎**（依赖只有 `serde` / `serde_json` / `toml` / `toml_edit` / `config` / `avatar` / `log`）；`run` / 编辑器不会自动构建，产物要先 `geese build` 或各自 `cargo build`（见下）。
 
 产物是**静态 CRT**（`tools/.cargo/config.toml` 的 `+crt-static`，只对 windows-msvc 生效）：只依赖系统 DLL，不再需要 `vcruntime140.dll` / `api-ms-win-crt-*`。前提是**在 `tools/cli` 目录里**构建——Cargo 从当前工作目录向上找 `.cargo/config.toml`，在仓库根用 `--manifest-path` 构建读不到这条规则。
 
@@ -22,7 +22,7 @@ references: [tools-edit]
 | `geese run [--watch]` | 前台拉起调试窗口并透传 stdio，退出码跟随子进程；`--watch` 给子进程设 `GEESE_WATCH=1`（运行时监听 `assets/` 做材质/场景/脚本热重载，不重启进程） | 见下 |
 | `geese reload` | 杀掉 `.geese/dev.json` 记录的调试窗口，再按记录的 argv 前台重拉 | 记录损坏时当作没有记录 |
 | `geese build [--release] [game\|editors\|cook\|shaders\|all]` | 在各自 crate 目录里 `cargo build`（见「`build` 子命令」）；某步失败立即停止并返回 cargo 的退出码 | 找不到仓库根 / 目录 / 工程 Cargo 入口 |
-| `geese cook [--force] [--check] [路径...]` | 把工程根作为 `--workdir` 前台拉起 `geese-cook`（`crates/asset` 的 `geese-cook` 二进制，`--features cooking`）：烘焙 `assets/` 下纹理与模型到 `.geese/cooked/`，按内容哈希增量，退出码跟随它；`--help` 打印 cook 用法 | 不在工程内 / 找不到二进制 |
+| `geese cook [--force] [--check] [路径...]` | 把工程根作为 `--workdir` 前台拉起 `geese-cook`（`crates/asset` 的 `geese-cook` 二进制，`--features cooking`）：烘焙 `assets/` 下纹理与模型到 `.geese/cooked/`，按源内容哈希 + `.import.json` 生效设置哈希增量，退出码跟随它；`--help` 打印 cook 用法 | 不在工程内 / 找不到二进制 |
 | `geese log [--follow\|-f] [--level <级别>] [--json]` | 读取 `<工程>/.geese/log/latest.ndjson`（运行时结构化日志）：按级别过滤（缺省 `info`；可用 trace/debug/info/warn/error，大小写不敏感），`--json` 输出原始 JSON 行，`--follow` 持续跟随（文件被新一次运行截断时从头读）；文件不存在时提示先跑 `geese run` 并退出码 1 | 不在工程内 / 文件不存在 |
 | `geese shader check` | 拉起 `geese-shader-check`（`crates/render` 二进制）：对全部 WESL 根 × 变体（base/instanced/skin/shadow）做 WESL 链接 + naga 解析 + naga 校验；工程有 `assets/shaders/` 用磁盘源，否则内嵌源；退出码 0/1 | 找不到二进制 / 校验失败 |
 | `geese anim-graph validate [--json] [路径...]` | 校验 `.anim-graph.json` 动画图文本真源（schema 与运行时共用 `avatar::AnimationGraphDoc`）：version/name/initial_state、参数类型/default、状态重名/speed/blend_tree（single、blend1d 参数与严格递增阈值）、迁移 from/to 与条件参数类型、不可达状态 warning；缺省扫描 `assets/anim_graphs`，给路径时只校验文件/目录；`--json` 输出 `{ok,checked_files,issues}`；有 error 退出码 1 | 不在工程内 / 参数错误 |
@@ -30,10 +30,12 @@ references: [tools-edit]
 | `geese format [--check] [路径...]` | 规范化工程 `assets/` 下 `.json`（缺省全部；固定键序 + 2 空格 + 末尾换行，只写变化）；`--check` 只检查，有差异退出码 1 | 不在工程内 / JSON 解析失败 |
 | `geese assets [--json] [--type 类型]` | 只读列出工程全部资产（`assets/**` + `scripts/**/*.py`，排除 `.meta` 与 `*.import.json`）：类型、字节大小、`.meta` UUID、`dependencies`（本资产引用的资产）、`referenced_by`（谁引用它）、`missing_references`（未解析引用）、cooked 状态（纹理/模型：`up_to_date`/`needs_cook`/`error`）及 `.import.json` 状态；文本输出为表格行，`--json` 输出 `{assets:[...]}` | 不在工程内 / `--type` 非法 |
 | `geese find <关键词> [--json] [--type 类型]` | 对同一份资产清单做大小写不敏感过滤（相对路径/文件名/类型/扩展名）；选项与输出同 `geese assets` | 不在工程内 / 缺少关键词 / `--type` 非法 |
+| `geese config get [key]` | 读 `config/project.toml`：省略 key 打印整份原文；给点分路径（如 `project.name`、`camera.fov`、`camera`）输出字符串裸值 / 其它 TOML 文本 / 表与数组表 TOML 片段；路径不存在报错 | 不在工程内 / 路径不存在 / TOML 解析失败 |
+| `geese config set <key> <value>` | 写 `config/project.toml`：value 先按 TOML 字面量解析失败退裸字符串；缺失中间表自动创建；保留注释/键序/格式；写前校验已知字段，非法拒绝且不写盘；内容未变不写盘；原子替换；未知路径允许写入 | 不在工程内 / 已知字段非法 / 路径中间段不是表 |
 | `geese inspect <文件>` | 摘要打印 `.scene.json`（模型/物件/Prefab/地形/粒子/音频/出生点）、`.material.json`（标量 + 贴图槽）、`.ui.json`（控件树） | 不在工程内 / JSON 解析失败 |
 | `geese script schema <py> [--class <类>]` | 在 `python -c` 子进程里反射脚本内所有 `behavior` 子类的 props schema（`__init__` 关键字参数 + 类注解/类默认值），stdout 输出 JSON（`{path, classes:[{name,doc,props:[{name,type,annotation,default,required}]}]}`）；`--class` 只保留一个类 | 不在工程内 / 脚本文件不存在 / Python 反射失败（透传 traceback） |
 | `geese ai [参数...]` | 把工程根作为工作目录前台启动内置 `geese-agent`（无参进入交互式 TUI，带参数原样透传），退出码跟随子进程 | 不在工程内 / 找不到二进制 |
-| `geese validate [--json] [路径]` | 静态校验工程下 `.scene.json` / `.material.json`（JSON 语法、核心字段、引用与 Python 类定义）；省略路径校验全部；有 error 退出码 1 | 不在工程内 / 参数错误 |
+| `geese validate [--json] [路径]` | 静态校验工程下 `.scene.json` / `.material.json` / `.prefab.json` / `config/project.toml` / `assets/**/*.import.json`（JSON/TOML 语法、核心字段、引用、已知配置字段与导入设置 schema）；省略路径校验全部；有 error 退出码 1 | 不在工程内 / 参数错误 |
 | `geese daemon [start\|stop\|status]` | 管理本工程的后台开发守护进程（见「守护进程」）；缺省 `start` | 不在工程内 / 启动超时 |
 | `geese help` / 无参数 | 打印用法，码 0 | — |
 
@@ -110,6 +112,27 @@ references: [tools-edit]
 - **cooked 状态**：仅纹理/模型；读 `.geese/cooked/cook.manifest.json`（缺失/损坏视作空清单）与源旁 `.import.json` 的生效设置（`config::import_settings`），比较源内容哈希（FNV-1a）、设置哈希、清单 `outputs` 与 `.geese/cooked/...gtex|.gmesh` 文件存在性：一致为 `up_to_date`，否则 `needs_cook`；导入设置非法时 `cooked=error` 并带 `import_file`/`import_error`。不可烘焙类型 cooked 字段缺省。
 - **输出**：`--json` 输出 `{ "assets": [{path,kind,size,uuid?,dependencies,referenced_by,missing_references,cooked?,import_file?,import_error?}] }`；文本表格列 `TYPE/SIZE/COOKED/REFS/PATH`（`REFS` 为 `dN/rM`），缺失引用追加 `!missing=[...]`、导入错误追加 `!import=...`。只读，不创建 `.meta` 或写任何文件；退出码 0（列表为空也 0），不在工程内/参数错误非零。
 
+## `config` 子命令
+
+`geese config get [key]` / `geese config set <key> <value>` 读写工程根 `config/project.toml`（`tools/cli/src/config_cmd.rs`）：
+
+- **get**：无 key 原样输出整份文件；有 key 按 `.` 分段在 toml_edit 文档里寻址（表、inline table、数组表可用数字下标如 `input_mappings.0.key`）。字符串输出内文（去引号），其它标量/数组输出 TOML 文本，表/数组表输出以其最后一段为表头的 TOML 片段；路径不存在或空段报错。
+- **set**：`<key>` 任意点分 TOML 路径；`<value>` 先按 TOML 字面量（bool/整数/浮点/引号字符串/数组/inline table）解析，解析失败整串当裸字符串；缺失的中间表自动创建（`Table::new`），中间段是标量/非表数组时报错；`--` 可结束选项（值以 `-` 开头时可不用）。用 `toml_edit` 保留注释、键序与格式；改后序列化与原文不同才通过 `jsonedit::write_if_changed` 原子写盘，内容未变打印「无变化」。
+- **写前校验已知字段**（与 `geese validate` 共用 `project::validate_project_toml_text`）：任一已知字段非法时拒绝写入并返回错误；未知段/未知字段原样保留不报错。校验规则：
+  - `[project]` 必须存在，`name` 非空字符串，`template` 非空字符串（如存在），`scene` 非空字符串或缺省 `assets/scenes/default.scene.json` 且解析路径必须存在文件；
+  - `[game]` 可选，`type` 缺省/`scene`/`python`（其它值拒绝）；`python` 时 `width`/`height` 若存在须为正整数，`module`/`class_name` 非空字符串，`title` 字符串；
+  - `[camera]` 可选：`type` 非空字符串，`fov` 0<fov<180，`z_near`/`z_far` >0 且 `z_far > z_near`，`eye_height`/`follow_smooth` >=0，`follow_offset` 为 3 个有限数字；
+  - `[player]` 可选：`move_speed`/`jump_impulse`/`capsule_radius`/`capsule_height`/`mouse_sensitivity` 若存在须为 >0 有限数；
+  - 引擎段（`[render]`/`[physics]`/`[audio]`/`[editor]`/`[vfs]`/`[log]`）类型先由 `config::EngineConfig::load_toml_from_str` 检查，另查 `render.msaa_samples` ∈ {1,2,4,8,16}、`shadow_map_size`/`default_width`/`default_height` >0、`physics.gravity` 3 元有限数、`physics.fixed_timestep` >=0、`audio.master_volume` >=0、`audio.max_sources` >0、`editor.undo_depth` >0、`editor.autosave_interval_secs` >0、`log.level` ∈ trace/debug/info/warn/error。
+
+## `.import.json` 导入设置
+
+- **位置与形态**：源文件旁追加后缀 `<asset>.import.json`（如 `assets/textures/red.png.import.json`、`assets/models/tri.gltf.import.json`）；不作为独立资产（`geese assets`/AssetDatabase 跳过），AssetDatabase 也不会为侧车生成 `.meta`。Schema/默认值/哈希定义在 `crates/config/src/import_settings.rs`，由 CLI、`asset::cook`、场景资源列表共用。
+- **纹理字段**（png/jpg/jpeg）：`version`（缺省 1，仅支持 1）、`format`（`rgba8unorm` / `rgba8unorm-srgb` / `rgba8unorm-premultiplied` / `rgb8unorm`，缺省 `rgba8unorm`）、`mipmaps`（bool，缺省 true）、`quality`（0..=100，缺省 80）、`target`（`desktop`/`mobile`/`android`，缺省 desktop）；全部可选、未知字段拒绝。
+- **模型字段**（gltf/glb）：`version`（同上）、`weld_tolerance`（有限非负，缺省 1e-6）、`optimize_vertex_cache`（bool，缺省 true）、`compute_normals`（bool，缺省 true）；全部可选、未知字段拒绝。
+- **cook 消费**：`cook_project` 为每个源加载生效设置（无侧车用默认），设置键/哈希与旧格式完全一致（默认哈希兼容）；设置变化使 `--check` 报 stale 并重 bake；模型 cook 尊重 `compute_normals`（缺法线且开启才计算）。`.import.json` 语法/范围/类型不支持时该条目 Failed 并保留旧清单条目，不阻塞其它资产。
+- **validate**：默认扫描 `assets/**/*.import.json`，检查源资产存在性、源类型支持、schema/版本/范围与未知字段；错误写入 `ValidationIssue`。
+
 ## `anim-graph validate` 子命令
 
 `geese anim-graph validate [--json] [路径...]` 校验动画图文本真源 `.anim-graph.json`（格式定义在 `crates/avatar/src/graph_doc.rs`，与运行时 `AnimationGraphDoc::to_state_machine` 共用一套校验，避免 CLI/编辑器/运行时漂移）：
@@ -140,7 +163,7 @@ references: [tools-edit]
 
 ## `validate` 子命令
 
-`geese validate [--json] [路径]` 校验工程下的 `.scene.json`、`.material.json` 与 `.prefab.json`：JSON 语法、核心字段（scene 的 `version`/`name`/`objects`/`models`，material 的 `name`/`base_color`/`emissive`/`alpha.mode`，prefab 的 `version`/`name`/`nodes`/`root_nodes`、children 下标与环、`mesh`/`prefab_ref` 互斥、模型/Prefab UUID 引用存在性）、模型文件与 Python behavior 脚本存在性及 `class <Class>` 定义。省略路径时扫 `assets/scenes`、`assets/materials` 与 `assets/prefabs`（跳过隐藏目录与符号链接，深度上限 8）；给路径时只校验该文件。`--json` 输出 `{ ok, checked_files, issues: [{ file, level, message }] }`；存在 error 时退出码 1。agent 的 `geese_validate_scene` 优先调本子命令，CLI 不可用时回退内置实现。
+`geese validate [--json] [路径]` 校验工程下的场景/材质/Prefab JSON、`config/project.toml` 与 `.import.json`：JSON/TOML 语法、核心字段（scene 的 `version`/`name`/`objects`/`models`，material 的 `name`/`base_color`/`emissive`/`alpha.mode`，prefab 的 `version`/`name`/`nodes`/`root_nodes`、children 下标与环、`mesh`/`prefab_ref` 互斥、模型/Prefab UUID 引用存在性）、模型文件与 Python behavior 脚本存在性及 `class <Class>` 定义；`config/project.toml` 校验已知字段规则（见「`config` 子命令」，未知段忽略）；`.import.json` 校验源存在性/类型支持/schema（见「`.import.json` 导入设置」）。省略路径时扫 `assets/scenes`、`assets/materials`、`assets/prefabs`、`assets/**/*.import.json` 与 `config/project.toml`（存在时；跳过隐藏目录与符号链接，深度上限 8）；给路径时只校验该文件并按其类型分派。`--json` 输出 `{ ok, checked_files, issues: [{ file, level, message }] }`；存在 error 时退出码 1。agent 的 `geese_validate_scene` 优先调本子命令，CLI 不可用时回退内置实现。
 
 ## 守护进程（`daemon`）
 

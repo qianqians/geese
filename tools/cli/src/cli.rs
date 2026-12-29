@@ -112,6 +112,20 @@ pub struct FindOptions {
     pub kind: Option<String>,
 }
 
+/// `config get [key]` 的参数。
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct ConfigGetOptions {
+    /// 点分 TOML 路径；省略输出整个 `config/project.toml`。
+    pub key: Option<String>,
+}
+
+/// `config set <key> <value>` 的参数。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConfigSetOptions {
+    pub key: String,
+    pub value: String,
+}
+
 /// `script schema` 命令的参数。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScriptSchemaOptions {
@@ -180,6 +194,12 @@ pub enum Command {
     Find(FindOptions),
     /// `assets --help` / `find --help`
     AssetsHelp,
+    /// `config get [key]`
+    ConfigGet(ConfigGetOptions),
+    /// `config set <key> <value>`
+    ConfigSet(ConfigSetOptions),
+    /// `config --help`
+    ConfigHelp,
     /// `script schema <py> [--class <类>]`
     ScriptSchema(ScriptSchemaOptions),
     /// `script --help` / `script schema --help`
@@ -224,6 +244,8 @@ pub const USAGE: &str = "\
   log [--follow] [--level 级别] [--json]  查看运行时结构化日志 .geese/log/latest.ndjson
   assets [--json] [--type 类型]  列出工程全部资产（类型/大小/引用/cooked 状态）
   find <关键词> [--json] [--type 类型]  按路径/文件名/类型/扩展名搜索资产
+  config get [key]  读取 config/project.toml 全部或指定点分键
+  config set <key> <value>  写入 config/project.toml（保留注释/键序，校验已知字段）
   script schema <py> [--class <类>]  反射 Python behavior 类的 props/类型，输出 JSON schema
   anim-graph validate [--json] [路径...]  校验动画图 .anim-graph.json（缺省扫 assets/anim_graphs）
   shader check  离线校验全部 WESL 着色器（链接 + naga 校验，CI 可调）
@@ -282,6 +304,21 @@ find 对同一份清单做大小写不敏感过滤（匹配相对路径/文件�
 ";
 
 /// `anim-graph` 子命令的用法（`geese anim-graph --help`）。
+/// `config` 子命令的用法（`geese config --help` / `geese config get --help`）。
+pub const CONFIG_USAGE: &str = "\
+用法：geese config get [key]
+      geese config set <key> <value>
+
+读写工程根 config/project.toml（点分 TOML 路径，如 project.name、camera.fov）：
+  get           省略 key 输出整个文件；给 key 输出该值（字符串不带引号；标量/数组为 TOML 文本；表/数组表输出 TOML 片段）
+  set           value 先按 TOML 字面量解析（bool/数字/引号字符串/数组/inline table），失败按裸字符串；
+                缺失中间表自动创建；未知路径允许写入；已知字段非法时拒绝且不写盘；
+                保留注释/键序，内容未变不写盘
+  --help        显示本用法
+
+退出码：成功 0，路径不存在/校验失败/参数错误 1 或 2。
+";
+
 pub const ANIM_GRAPH_USAGE: &str = "\
 用法：geese anim-graph validate [--json] [路径...]
 
@@ -387,6 +424,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         "log" => parse_log(rest),
         "assets" => parse_assets(rest),
         "find" => parse_find(rest),
+        "config" => parse_config(rest),
         "script" => parse_script(rest),
         "anim-graph" => parse_anim_graph(rest),
         "set" => parse_set(rest),
@@ -519,6 +557,70 @@ fn parse_find(rest: &[String]) -> Result<Command, String> {
         pattern,
         json,
         kind,
+    }))
+}
+
+/// 解析 `config` 的参数：`get [key]` / `set <key> <value>` / `--help`。
+fn parse_config(rest: &[String]) -> Result<Command, String> {
+    match rest.first().map(String::as_str) {
+        Some("--help") | Some("-h") | Some("help") => Ok(Command::ConfigHelp),
+        Some("get") => parse_config_get(&rest[1..]),
+        Some("set") => parse_config_set(&rest[1..]),
+        Some(other) => Err(format!(
+            "未知的 config 子命令：{other}（只有 `config get` / `config set`）"
+        )),
+        None => Err("`config` 需要子命令：`config get [key]` 或 `config set <key> <value>`".to_string()),
+    }
+}
+
+fn parse_config_get(rest: &[String]) -> Result<Command, String> {
+    if rest
+        .iter()
+        .any(|arg| matches!(arg.as_str(), "--help" | "-h" | "help"))
+    {
+        return Ok(Command::ConfigHelp);
+    }
+    if rest.iter().any(|arg| arg.starts_with('-')) {
+        return Err(format!(
+            "`config get` 不认识参数：{}（用法：geese config get [key]）",
+            rest.iter()
+                .find(|arg| arg.starts_with('-'))
+                .cloned()
+                .unwrap_or_default()
+        ));
+    }
+    match rest {
+        [] => Ok(Command::ConfigGet(ConfigGetOptions { key: None })),
+        [key] => Ok(Command::ConfigGet(ConfigGetOptions { key: Some(key.clone()) })),
+        _ => Err("`config get` 最多接受一个 key 参数".to_string()),
+    }
+}
+
+fn parse_config_set(rest: &[String]) -> Result<Command, String> {
+    if rest.len() == 1 && matches!(rest[0].as_str(), "--help" | "-h" | "help") {
+        return Ok(Command::ConfigHelp);
+    }
+    let mut positional: Vec<&String> = Vec::new();
+    let mut literal = false;
+    for arg in rest {
+        if !literal && arg == "--" {
+            literal = true;
+        } else {
+            positional.push(arg);
+        }
+    }
+    if positional.len() != 2 {
+        return Err(format!(
+            "`config set` 需要 2 个参数：<key> <value>（收到 {} 个）",
+            positional.len()
+        ));
+    }
+    if positional[0].starts_with('-') {
+        return Err(format!("`config set` 的 key 不能以 - 开头：{}", positional[0]));
+    }
+    Ok(Command::ConfigSet(ConfigSetOptions {
+        key: positional[0].clone(),
+        value: positional[1].clone(),
     }))
 }
 
@@ -1159,6 +1261,40 @@ mod tests {
         assert_eq!(parse(&args(&["cook", "help"])).unwrap(), Command::CookHelp);
         assert!(parse(&args(&["cook", "--bogus"])).is_err());
         assert!(parse(&args(&["build", "cook"])).is_ok());
+    }
+
+    #[test]
+    fn config_parses_get_set_and_help() {
+        assert_eq!(parse(&args(&["config", "--help"])).unwrap(), Command::ConfigHelp);
+        assert_eq!(parse(&args(&["config", "get", "--help"])).unwrap(), Command::ConfigHelp);
+        assert_eq!(
+            parse(&args(&["config", "get"])).unwrap(),
+            Command::ConfigGet(ConfigGetOptions { key: None })
+        );
+        assert_eq!(
+            parse(&args(&["config", "get", "camera.fov"])).unwrap(),
+            Command::ConfigGet(ConfigGetOptions {
+                key: Some("camera.fov".into()),
+            })
+        );
+        assert_eq!(
+            parse(&args(&["config", "set", "camera.fov", "-5"])).unwrap(),
+            Command::ConfigSet(ConfigSetOptions {
+                key: "camera.fov".into(),
+                value: "-5".into(),
+            })
+        );
+        assert_eq!(
+            parse(&args(&["config", "set", "--", "player.name", "a b"])).unwrap(),
+            Command::ConfigSet(ConfigSetOptions {
+                key: "player.name".into(),
+                value: "a b".into(),
+            })
+        );
+        assert!(parse(&args(&["config"])).is_err());
+        assert!(parse(&args(&["config", "get", "a", "b"])).is_err());
+        assert!(parse(&args(&["config", "set", "only-key"])).is_err());
+        assert!(parse(&args(&["config", "bogus"])).is_err());
     }
 
     #[test]

@@ -3,6 +3,7 @@
 
 pub mod binaries;
 pub mod build;
+pub mod config_cmd;
 pub mod cli;
 pub mod daemon;
 pub mod dev;

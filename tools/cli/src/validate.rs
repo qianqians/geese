@@ -1,13 +1,17 @@
-//! `geese validate`：静态校验工程下的 `.scene.json` 与 `.material.json`。
+//! `geese validate`：静态校验工程下的场景/材质/Prefab JSON、`config/project.toml`
+//! 与 `assets/**/*.import.json` 导入设置。
 //!
-//! 规则从 `tools/cli/agent/src/geese-extension.ts` 的 `validateProjectAssets` 下沉到这里，
+//! 规则原先从 `tools/cli/agent/src/geese-extension.ts` 的 `validateProjectAssets` 下沉到这里，
 //! 让 CI、daemon（后台完成任务的自验门槛）和 AI Agent 走同一套实现，避免两套校验分叉。
 
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use config::import_settings;
 use serde::{Deserialize, Serialize};
+
+use crate::project;
 
 /// 一条校验问题。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,6 +91,16 @@ pub fn validate_project(root: &Path, target: Option<&str>) -> ValidationReport {
                 &|name: &str| name.ends_with(".prefab.json"),
                 0,
             ));
+            found.extend(walk_files(
+                &root.join("assets"),
+                root,
+                &|name: &str| name.ends_with(import_settings::IMPORT_SUFFIX),
+                0,
+            ));
+            let project_file = root.join(project::PROJECT_FILE);
+            if project_file.is_file() {
+                found.push(project_file);
+            }
             found
         }
     };
@@ -96,7 +110,11 @@ pub fn validate_project(root: &Path, target: Option<&str>) -> ValidationReport {
     for full in targets {
         let rel = to_posix_relative(root, &full);
         report.checked_files.push(rel.clone());
-        if rel.ends_with(".material.json") {
+        if rel == project::PROJECT_FILE {
+            validate_project_config(root, &full, &rel, &mut report);
+        } else if rel.ends_with(import_settings::IMPORT_SUFFIX) {
+            validate_import_file(root, &full, &rel, &mut report);
+        } else if rel.ends_with(".material.json") {
             validate_material(root, &full, &rel, &mut report);
         } else if rel.ends_with(".prefab.json") {
             validate_prefab(root, &full, &rel, &meta_uuids, &mut report);
@@ -586,6 +604,51 @@ fn validate_prefab(
     }
 }
 
+fn validate_project_config(
+    root: &Path,
+    full: &Path,
+    rel_file: &str,
+    report: &mut ValidationReport,
+) {
+    let text = match fs::read_to_string(full) {
+        Ok(text) => text,
+        Err(error) => {
+            report.push(rel_file, format!("读取失败：{error}"));
+            return;
+        }
+    };
+    for issue in project::validate_project_toml_text(root, &text) {
+        report.push(rel_file, issue);
+    }
+}
+
+fn validate_import_file(
+    root: &Path,
+    full: &Path,
+    rel_file: &str,
+    report: &mut ValidationReport,
+) {
+    let text = match fs::read_to_string(full) {
+        Ok(text) => text,
+        Err(error) => {
+            report.push(rel_file, format!("读取失败：{error}"));
+            return;
+        }
+    };
+    let Some(source_rel) = import_settings::source_from_import_path(Path::new(rel_file)) else {
+        report.push(rel_file, "无法从 .import.json 路径还原源资产");
+        return;
+    };
+    let source_rel = source_rel.to_string_lossy().replace('\\', "/");
+    let source_full = root.join(&source_rel);
+    if let Err(error) = import_settings::parse_import_settings(&source_full, &text) {
+        report.push(rel_file, error);
+    }
+    if !source_full.is_file() {
+        report.push(rel_file, format!("源资产不存在：{source_rel}"));
+    }
+}
+
 fn validate_material(root: &Path, full: &Path, rel_file: &str, report: &mut ValidationReport) {
     let text = match fs::read_to_string(full) {
         Ok(text) => text,
@@ -832,6 +895,154 @@ mod tests {
         let missing = validate_project(&root, Some("assets/scenes/nope.scene.json"));
         assert!(!missing.ok);
         assert!(missing.issues[0].message.contains("文件不存在"));
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn project_config_validation_reports_known_fields_and_ignores_unknown() {
+        let root = tmp("project-config");
+        write_base_project(&root);
+        fs::write(
+            root.join("config/project.toml"),
+            r#"
+[project]
+name = ""
+scene = "assets/scenes/missing.scene.json"
+
+[game]
+type = "cobol"
+
+[camera]
+fov = 999
+z_near = 5
+z_far = 1
+follow_offset = [0, 5]
+
+[player]
+move_speed = 0
+
+[custom]
+anything = 42
+"#,
+        )
+        .unwrap();
+        let report = validate_project(&root, None);
+        assert!(!report.ok);
+        assert!(report
+            .checked_files
+            .contains(&"config/project.toml".to_string()));
+        let joined = report
+            .issues
+            .iter()
+            .map(|issue| issue.message.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("project.name"), "{joined}");
+        assert!(joined.contains("project.scene"), "{joined}");
+        assert!(joined.contains("game.type"), "{joined}");
+        assert!(joined.contains("camera.fov"), "{joined}");
+        assert!(joined.contains("camera.z_far"), "{joined}");
+        assert!(joined.contains("camera.follow_offset"), "{joined}");
+        assert!(joined.contains("player.move_speed"), "{joined}");
+        assert!(!joined.contains("custom"), "未知段保留不报错：{joined}");
+
+        fs::write(
+            root.join("config/project.toml"),
+            r#"
+[project]
+name = "demo"
+template = "empty"
+scene = "assets/scenes/default.scene.json"
+
+[custom]
+anything = 42
+"#,
+        )
+        .unwrap();
+        let ok = validate_project(&root, None);
+        assert!(ok.ok, "{:?}", ok.issues);
+        assert!(ok.checked_files.iter().any(|f| f == "config/project.toml"));
+
+        // 显式路径分派同样支持
+        let target = validate_project(&root, Some("config/project.toml"));
+        assert!(target.ok, "{:?}", target.issues);
+        assert_eq!(
+            target.checked_files,
+            vec!["config/project.toml".to_string()]
+        );
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn import_settings_validation_reports_schema_and_missing_source() {
+        let root = tmp("import-settings");
+        fs::create_dir_all(root.join("assets/textures")).unwrap();
+        fs::write(root.join("assets/textures/red.png"), "dummy").unwrap();
+        fs::write(
+            root.join("assets/textures/red.png.import.json"),
+            r#"{ "format": "rgba8unorm-srgb", "mipmaps": false }"#,
+        )
+        .unwrap();
+        let ok = validate_project(&root, Some("assets/textures/red.png.import.json"));
+        assert!(ok.ok, "{:?}", ok.issues);
+        assert_eq!(
+            ok.checked_files,
+            vec!["assets/textures/red.png.import.json".to_string()]
+        );
+
+        // 默认扫描也包含 .import.json 侧车
+        let scan = validate_project(&root, None);
+        assert!(scan
+            .checked_files
+            .iter()
+            .any(|f| f == "assets/textures/red.png.import.json"));
+
+        // 非法字段/范围/版本
+        for (text, needle) in [
+            (r#"{ "quality": 101 }"#, "quality"),
+            (r#"{ "version": 2 }"#, "version"),
+            (r#"{ "bogus": true }"#, "bogus"),
+        ] {
+            fs::write(root.join("assets/textures/red.png.import.json"), text).unwrap();
+            let bad = validate_project(&root, Some("assets/textures/red.png.import.json"));
+            assert!(!bad.ok, "{text} 应报错");
+            let joined = bad
+                .issues
+                .iter()
+                .map(|i| i.message.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(joined.contains(needle), "{text} -> {joined}");
+        }
+
+        // 源资产缺失
+        fs::write(
+            root.join("assets/textures/missing.png.import.json"),
+            "{}",
+        )
+        .unwrap();
+        let missing = validate_project(&root, Some("assets/textures/missing.png.import.json"));
+        assert!(!missing.ok);
+        let joined = missing
+            .issues
+            .iter()
+            .map(|i| i.message.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("源资产不存在"), "{joined}");
+
+        // 不支持的源类型
+        fs::write(root.join("assets/models/notes.txt"), "x").unwrap();
+        fs::write(root.join("assets/models/notes.txt.import.json"), "{}").unwrap();
+        let unsupported = validate_project(&root, Some("assets/models/notes.txt.import.json"));
+        assert!(!unsupported.ok);
+        let joined = unsupported
+            .issues
+            .iter()
+            .map(|i| i.message.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("不支持"), "{joined}");
         fs::remove_dir_all(&root).ok();
     }
 

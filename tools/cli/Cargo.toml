@@ -18,6 +18,7 @@ serde_json = "1.0"
 avatar = { path = "../../crates/avatar" }
 config = { path = "../../crates/config" }
 toml = "0.8"
+toml_edit = "0.22"
 log = "0.4"
 env_logger = "0.11"
 agent-protocol = { path = "../agent_protocol" }

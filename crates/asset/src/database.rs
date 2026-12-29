@@ -428,6 +428,26 @@ mod tests {
     }
 
     #[test]
+    fn scan_skips_import_sidecar_files() {
+        let dir = setup_test_project();
+        let assets = dir.path().join("assets");
+        fs::create_dir_all(assets.join("textures")).unwrap();
+        fs::write(assets.join("textures/red.png"), b"fake png").unwrap();
+        fs::write(
+            assets.join("textures/red.png.import.json"),
+            r#"{ "mipmaps": false }"#,
+        )
+        .unwrap();
+
+        let mut db = AssetDatabase::new_empty(dir.path().to_str().unwrap());
+        let report = db.scan().unwrap();
+        assert_eq!(report.new_assets, 1);
+        assert_eq!(db.all_entries().count(), 1);
+        assert!(assets.join("textures/red.png.meta").exists());
+        assert!(!assets.join("textures/red.png.import.json.meta").exists());
+    }
+
+    #[test]
     fn scan_detects_removed_files() {
         let dir = setup_test_project();
         let assets = dir.path().join("assets");
