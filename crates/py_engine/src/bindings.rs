@@ -589,6 +589,93 @@ impl PyIScene {
 // IRender / IForwardPlus / IDeferredPlus
 // ---------------------------------------------------------------------------
 
+fn dict_vec3(dict: &Bound<'_, PyDict>, key: &str) -> PyResult<[f32; 3]> {
+    let value = dict
+        .get_item(key)?
+        .ok_or_else(|| PyRuntimeError::new_err(format!("missing light field: {key}")))?;
+    let (x, y, z) = value.extract::<(f32, f32, f32)>()?;
+    Ok([x, y, z])
+}
+
+fn light_to_py(py: Python<'_>, light: &LightDesc) -> PyResult<Py<PyDict>> {
+    let dict = PyDict::new(py);
+    match light {
+        LightDesc::Directional {
+            direction,
+            color,
+            intensity,
+        } => {
+            dict.set_item("type", "directional")?;
+            dict.set_item("direction", (direction[0], direction[1], direction[2]))?;
+            dict.set_item("color", (color[0], color[1], color[2]))?;
+            dict.set_item("intensity", *intensity)?;
+        }
+        LightDesc::Point {
+            position,
+            color,
+            intensity,
+            range,
+        } => {
+            dict.set_item("type", "point")?;
+            dict.set_item("position", (position[0], position[1], position[2]))?;
+            dict.set_item("color", (color[0], color[1], color[2]))?;
+            dict.set_item("intensity", *intensity)?;
+            dict.set_item("range", *range)?;
+        }
+        LightDesc::Spot {
+            position,
+            direction,
+            color,
+            intensity,
+            range,
+            inner_cone_deg,
+            outer_cone_deg,
+        } => {
+            dict.set_item("type", "spot")?;
+            dict.set_item("position", (position[0], position[1], position[2]))?;
+            dict.set_item("direction", (direction[0], direction[1], direction[2]))?;
+            dict.set_item("color", (color[0], color[1], color[2]))?;
+            dict.set_item("intensity", *intensity)?;
+            dict.set_item("range", *range)?;
+            dict.set_item("inner_cone_deg", *inner_cone_deg)?;
+            dict.set_item("outer_cone_deg", *outer_cone_deg)?;
+        }
+    }
+    Ok(dict.unbind())
+}
+
+fn light_from_py(dict: &Bound<'_, PyDict>) -> PyResult<LightDesc> {
+    let kind: String = dict
+        .get_item("type")?
+        .ok_or_else(|| PyRuntimeError::new_err("missing light field: type"))?
+        .extract()?;
+    match kind.to_ascii_lowercase().as_str() {
+        "directional" => Ok(LightDesc::Directional {
+            direction: dict_vec3(dict, "direction")?,
+            color: dict_vec3(dict, "color")?,
+            intensity: dict_f32(dict, "intensity")?,
+        }),
+        "point" => Ok(LightDesc::Point {
+            position: dict_vec3(dict, "position")?,
+            color: dict_vec3(dict, "color")?,
+            intensity: dict_f32(dict, "intensity")?,
+            range: dict_f32(dict, "range")?,
+        }),
+        "spot" => Ok(LightDesc::Spot {
+            position: dict_vec3(dict, "position")?,
+            direction: dict_vec3(dict, "direction")?,
+            color: dict_vec3(dict, "color")?,
+            intensity: dict_f32(dict, "intensity")?,
+            range: dict_f32(dict, "range")?,
+            inner_cone_deg: dict_f32(dict, "inner_cone_deg")?,
+            outer_cone_deg: dict_f32(dict, "outer_cone_deg")?,
+        }),
+        other => Err(PyRuntimeError::new_err(format!(
+            "unknown light type: {other}"
+        ))),
+    }
+}
+
 #[pyclass(name = "IRender")]
 pub struct PyIRender {
     inner: Arc<dyn IRender>,
@@ -609,9 +696,83 @@ impl PyIRender {
         self.inner.clear_lights();
     }
 
-    fn add_directional(&self, dx: f32, dy: f32, dz: f32, r: f32, g: f32, b: f32, intensity: f32) {
+    fn add_directional(
+        &self,
+        dx: f32,
+        dy: f32,
+        dz: f32,
+        r: f32,
+        g: f32,
+        b: f32,
+        intensity: f32,
+    ) -> usize {
         self.inner
-            .add_directional_light([dx, dy, dz], [r, g, b], intensity);
+            .add_directional_light([dx, dy, dz], [r, g, b], intensity)
+    }
+
+    fn add_point(
+        &self,
+        px: f32,
+        py: f32,
+        pz: f32,
+        r: f32,
+        g: f32,
+        b: f32,
+        intensity: f32,
+        range: f32,
+    ) -> usize {
+        self.inner
+            .add_point_light([px, py, pz], [r, g, b], intensity, range)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_spot(
+        &self,
+        px: f32,
+        py: f32,
+        pz: f32,
+        dx: f32,
+        dy: f32,
+        dz: f32,
+        r: f32,
+        g: f32,
+        b: f32,
+        intensity: f32,
+        range: f32,
+        inner_cone_deg: f32,
+        outer_cone_deg: f32,
+    ) -> usize {
+        self.inner.add_spot_light(
+            [px, py, pz],
+            [dx, dy, dz],
+            [r, g, b],
+            intensity,
+            range,
+            inner_cone_deg,
+            outer_cone_deg,
+        )
+    }
+
+    fn remove_light(&self, index: usize) -> PyResult<()> {
+        self.inner.remove_light(index).map_err(py_err)
+    }
+
+    fn light(&self, py: Python<'_>, index: usize) -> PyResult<Py<PyDict>> {
+        let light = self.inner.light(index).map_err(py_err)?;
+        light_to_py(py, &light)
+    }
+
+    fn lights(&self, py: Python<'_>) -> PyResult<Vec<Py<PyDict>>> {
+        self.inner
+            .lights()
+            .iter()
+            .map(|light| light_to_py(py, light))
+            .collect()
+    }
+
+    fn set_light(&self, index: usize, light: &Bound<'_, PyDict>) -> PyResult<()> {
+        let light = light_from_py(light)?;
+        self.inner.set_light(index, light).map_err(py_err)
     }
 
     fn set_ambient(&self, r: f32, g: f32, b: f32) {
@@ -625,6 +786,129 @@ impl PyIRender {
 
     fn light_count(&self) -> usize {
         self.inner.light_count()
+    }
+
+    /// 返回 `(enabled, tonemap_enabled, exposure, bloom_enabled, bloom_threshold, bloom_intensity)`。
+    fn post_process_settings(&self) -> PyResult<(bool, bool, f32, bool, f32, f32)> {
+        let settings = self.inner.post_process_settings().map_err(py_err)?;
+        Ok((
+            settings.enabled,
+            settings.tonemap_enabled,
+            settings.exposure,
+            settings.bloom_enabled,
+            settings.bloom_threshold,
+            settings.bloom_intensity,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn set_post_process_settings(
+        &self,
+        enabled: bool,
+        tonemap_enabled: bool,
+        exposure: f32,
+        bloom_enabled: bool,
+        bloom_threshold: f32,
+        bloom_intensity: f32,
+    ) -> PyResult<()> {
+        self.inner
+            .set_post_process_settings(PostProcessSettings {
+                enabled,
+                tonemap_enabled,
+                exposure,
+                bloom_enabled,
+                bloom_threshold,
+                bloom_intensity,
+            })
+            .map_err(py_err)
+    }
+
+    /// 返回 `(enabled, cascades, atlas_resolution, distance, lambda, pcf_radius, depth_bias)`。
+    fn shadow_settings(&self) -> PyResult<(bool, u32, u32, f32, f32, f32, f32)> {
+        let settings = self.inner.shadow_settings().map_err(py_err)?;
+        Ok((
+            settings.enabled,
+            settings.cascades,
+            settings.atlas_resolution,
+            settings.distance,
+            settings.lambda,
+            settings.pcf_radius,
+            settings.depth_bias,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn set_shadow_settings(
+        &self,
+        enabled: bool,
+        cascades: u32,
+        atlas_resolution: u32,
+        distance: f32,
+        lambda: f32,
+        pcf_radius: f32,
+        depth_bias: f32,
+    ) -> PyResult<()> {
+        self.inner
+            .set_shadow_settings(ShadowSettings {
+                enabled,
+                cascades,
+                atlas_resolution,
+                distance,
+                lambda,
+                pcf_radius,
+                depth_bias,
+            })
+            .map_err(py_err)
+    }
+
+    fn render_passes(&self) -> PyResult<Vec<String>> {
+        self.inner.render_passes().map_err(py_err)
+    }
+
+    fn set_pass_enabled(&self, pass: &str, enabled: bool) -> PyResult<()> {
+        self.inner.set_pass_enabled(pass, enabled).map_err(py_err)
+    }
+
+    fn is_pass_enabled(&self, pass: &str) -> PyResult<bool> {
+        self.inner.is_pass_enabled(pass).map_err(py_err)
+    }
+
+    /// 返回 `(draw_calls, vertices, indices, missing_materials)`；尚未渲染过时为 None。
+    fn render_stats(&self) -> Option<(usize, usize, usize, usize)> {
+        self.inner.render_stats().map(|stats| {
+            (
+                stats.draw_calls,
+                stats.vertices,
+                stats.indices,
+                stats.missing_materials,
+            )
+        })
+    }
+
+    /// 最近一帧 GPU pass 计时 `[(name, duration_ms), ...]`。
+    fn pass_timings(&self) -> Vec<(String, f64)> {
+        self.inner
+            .pass_timings()
+            .into_iter()
+            .map(|timing| (timing.name, timing.duration_ms))
+            .collect()
+    }
+
+    fn set_pass_timing_enabled(&self, enabled: bool) -> PyResult<()> {
+        self.inner.set_pass_timing_enabled(enabled).map_err(py_err)
+    }
+
+    fn pass_timing_enabled(&self) -> bool {
+        self.inner.pass_timing_enabled()
+    }
+
+    fn resolution(&self) -> PyResult<(u32, u32)> {
+        let resolution = self.inner.resolution().map_err(py_err)?;
+        Ok((resolution[0], resolution[1]))
+    }
+
+    fn set_resolution(&self, width: u32, height: u32) -> PyResult<()> {
+        self.inner.set_resolution(width, height).map_err(py_err)
     }
 }
 
@@ -788,7 +1072,10 @@ pub(crate) fn engine_interfaces(bridge: &EngineBridge) -> PyEngineInterfaces {
         scene: Arc::new(FrameScene {
             scene: bridge.scene,
         }),
-        render: Arc::new(EngineRender),
+        render: Arc::new(EngineRender {
+            runtime: bridge.interfaces.render_runtime.clone(),
+            path: bridge.interfaces.render_path.clone(),
+        }),
         pbr: Arc::new(FramePbr {
             scene: bridge.scene,
         }),

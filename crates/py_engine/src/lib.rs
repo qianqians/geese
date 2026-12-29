@@ -6,11 +6,13 @@
 mod adapters;
 mod bindings;
 mod render_path;
+mod render_runtime;
 
 pub use engine_api;
 pub use engine_api::RenderPathKind;
 pub use adapters::QueuedAudio;
 pub use render_path::RenderPathState;
+pub use render_runtime::RenderRuntimeState;
 
 use std::f32::consts::PI;
 use std::sync::{Arc, Mutex};

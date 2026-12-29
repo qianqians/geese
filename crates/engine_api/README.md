@@ -68,3 +68,27 @@ print(api.names())                 # 13 个接口名
   `IScene` / `ICamera` / `IRender` / `IPbr` / `IMesh` / `IAnimation` 维护的场景快照。
 - 旧的扁平 `bridge.physics_*` / `bridge.scene_*` 方法保留用于兼容旧脚本，新脚本应调用
   `bridge.interfaces` 下的接口对象。
+
+## IRender 扩展
+
+`bridge.interfaces.render` 除了灯光/环境光外还提供：
+
+- 灯光：`add_directional` / `add_point` / `add_spot` 返回索引；`light(i)` 返回字典
+  （`{"type": "directional|point|spot", ...}`），`lights()`、`set_light(i, dict)`、
+  `remove_light(i)` 可查询/修改/删除已有灯光。删除后后续索引会前移。
+- 后处理：`post_process_settings()` / `set_post_process_settings(enabled,
+  tonemap_enabled, exposure, bloom_enabled, bloom_threshold, bloom_intensity)`。
+  渲染线程按这些参数重建 ACES + Bloom 链；`enabled=false` 时直接输出到 surface。
+- 阴影：`shadow_settings()` / `set_shadow_settings(enabled, cascades,
+  atlas_resolution, distance, lambda, pcf_radius, depth_bias)` 保存配置。
+  注意当前 Forward+ 着色器还没有 shadow map 采样，Deferred+ 也不支持阴影，因此
+  这些值目前是配置状态，不会改变画面阴影。
+- Pass：`render_passes()`、`set_pass_enabled(name, enabled)`、`is_pass_enabled(name)`。
+  `post_process` / `tonemap` / `bloom` 会实际生效；`shadow` 只切配置；
+  `cluster_culling` / `forward_main` / `deferred_geometry` / `deferred_lighting`
+  是必需 pass，不能关闭。
+- 统计：`render_stats()` 返回 `(draw_calls, vertices, indices, missing_materials)`
+  或 `None`；`set_pass_timing_enabled(True)` 后 `pass_timings()` 返回
+  `[(name, duration_ms), ...]`（目前只有 Forward+ 有 GPU pass 计时，Deferred+ 为空）。
+- 分辨率：`resolution()` 返回最近一次实际渲染目标的物理像素尺寸；
+  `set_resolution(width, height)` 向渲染线程请求调整窗口大小，异步生效。

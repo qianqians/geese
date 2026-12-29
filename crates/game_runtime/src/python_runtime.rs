@@ -166,6 +166,7 @@ struct LogicState {
     physics: Arc<PhysicsClient>,
     audio_api: Arc<py_engine::QueuedAudio>,
     render_path: Arc<py_engine::RenderPathState>,
+    render_runtime: Arc<py_engine::RenderRuntimeState>,
 }
 
 /// 逻辑线程句柄。析构时发送 Exit 并 join。
@@ -290,7 +291,8 @@ fn logic_thread_main(
                 &mut state.camera as *mut Camera,
             )
             .with_audio(state.audio_api.clone())
-            .with_render_path(state.render_path.clone());
+            .with_render_path(state.render_path.clone())
+            .with_render_runtime(state.render_runtime.clone());
             let bridge_py = Py::new(py, bridge).unwrap();
             let _ = state
                 .game
@@ -476,6 +478,10 @@ pub fn run_game(
     let render_path = Arc::new(py_engine::RenderPathState::new(
         py_engine::RenderPathKind::ForwardPlus,
     ));
+    let render_runtime = Arc::new(py_engine::RenderRuntimeState::new([
+        size.width,
+        size.height,
+    ]));
     let logic = LogicThread::spawn(LogicState {
         game: py_game,
         scene,
@@ -486,6 +492,7 @@ pub fn run_game(
         physics: physics_client,
         audio_api,
         render_path: render_path.clone(),
+        render_runtime: render_runtime.clone(),
     });
 
     // ── 渲染线程：wgpu 资源全部搬过去 ──
@@ -496,6 +503,7 @@ pub fn run_game(
         logic.mailbox(),
         crate::behaviors::project_root(),
         render_path,
+        render_runtime,
     );
 
     let mut last_sent_tick: Option<u64> = None;

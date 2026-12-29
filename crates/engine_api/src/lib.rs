@@ -278,13 +278,145 @@ pub trait IScene: IEngineInterface {
 // 渲染 / PBR 路径
 // ---------------------------------------------------------------------------
 
-/// 全局渲染参数接口：灯光与环境光。
+/// 可读写的灯光描述，和 `render::Light` 的三种类型对应。
+#[derive(Clone, Debug, PartialEq)]
+pub enum LightDesc {
+    Directional {
+        direction: [f32; 3],
+        color: [f32; 3],
+        intensity: f32,
+    },
+    Point {
+        position: [f32; 3],
+        color: [f32; 3],
+        intensity: f32,
+        range: f32,
+    },
+    Spot {
+        position: [f32; 3],
+        direction: [f32; 3],
+        color: [f32; 3],
+        intensity: f32,
+        range: f32,
+        inner_cone_deg: f32,
+        outer_cone_deg: f32,
+    },
+}
+
+/// 后处理开关与可调参数（当前渲染器实现了 ACES tonemap + Bloom）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PostProcessSettings {
+    pub enabled: bool,
+    pub tonemap_enabled: bool,
+    pub exposure: f32,
+    pub bloom_enabled: bool,
+    pub bloom_threshold: f32,
+    pub bloom_intensity: f32,
+}
+
+impl Default for PostProcessSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            tonemap_enabled: true,
+            exposure: 1.0,
+            bloom_enabled: true,
+            bloom_threshold: 1.0,
+            bloom_intensity: 0.15,
+        }
+    }
+}
+
+/// 阴影/CSM 配置。是否真正产生阴影取决于当前渲染路径与着色器能力。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShadowSettings {
+    pub enabled: bool,
+    pub cascades: u32,
+    pub atlas_resolution: u32,
+    pub distance: f32,
+    pub lambda: f32,
+    pub pcf_radius: f32,
+    pub depth_bias: f32,
+}
+
+impl Default for ShadowSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            cascades: 3,
+            atlas_resolution: 1024,
+            distance: 200.0,
+            lambda: 0.5,
+            pcf_radius: 1.0,
+            depth_bias: 0.0005,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RenderStatsSnapshot {
+    pub draw_calls: usize,
+    pub vertices: usize,
+    pub indices: usize,
+    pub missing_materials: usize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RenderPassTiming {
+    pub name: String,
+    pub duration_ms: f64,
+}
+
+/// 渲染参数、Pass/后处理配置、统计与分辨率控制接口。
 pub trait IRender: IEngineInterface {
     fn clear_lights(&self);
-    fn add_directional_light(&self, direction: [f32; 3], color: [f32; 3], intensity: f32);
+    /// 添加平行光，返回灯光索引（可用于 `set_light` / `remove_light`）。
+    fn add_directional_light(&self, direction: [f32; 3], color: [f32; 3], intensity: f32) -> usize;
+    fn add_point_light(
+        &self,
+        position: [f32; 3],
+        color: [f32; 3],
+        intensity: f32,
+        range: f32,
+    ) -> usize;
+    #[allow(clippy::too_many_arguments)]
+    fn add_spot_light(
+        &self,
+        position: [f32; 3],
+        direction: [f32; 3],
+        color: [f32; 3],
+        intensity: f32,
+        range: f32,
+        inner_cone_deg: f32,
+        outer_cone_deg: f32,
+    ) -> usize;
+    fn remove_light(&self, index: usize) -> EngineResult<()>;
+    fn light(&self, index: usize) -> EngineResult<LightDesc>;
+    fn lights(&self) -> Vec<LightDesc>;
+    fn set_light(&self, index: usize, light: LightDesc) -> EngineResult<()>;
     fn set_ambient(&self, color: [f32; 3]);
     fn ambient(&self) -> [f32; 3];
     fn light_count(&self) -> usize;
+
+    fn post_process_settings(&self) -> EngineResult<PostProcessSettings>;
+    fn set_post_process_settings(&self, settings: PostProcessSettings) -> EngineResult<()>;
+    fn shadow_settings(&self) -> EngineResult<ShadowSettings>;
+    fn set_shadow_settings(&self, settings: ShadowSettings) -> EngineResult<()>;
+
+    /// 当前路径的 pass 列表（包含可选的 `post_process`）。
+    fn render_passes(&self) -> EngineResult<Vec<String>>;
+    fn set_pass_enabled(&self, pass: &str, enabled: bool) -> EngineResult<()>;
+    fn is_pass_enabled(&self, pass: &str) -> EngineResult<bool>;
+
+    fn render_stats(&self) -> Option<RenderStatsSnapshot>;
+    fn pass_timings(&self) -> Vec<RenderPassTiming>;
+    fn set_pass_timing_enabled(&self, enabled: bool) -> EngineResult<()>;
+    fn pass_timing_enabled(&self) -> bool;
+
+    /// 当前渲染目标分辨率（物理像素）。
+    fn resolution(&self) -> EngineResult<[u32; 2]>;
+    /// 请求把窗口/渲染目标调整到指定物理像素尺寸；由渲染线程异步应用。
+    fn set_resolution(&self, width: u32, height: u32) -> EngineResult<()>;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

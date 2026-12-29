@@ -17,6 +17,8 @@ use physics::world::{BodyDesc, BodyKind};
 use render::{Light, Material};
 use scene::Scene;
 
+use crate::render_runtime::RenderRuntimeState;
+
 /// `game_runtime` 注入给 `EngineBridge` 的运行时接口。
 ///
 /// `None` 表示当前宿主没有为这个接口提供后端（例如 UI）。
@@ -25,6 +27,7 @@ pub(crate) struct InterfaceProviders {
     pub ui: Option<Arc<dyn IUI>>,
     pub audio: Option<Arc<dyn IAudio>>,
     pub render_path: Option<Arc<dyn IRenderPathRuntime>>,
+    pub render_runtime: Option<Arc<RenderRuntimeState>>,
 }
 
 impl crate::EngineBridge {
@@ -40,6 +43,11 @@ impl crate::EngineBridge {
 
     pub fn with_render_path(mut self, runtime: Arc<dyn IRenderPathRuntime>) -> Self {
         self.interfaces.render_path = Some(runtime);
+        self
+    }
+
+    pub fn with_render_runtime(mut self, runtime: Arc<RenderRuntimeState>) -> Self {
+        self.interfaces.render_runtime = Some(runtime);
         self
     }
 }
@@ -874,11 +882,117 @@ impl IScene for FrameScene {
 // 渲染参数
 // ---------------------------------------------------------------------------
 
-pub(crate) struct EngineRender;
+pub(crate) struct EngineRender {
+    pub runtime: Option<Arc<RenderRuntimeState>>,
+    pub path: Option<Arc<dyn IRenderPathRuntime>>,
+}
 
 impl IEngineInterface for EngineRender {
     fn interface_name(&self) -> &'static str {
         "IRender"
+    }
+}
+
+fn light_to_desc(light: &Light) -> LightDesc {
+    match *light {
+        Light::Directional {
+            direction,
+            color,
+            intensity,
+        } => LightDesc::Directional {
+            direction,
+            color,
+            intensity,
+        },
+        Light::Point {
+            position,
+            color,
+            intensity,
+            range,
+        } => LightDesc::Point {
+            position,
+            color,
+            intensity,
+            range,
+        },
+        Light::Spot {
+            position,
+            direction,
+            color,
+            intensity,
+            range,
+            inner_cone_deg,
+            outer_cone_deg,
+        } => LightDesc::Spot {
+            position,
+            direction,
+            color,
+            intensity,
+            range,
+            inner_cone_deg,
+            outer_cone_deg,
+        },
+    }
+}
+
+fn desc_to_light(light: &LightDesc) -> Light {
+    match *light {
+        LightDesc::Directional {
+            direction,
+            color,
+            intensity,
+        } => Light::directional(direction, color, intensity),
+        LightDesc::Point {
+            position,
+            color,
+            intensity,
+            range,
+        } => Light::point(position, color, intensity, range),
+        LightDesc::Spot {
+            position,
+            direction,
+            color,
+            intensity,
+            range,
+            inner_cone_deg,
+            outer_cone_deg,
+        } => Light::spot(
+            position,
+            direction,
+            color,
+            intensity,
+            range,
+            inner_cone_deg,
+            outer_cone_deg,
+        ),
+    }
+}
+
+fn active_path_info(path: RenderPathKind) -> RenderPathInfo {
+    match path {
+        RenderPathKind::ForwardPlus => ForwardPlusPath.info(),
+        RenderPathKind::DeferredPlus => DeferredPlusPath.info(),
+    }
+}
+
+impl EngineRender {
+    fn runtime(&self) -> EngineResult<&RenderRuntimeState> {
+        self.runtime
+            .as_deref()
+            .ok_or_else(|| EngineError::unavailable("IRender runtime state"))
+    }
+
+    fn active_path(&self) -> Option<RenderPathKind> {
+        self.path.as_ref().map(|path| path.active_path())
+    }
+
+    fn require_runtime_mut<F>(&self, update: F) -> EngineResult<()>
+    where
+        F: FnOnce(&RenderRuntimeState),
+    {
+        let runtime = self.runtime()?;
+        update(runtime);
+        Ok(())
     }
 }
 
@@ -890,13 +1004,101 @@ impl IRender for EngineRender {
         lights.0.clear();
     }
 
-    fn add_directional_light(&self, direction: [f32; 3], color: [f32; 3], intensity: f32) {
+    fn add_directional_light(&self, direction: [f32; 3], color: [f32; 3], intensity: f32) -> usize {
         let mut lights = crate::LIGHTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let index = lights.0.len();
+        lights
+            .0
+            .push(Light::directional(direction, color, intensity));
+        index
+    }
+
+    fn add_point_light(
+        &self,
+        position: [f32; 3],
+        color: [f32; 3],
+        intensity: f32,
+        range: f32,
+    ) -> usize {
+        let mut lights = crate::LIGHTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let index = lights.0.len();
+        lights
+            .0
+            .push(Light::point(position, color, intensity, range));
+        index
+    }
+
+    fn add_spot_light(
+        &self,
+        position: [f32; 3],
+        direction: [f32; 3],
+        color: [f32; 3],
+        intensity: f32,
+        range: f32,
+        inner_cone_deg: f32,
+        outer_cone_deg: f32,
+    ) -> usize {
+        let mut lights = crate::LIGHTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let index = lights.0.len();
+        lights.0.push(Light::spot(
+            position,
+            direction,
+            color,
+            intensity,
+            range,
+            inner_cone_deg,
+            outer_cone_deg,
+        ));
+        index
+    }
+
+    fn remove_light(&self, index: usize) -> EngineResult<()> {
+        let mut lights = crate::LIGHTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if index >= lights.0.len() {
+            return Err(EngineError::not_found(format!(
+                "light index {index} out of range"
+            )));
+        }
+        lights.0.remove(index);
+        Ok(())
+    }
+
+    fn light(&self, index: usize) -> EngineResult<LightDesc> {
+        let lights = crate::LIGHTS
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         lights
             .0
-            .push(Light::directional(direction, color, intensity));
+            .get(index)
+            .map(light_to_desc)
+            .ok_or_else(|| EngineError::not_found(format!("light index {index} out of range")))
+    }
+
+    fn lights(&self) -> Vec<LightDesc> {
+        let lights = crate::LIGHTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        lights.0.iter().map(light_to_desc).collect()
+    }
+
+    fn set_light(&self, index: usize, light: LightDesc) -> EngineResult<()> {
+        let mut lights = crate::LIGHTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let slot = lights
+            .0
+            .get_mut(index)
+            .ok_or_else(|| EngineError::not_found(format!("light index {index} out of range")))?;
+        *slot = desc_to_light(&light);
+        Ok(())
     }
 
     fn set_ambient(&self, color: [f32; 3]) {
@@ -919,6 +1121,152 @@ impl IRender for EngineRender {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .0
             .len()
+    }
+
+    fn post_process_settings(&self) -> EngineResult<PostProcessSettings> {
+        Ok(self.runtime()?.post_process_settings())
+    }
+
+    fn set_post_process_settings(&self, settings: PostProcessSettings) -> EngineResult<()> {
+        self.require_runtime_mut(|runtime| runtime.set_post_process_settings(settings))
+    }
+
+    fn shadow_settings(&self) -> EngineResult<ShadowSettings> {
+        Ok(self.runtime()?.shadow_settings())
+    }
+
+    fn set_shadow_settings(&self, settings: ShadowSettings) -> EngineResult<()> {
+        if settings.enabled && self.active_path() == Some(RenderPathKind::DeferredPlus) {
+            return Err(EngineError::invalid(
+                "shadow settings are not supported by the Deferred+ path",
+            ));
+        }
+        self.require_runtime_mut(|runtime| runtime.set_shadow_settings(settings))
+    }
+
+    fn render_passes(&self) -> EngineResult<Vec<String>> {
+        let path = self
+            .path
+            .as_ref()
+            .ok_or_else(|| EngineError::unavailable("IRender render path runtime"))?;
+        let mut passes = active_path_info(path.active_path()).passes;
+        for pass in ["post_process", "tonemap", "bloom"] {
+            if !passes.iter().any(|item| item == pass) {
+                passes.push(pass.to_string());
+            }
+        }
+        Ok(passes)
+    }
+
+    fn set_pass_enabled(&self, pass: &str, enabled: bool) -> EngineResult<()> {
+        let runtime = self.runtime()?;
+        let normalized = pass.to_ascii_lowercase();
+        match normalized.as_str() {
+            "post_process" | "postprocess" | "post" => {
+                let mut settings = runtime.post_process_settings();
+                settings.enabled = enabled;
+                runtime.set_post_process_settings(settings);
+                Ok(())
+            }
+            "tonemap" | "tone_mapping" => {
+                let mut settings = runtime.post_process_settings();
+                settings.tonemap_enabled = enabled;
+                runtime.set_post_process_settings(settings);
+                Ok(())
+            }
+            "bloom" => {
+                let mut settings = runtime.post_process_settings();
+                settings.bloom_enabled = enabled;
+                runtime.set_post_process_settings(settings);
+                Ok(())
+            }
+            "shadow" | "shadows" => {
+                if enabled && self.active_path() == Some(RenderPathKind::DeferredPlus) {
+                    return Err(EngineError::invalid(
+                        "shadow pass is not supported by the Deferred+ path",
+                    ));
+                }
+                let mut settings = runtime.shadow_settings();
+                settings.enabled = enabled;
+                runtime.set_shadow_settings(settings);
+                Ok(())
+            }
+            "cluster_culling" | "forward_main" | "deferred_geometry" | "deferred_lighting" => {
+                if enabled {
+                    Ok(())
+                } else {
+                    Err(EngineError::invalid(format!(
+                        "required pass '{pass}' cannot be disabled"
+                    )))
+                }
+            }
+            other => Err(EngineError::invalid(format!(
+                "unknown render pass: {other}"
+            ))),
+        }
+    }
+
+    fn is_pass_enabled(&self, pass: &str) -> EngineResult<bool> {
+        let runtime = self.runtime()?;
+        let normalized = pass.to_ascii_lowercase();
+        match normalized.as_str() {
+            "post_process" | "postprocess" | "post" => Ok(runtime.post_process_settings().enabled),
+            "tonemap" | "tone_mapping" => {
+                let settings = runtime.post_process_settings();
+                Ok(settings.enabled && settings.tonemap_enabled)
+            }
+            "bloom" => {
+                let settings = runtime.post_process_settings();
+                Ok(settings.enabled && settings.bloom_enabled)
+            }
+            "shadow" | "shadows" => match self.active_path() {
+                Some(RenderPathKind::DeferredPlus) => Ok(false),
+                Some(_) => Ok(runtime.shadow_settings().enabled),
+                None => Err(EngineError::unavailable("IRender render path runtime")),
+            },
+            "cluster_culling" | "forward_main" | "deferred_geometry" | "deferred_lighting" => {
+                let Some(path) = self.active_path() else {
+                    return Err(EngineError::unavailable("IRender render path runtime"));
+                };
+                Ok(active_path_info(path)
+                    .passes
+                    .iter()
+                    .any(|item| item == &normalized)
+                    && normalized != "shadow")
+            }
+            other => Err(EngineError::invalid(format!(
+                "unknown render pass: {other}"
+            ))),
+        }
+    }
+
+    fn render_stats(&self) -> Option<RenderStatsSnapshot> {
+        self.runtime.as_deref().and_then(|runtime| runtime.stats())
+    }
+
+    fn pass_timings(&self) -> Vec<RenderPassTiming> {
+        self.runtime
+            .as_deref()
+            .map(|runtime| runtime.timings())
+            .unwrap_or_default()
+    }
+
+    fn set_pass_timing_enabled(&self, enabled: bool) -> EngineResult<()> {
+        self.require_runtime_mut(|runtime| runtime.set_pass_timing_enabled(enabled))
+    }
+
+    fn pass_timing_enabled(&self) -> bool {
+        self.runtime
+            .as_deref()
+            .is_some_and(|runtime| runtime.pass_timing_enabled())
+    }
+
+    fn resolution(&self) -> EngineResult<[u32; 2]> {
+        Ok(self.runtime()?.resolution())
+    }
+
+    fn set_resolution(&self, width: u32, height: u32) -> EngineResult<()> {
+        self.runtime()?.request_resolution(width, height)
     }
 }
 
@@ -994,5 +1342,113 @@ mod tests {
         let no_runtime = EngineForwardPlus { runtime: None };
         assert!(no_runtime.activate().is_err());
         assert!(!no_runtime.is_active());
+    }
+
+    #[test]
+    fn render_lights_support_points_spots_and_mutation() {
+        let render = EngineRender {
+            runtime: None,
+            path: None,
+        };
+        render.clear_lights();
+        let directional = render.add_directional_light([0.0, -1.0, 0.0], [1.0, 1.0, 1.0], 1.0);
+        let point = render.add_point_light([1.0, 2.0, 3.0], [1.0, 0.5, 0.2], 2.0, 8.0);
+        let spot = render.add_spot_light(
+            [4.0, 5.0, 6.0],
+            [0.0, -1.0, 0.0],
+            [0.2, 0.3, 1.0],
+            3.0,
+            12.0,
+            15.0,
+            30.0,
+        );
+        assert_eq!((directional, point, spot), (0, 1, 2));
+        assert_eq!(render.light_count(), 3);
+        assert!(matches!(
+            render.light(0).unwrap(),
+            LightDesc::Directional { .. }
+        ));
+        assert!(matches!(render.light(1).unwrap(), LightDesc::Point { .. }));
+        assert!(matches!(render.light(2).unwrap(), LightDesc::Spot { .. }));
+
+        render
+            .set_light(
+                1,
+                LightDesc::Point {
+                    position: [0.0; 3],
+                    color: [1.0; 3],
+                    intensity: 9.0,
+                    range: 20.0,
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            render.light(1).unwrap(),
+            LightDesc::Point { intensity, range, .. } if intensity == 9.0 && range == 20.0
+        ));
+        render.remove_light(0).unwrap();
+        assert_eq!(render.light_count(), 2);
+        assert!(render.remove_light(99).is_err());
+        assert_eq!(render.lights().len(), 2);
+        render.clear_lights();
+    }
+
+    #[test]
+    fn render_runtime_settings_passes_stats_and_resolution_roundtrip() {
+        let state = Arc::new(RenderRuntimeState::new([320, 180]));
+        let render = EngineRender {
+            runtime: Some(state.clone()),
+            path: Some(Arc::new(FakePathRuntime {
+                active: Mutex::new(RenderPathKind::ForwardPlus),
+                requested: Mutex::new(Vec::new()),
+            })),
+        };
+        let defaults = render.post_process_settings().unwrap();
+        assert!(defaults.enabled && defaults.tonemap_enabled && defaults.bloom_enabled);
+
+        render
+            .set_post_process_settings(PostProcessSettings {
+                enabled: true,
+                tonemap_enabled: true,
+                exposure: 1.5,
+                bloom_enabled: false,
+                bloom_threshold: 1.0,
+                bloom_intensity: 0.2,
+            })
+            .unwrap();
+        assert!(!render.is_pass_enabled("bloom").unwrap());
+        render.set_pass_enabled("bloom", true).unwrap();
+        assert!(render.is_pass_enabled("bloom").unwrap());
+        assert!(
+            render
+                .render_passes()
+                .unwrap()
+                .contains(&"post_process".to_string())
+        );
+        assert!(render.set_pass_enabled("cluster_culling", false).is_err());
+
+        let shadow = ShadowSettings::default();
+        render.set_shadow_settings(shadow).unwrap();
+        assert_eq!(render.shadow_settings().unwrap(), shadow);
+
+        state.publish_stats(RenderStatsSnapshot {
+            draw_calls: 3,
+            vertices: 30,
+            indices: 90,
+            missing_materials: 0,
+        });
+        assert_eq!(render.render_stats().unwrap().draw_calls, 3);
+        state.publish_timings(vec![RenderPassTiming {
+            name: "forward_main".to_string(),
+            duration_ms: 1.25,
+        }]);
+        assert_eq!(render.pass_timings()[0].duration_ms, 1.25);
+        render.set_pass_timing_enabled(true).unwrap();
+        assert!(render.pass_timing_enabled());
+
+        assert_eq!(render.resolution().unwrap(), [320, 180]);
+        render.set_resolution(640, 360).unwrap();
+        assert_eq!(state.take_requested_resolution(), Some([640, 360]));
+        assert!(render.set_resolution(0, 360).is_err());
     }
 }

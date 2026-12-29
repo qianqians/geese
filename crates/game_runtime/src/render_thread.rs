@@ -15,7 +15,8 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use config::{ConfigRenderingPath, EngineConfig};
-use py_engine::{RenderPathKind, RenderPathState};
+use py_engine::{RenderPathKind, RenderPathState, RenderRuntimeState};
+use py_engine::engine_api::{PostProcessSettings, RenderPassTiming, RenderStatsSnapshot};
 use render::{
     build_post_uniform, PostChain, PostEffect, PostProcessPipeline, WgpuSceneRenderer,
     WgpuSceneRendererDescriptor,
@@ -49,6 +50,7 @@ impl RenderThread {
         mailbox: Arc<SnapshotMailbox>,
         shader_project_root: PathBuf,
         path_state: Arc<RenderPathState>,
+        render_runtime: Arc<RenderRuntimeState>,
     ) -> Self {
         // 有界：渲染落后时主线程丢弃多余的 Render 通知（最新快照始终在邮箱里）。
         let (tx, rx) = mpsc::sync_channel(4);
@@ -62,6 +64,7 @@ impl RenderThread {
                     mailbox,
                     shader_project_root,
                     path_state,
+                    render_runtime,
                     rx,
                 );
             })
@@ -129,6 +132,7 @@ fn render_thread_main(
     mailbox: Arc<SnapshotMailbox>,
     shader_project_root: PathBuf,
     path_state: Arc<RenderPathState>,
+    render_runtime: Arc<RenderRuntimeState>,
     rx: Receiver<RenderCommand>,
 ) {
     let size = window.inner_size();
@@ -242,13 +246,10 @@ fn render_thread_main(
         ConfigRenderingPath::DeferredPlus => RenderPathKind::DeferredPlus,
     };
     path_state.set_active(active_path);
+    render_runtime.publish_resolution(config.width, config.height);
     let renderer_desc =
         renderer_descriptor(active_path, surface_format, config.width, config.height);
     let mut renderer = WgpuSceneRenderer::new(&device, &queue, renderer_desc);
-    let mut post_chain = PostChain::new();
-    post_chain
-        .push(PostEffect::aces(1.0))
-        .push(PostEffect::bloom(1.0, 0.15));
     let mut post_pipeline = PostProcessPipeline::new(
         &device,
         &queue,
@@ -282,6 +283,11 @@ fn render_thread_main(
             break;
         }
 
+        // Python 请求调整窗口/渲染目标分辨率；走 winit 的异步 resize 流程。
+        if let Some([width, height]) = render_runtime.take_requested_resolution() {
+            let _ = window.request_inner_size(winit::dpi::PhysicalSize::new(width, height));
+        }
+
         let mut force_render = false;
         if let Some(requested) = path_state.take_requested() {
             if requested != active_path {
@@ -311,6 +317,7 @@ fn render_thread_main(
                 hdr_view = view;
                 post_pipeline.resize(&device, width, height);
                 renderer.resize(&device, &queue, width, height, 0.1, 500.0);
+                render_runtime.publish_resolution(width, height);
                 // resize 后即使逻辑 tick 没变也要重画一帧。
                 force_render = true;
             }
@@ -327,6 +334,15 @@ fn render_thread_main(
         }
 
         let render_q = snapshot.render_queue();
+        render_runtime.publish_stats(RenderStatsSnapshot {
+            draw_calls: snapshot.stats.draw_calls,
+            vertices: snapshot.stats.vertices,
+            indices: snapshot.stats.indices,
+            missing_materials: snapshot.stats.missing_materials,
+        });
+        let post_settings = render_runtime.post_process_settings();
+        let post_chain = build_post_chain(&post_settings);
+        let post_active = post_settings.enabled && !post_chain.is_empty();
         renderer.update_camera(
             &queue,
             snapshot.view_projection,
@@ -342,18 +358,35 @@ fn render_thread_main(
                 let mut encoder = device.create_command_encoder(
                     &wgpu::CommandEncoderDescriptor { label: Some("game") },
                 );
-                renderer.render(&device, &mut encoder, &hdr_view, Some(&depth_view));
-                let uniform = build_post_uniform(&post_chain, frame_index);
-                post_pipeline.process(
-                    &device,
-                    &queue,
-                    &mut encoder,
-                    &hdr_view,
-                    &sv,
-                    &uniform,
-                );
+                if post_active {
+                    renderer.render(&device, &mut encoder, &hdr_view, Some(&depth_view));
+                    let uniform = build_post_uniform(&post_chain, frame_index);
+                    post_pipeline.process(
+                        &device,
+                        &queue,
+                        &mut encoder,
+                        &hdr_view,
+                        &sv,
+                        &uniform,
+                    );
+                } else {
+                    // 关闭后处理，或没有可用效果：直接输出到 surface。
+                    renderer.render(&device, &mut encoder, &sv, Some(&depth_view));
+                }
                 queue.submit(std::iter::once(encoder.finish()));
                 output.present();
+                if render_runtime.pass_timing_enabled() {
+                    let timings = renderer.collect_profiler(&device, &queue);
+                    render_runtime.publish_timings(
+                        timings
+                            .into_iter()
+                            .map(|timing| RenderPassTiming {
+                                name: timing.name,
+                                duration_ms: timing.duration_ms,
+                            })
+                            .collect(),
+                    );
+                }
                 last_drawn_tick = Some(snapshot.tick);
                 frame_index = frame_index.wrapping_add(1);
             }
@@ -363,6 +396,7 @@ fn render_thread_main(
                     config.width = s.width;
                     config.height = s.height;
                     surface.configure(&device, &config);
+                    render_runtime.publish_resolution(config.width, config.height);
                 }
                 // 下一份新快照到来时再画。
                 last_drawn_tick = None;
@@ -376,6 +410,20 @@ fn render_thread_main(
             break;
         }
     }
+}
+
+fn build_post_chain(settings: &PostProcessSettings) -> PostChain {
+    let mut chain = PostChain::new();
+    if settings.tonemap_enabled {
+        chain.push(PostEffect::aces(settings.exposure));
+    }
+    if settings.bloom_enabled {
+        chain.push(PostEffect::bloom(
+            settings.bloom_threshold,
+            settings.bloom_intensity,
+        ));
+    }
+    chain
 }
 
 fn renderer_descriptor(
