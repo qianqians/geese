@@ -541,11 +541,58 @@
         {
           "id": "t_86a4c0388fb2",
           "title": "geese config get/set 与 .import.json 导入设置",
-          "status": "in_progress",
+          "status": "done",
           "origin": "agent",
           "createdAt": "2026-12-24T05:54:42.031Z",
-          "updatedAt": "2026-12-29T06:59:11.640Z",
-          "note": "project.toml 配置读写与校验；每资产 .import.json（纹理/模型最小集），cook 消费设置哈希"
+          "updatedAt": "2026-12-29T11:17:57.982Z",
+          "note": "project.toml 配置读写与校验；每资产 .import.json（纹理/模型最小集），cook 消费设置哈希",
+          "summary": "项目配置与导入设置链路已补齐：\n- **共享 `.import.json` schema/哈希**（`crates/config/src/import_settings.rs`）：纹理 `format/mipmaps/quality/target`、模型 `weld_tolerance/optimize_vertex_cache/compute_normals`，全部可选、未知字段拒绝、默认设置哈希与旧 cook 兼容；`content_hash` 共享 FNV-1a。\n- **cook 消费**（`crates/asset/src/cook.rs`）：每源加载生效设置构造 `TextureCookConfig`/`MeshCookConfig`，移除本地 key/hash 重复实现；`cook_mesh` 尊重 `compute_normals`；非法侧车该条目 Failed 并保留旧清单；AssetDatabase 跳过 `*.import.json` 不生成 `.meta`。\n- **`geese config get/set`**（`tools/cli/src/config_cmd.rs`）：`toml_edit` 点分路径读写，get 输出裸字符串/TOML 文本/表片段，set 字面量解析失败退裸字符串、缺失中间表自动创建、保留注释/键序、原子写且内容未变不写盘；写前复用 `project::validate_project_toml_text` 校验已知字段，未知段保留。\n- **`geese validate` 扩展**（`tools/cli/src/validate.rs`）：默认扫描加入 `config/project.toml` 与 `assets/**/*.import.json` 并支持显式路径分派，校验已知配置字段、scene 引用、导入设置 schema/版本/范围与源资产存在性。\n- 文档同步 `tools/cli/SPEC.md`（config 子命令、`.import.json`、validate 规则）。",
+          "verification": "- `cd crates/config && cargo test` → 10 passed\n- `cd crates/asset && cargo test --features cooking` → 59 passed\n- `cd tools/cli && cargo test` → 96 passed\n- `cd tools/edit/scene && cargo test` → 46 passed\n- `bash scripts/test-all.sh` → 全部通过\n- 临时工程 `.thinkrail/context/_work/import-e2e` 实跑 `geese config get/set`、`geese validate`、`geese cook --check`/`cook`、`geese assets --type texture` → 行为符合预期\n- `spec_validate` → 通过",
+          "commitSubject": "新增 geese config get/set 与 .import.json 导入设置校验",
+          "artifacts": [
+            {
+              "kind": "commit",
+              "sha": "4d501e005f91d955ac0f9e0602c2de3ad1b56a81",
+              "label": "插入函数调用监控"
+            },
+            {
+              "kind": "commit",
+              "sha": "87e07852aeadae784386cf63953dfd047d147bea",
+              "label": "新增 geese config get/set 与 .import.json 导入设置校验"
+            },
+            {
+              "kind": "change",
+              "path": "crates/asset/src/database.rs"
+            },
+            {
+              "kind": "change",
+              "path": "tools/cli/Cargo.toml"
+            },
+            {
+              "kind": "change",
+              "path": "tools/cli/SPEC.md"
+            },
+            {
+              "kind": "change",
+              "path": "tools/cli/src/cli.rs"
+            },
+            {
+              "kind": "change",
+              "path": "tools/cli/src/lib.rs"
+            },
+            {
+              "kind": "change",
+              "path": "tools/cli/src/main.rs"
+            },
+            {
+              "kind": "change",
+              "path": "tools/cli/src/project.rs"
+            },
+            {
+              "kind": "change",
+              "path": "tools/cli/src/validate.rs"
+            }
+          ]
         }
       ]
     },

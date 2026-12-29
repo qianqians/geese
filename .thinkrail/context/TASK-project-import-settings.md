@@ -1,7 +1,7 @@
 ---
 id: task-project-import-settings
 type: task-spec
-status: draft
+status: done
 title: geese config get/set 与资产 .import.json 导入设置
 parent: tools-cli
 ---
@@ -42,10 +42,12 @@ parent: tools-cli
 
 ## Verification
 
-- `cd crates/config && cargo test`（新增 import_settings 解析/范围/哈希/默认 key 测试）。
-- `cd crates/asset && cargo test --features cooking cook`（新增 `.import.json` 改设置触发 rebake、默认哈希兼容、非法侧车 Failed、model compute_normals 生效）。
-- `cd tools/cli && cargo test`（config get/set 解析/写回/校验/原子/未知字段保留；validate project+import；CLI 解析）；临时工程实跑 `geese config get/set`、`geese validate`、`geese cook --check`。
-- `cd tools/edit/scene && cargo test` 与 `bash scripts/test-all.sh` 通过。
+- `cd crates/config && cargo test` → 10 passed（import_settings 解析/范围/哈希/默认 key/路径助手/加载）。
+- `cd crates/asset && cargo test --features cooking` → 59 passed（新增 `.import.json` 改设置触发 rebake、默认哈希兼容、非法侧车 Failed 保留旧条目、model compute_normals/设置哈希、AssetDatabase 跳过侧车）。
+- `cd tools/cli && cargo test` → 96 passed（新增 config_cmd get/set（注释保留/中间表创建/未知字段/非法拒绝/不重写）、validate project config+import settings、CLI 解析测试；`test-all` 首轮曾遇 Windows 临时目录权限偶发，独立重跑与全量复跑均通过）。
+- 临时工程实跑：`geese create proj` → `geese config get/set`（name/fov/player.move_speed、非法 project.name 拒绝退出 1）→ `geese validate`（有效 3 文件、非法 quality=101 退出 1）→ `geese cook --check`（改 `.import.json` 后 stale 退出 1）→ `geese cook` → `geese assets --type texture` 显示 `up_to_date`。
+- `cd tools/edit/scene && cargo test` → 46 passed。
+- `bash scripts/test-all.sh` → 全量通过（各 crate 0 failed，`tools/cli` 96 passed；首轮偶发 Windows 临时目录权限错误未重现）。
 
 ## Unconfirmed assumptions
 
