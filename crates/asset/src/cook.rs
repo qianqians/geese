@@ -13,7 +13,11 @@ use crate::cooked::{
     GtexFormat, MANIFEST_VERSION,
 };
 use crate::mesh_cooker::{MeshCookConfig, MeshCooker};
-use crate::texture_cooker::{TextureCookConfig, TextureCooker, TextureOutputFormat};
+use crate::texture_cooker::{CookTarget, TextureCookConfig, TextureCooker, TextureOutputFormat};
+use config::import_settings::{
+    self, EffectiveImportSettings, ImportTarget, ModelImportSettings, TextureImportFormat,
+    TextureImportSettings,
+};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -106,44 +110,36 @@ pub fn mesh_cook_config() -> MeshCookConfig {
 
 /// 确定性内容哈希（FNV-1a 64-bit + 长度混合），输出 16 位小写十六进制。
 pub fn content_hash(bytes: &[u8]) -> String {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    import_settings::content_hash(bytes)
+}
+
+fn texture_config_from_settings(settings: &TextureImportSettings) -> TextureCookConfig {
+    TextureCookConfig {
+        target: match settings.target {
+            ImportTarget::Desktop => CookTarget::Desktop,
+            ImportTarget::Mobile => CookTarget::Mobile,
+            ImportTarget::Android => CookTarget::Android,
+        },
+        quality: settings.quality,
+        generate_mipmaps: settings.mipmaps,
+        target_format: match settings.format {
+            TextureImportFormat::Rgba8Unorm => TextureOutputFormat::Rgba8Unorm,
+            TextureImportFormat::Rgba8UnormSrgb => TextureOutputFormat::Rgba8UnormSrgb,
+            TextureImportFormat::Rgba8UnormPremultiplied => {
+                TextureOutputFormat::Rgba8UnormPremultiplied
+            }
+            TextureImportFormat::Rgb8Unorm => TextureOutputFormat::Rgb8Unorm,
+        },
     }
-    h ^= bytes.len() as u64;
-    h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    format!("{h:016x}")
 }
 
-fn texture_settings_key(config: &TextureCookConfig) -> String {
-    let format = match config.target_format {
-        TextureOutputFormat::Rgba8Unorm => "rgba8unorm",
-        TextureOutputFormat::Rgba8UnormSrgb => "rgba8unorm-srgb",
-        TextureOutputFormat::Rgba8UnormPremultiplied => "rgba8unorm-premultiplied",
-        TextureOutputFormat::Rgb8Unorm => "rgb8unorm",
-    };
-    let target = match config.target {
-        crate::texture_cooker::CookTarget::Desktop => "desktop",
-        crate::texture_cooker::CookTarget::Mobile => "mobile",
-        crate::texture_cooker::CookTarget::Android => "android",
-    };
-    format!(
-        "texture:v1;target={target};quality={};mipmaps={};format={format}",
-        config.quality, config.generate_mipmaps
-    )
-}
-
-fn mesh_settings_key(config: &MeshCookConfig) -> String {
-    format!(
-        "mesh:v1;cache={};overdraw={};overdraw_threshold={:.4};normals={};tangents={};weld={:.6}",
-        config.optimize_vertex_cache,
-        config.optimize_overdraw,
-        config.overdraw_threshold,
-        config.compute_normals,
-        config.compute_tangents,
-        config.weld_tolerance
-    )
+fn mesh_config_from_settings(settings: &ModelImportSettings) -> MeshCookConfig {
+    MeshCookConfig {
+        optimize_vertex_cache: settings.optimize_vertex_cache,
+        compute_normals: settings.compute_normals,
+        weld_tolerance: settings.weld_tolerance,
+        ..MeshCookConfig::default()
+    }
 }
 
 fn gtex_format(format: TextureOutputFormat) -> GtexFormat {
@@ -173,10 +169,6 @@ pub fn cook_project(project_root: &Path, options: &CookOptions) -> Result<CookRe
     };
 
     let filtered = !options.paths.is_empty();
-    let texture_cfg = texture_cook_config();
-    let mesh_cfg = mesh_cook_config();
-    let texture_settings_hash = content_hash(texture_settings_key(&texture_cfg).as_bytes());
-    let mesh_settings_hash = content_hash(mesh_settings_key(&mesh_cfg).as_bytes());
 
     let mut report = CookReport::default();
     let mut touched: BTreeMap<String, CookEntry> = BTreeMap::new();
@@ -196,10 +188,15 @@ pub fn cook_project(project_root: &Path, options: &CookOptions) -> Result<CookRe
             }
         };
         let source_hash = content_hash(&source_bytes);
-        let settings_hash = match source.kind {
-            CookKind::Texture => texture_settings_hash.clone(),
-            CookKind::Mesh => mesh_settings_hash.clone(),
+        let settings = match import_settings::load_effective_settings(&source.abs) {
+            Ok(settings) => settings,
+            Err(message) => {
+                push_failed(&mut report, source, Vec::new(), message);
+                carry_over_old_entry(&mut touched, &old_manifest, &source.rel);
+                continue;
+            }
         };
+        let settings_hash = settings.settings_hash();
         let (out_rel, out_abs) = output_path(project_root, &source.rel, source.kind);
 
         let existing = old_manifest.find(&source.rel).cloned();
@@ -239,9 +236,14 @@ pub fn cook_project(project_root: &Path, options: &CookOptions) -> Result<CookRe
             continue;
         }
 
-        let result = match source.kind {
-            CookKind::Texture => cook_texture(&source.abs, &texture_cfg),
-            CookKind::Mesh => cook_mesh(&source.abs, &mesh_cfg),
+        let result = match (&source.kind, &settings) {
+            (CookKind::Texture, EffectiveImportSettings::Texture(settings)) => {
+                cook_texture(&source.abs, &texture_config_from_settings(settings))
+            }
+            (CookKind::Mesh, EffectiveImportSettings::Model(settings)) => {
+                cook_mesh(&source.abs, &mesh_config_from_settings(settings))
+            }
+            _ => Err("导入设置类型与源资产类型不匹配".to_string()),
         };
 
         match result {
@@ -530,7 +532,7 @@ fn cook_texture(source_abs: &Path, config: &TextureCookConfig) -> Result<Vec<u8>
     }))
 }
 
-fn cook_mesh(source_abs: &Path, _config: &MeshCookConfig) -> Result<Vec<u8>, String> {
+fn cook_mesh(source_abs: &Path, config: &MeshCookConfig) -> Result<Vec<u8>, String> {
     let (document, buffers, _images) =
         gltf::import(source_abs).map_err(|e| format!("glTF 解析失败：{e}"))?;
 
@@ -591,10 +593,9 @@ fn cook_mesh(source_abs: &Path, _config: &MeshCookConfig) -> Result<Vec<u8>, Str
             }
 
             let config = MeshCookConfig {
-                // 已有法线就保留原法线（不重算）；切线数据当前不写入 .gmesh。
-                compute_normals: normals.is_none(),
-                compute_tangents: false,
-                ..mesh_cook_config()
+                // 输入已有法线就保留原法线（不重算）；是否在缺失时计算由导入设置决定。
+                compute_normals: config.compute_normals && normals.is_none(),
+                ..config.clone()
             };
             let out = MeshCooker::cook_full(&vertices, &indices, stride, &config);
             primitives.push(CookedPrimitive {
@@ -812,6 +813,107 @@ mod tests {
         .unwrap();
         assert!(check.is_stale());
         assert_eq!(check.needs_cook(), 1);
+    }
+
+    #[test]
+    fn import_settings_change_recooks_and_invalid_sidecar_fails() {
+        let project = TempProject::new("import-settings");
+        let root = project.root();
+        write_png(root, "assets/textures/red.png", [255, 0, 0, 255]);
+        write_triangle_gltf(root);
+
+        let first = cook_project(root, &CookOptions::default()).unwrap();
+        assert_eq!(first.cooked(), 2, "{first:?}");
+        let manifest = CookManifest::load(&cooked::manifest_path(root)).unwrap();
+        assert_eq!(
+            manifest.find("assets/textures/red.png").unwrap().settings_hash,
+            import_settings::TextureImportSettings::default().settings_hash(),
+            "默认设置哈希应与旧 cook 一致"
+        );
+        assert_eq!(
+            manifest.find("assets/models/tri.gltf").unwrap().settings_hash,
+            import_settings::ModelImportSettings::default().settings_hash()
+        );
+
+        // 纹理设置：改 sRGB + 关闭 mipmap + quality → --check stale，重 bake 后产物变化
+        fs::write(
+            root.join("assets/textures/red.png.import.json"),
+            r#"{ "format": "rgba8unorm-srgb", "mipmaps": false, "quality": 30 }"#,
+        )
+        .unwrap();
+        let check = cook_project(
+            root,
+            &CookOptions {
+                check: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(check.needs_cook(), 1, "{check:?}");
+        let cooked = cook_project(root, &CookOptions::default()).unwrap();
+        assert_eq!(cooked.cooked(), 1);
+        let manifest = CookManifest::load(&cooked::manifest_path(root)).unwrap();
+        let texture_hash = manifest
+            .find("assets/textures/red.png")
+            .unwrap()
+            .settings_hash
+            .clone();
+        assert_eq!(
+            texture_hash,
+            import_settings::EffectiveImportSettings::Texture(
+                import_settings::TextureImportSettings {
+                    format: config::import_settings::TextureImportFormat::Rgba8UnormSrgb,
+                    mipmaps: false,
+                    quality: 30,
+                    target: config::import_settings::ImportTarget::Desktop,
+                }
+            )
+            .settings_hash()
+        );
+        let gtex = fs::read(root.join(".geese/cooked/assets/textures/red.gtex")).unwrap();
+        let decoded = decode_gtex(&gtex).unwrap();
+        assert_eq!(decoded.format, crate::cooked::GtexFormat::Rgba8UnormSrgb);
+        assert_eq!(decoded.mips.len(), 1, "mipmaps=false 时只有基础 mip");
+
+        // 模型设置：改 weld / 关闭法线计算 → 触发重 bake
+        fs::write(
+            root.join("assets/models/tri.gltf.import.json"),
+            r#"{ "weld_tolerance": 0.001, "compute_normals": false }"#,
+        )
+        .unwrap();
+        let check = cook_project(
+            root,
+            &CookOptions {
+                check: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(check.needs_cook(), 1, "模型设置变化应标 stale");
+        let cooked = cook_project(root, &CookOptions::default()).unwrap();
+        assert_eq!(cooked.cooked(), 1);
+
+        // 非法 .import.json → 该条目 Failed，保留旧清单条目
+        fs::write(root.join("assets/textures/red.png.import.json"), r#"{ "quality": 101 }"#).unwrap();
+        let report = cook_project(root, &CookOptions::default()).unwrap();
+        assert_eq!(report.failed(), 1, "{report:?}");
+        assert!(report.items.iter().any(|item| item.message.as_deref().is_some_and(|m| m.contains("quality"))));
+        let manifest = CookManifest::load(&cooked::manifest_path(root)).unwrap();
+        assert!(manifest.find("assets/textures/red.png").is_some(), "失败保留旧清单条目");
+        assert!(manifest.find("assets/models/tri.gltf").is_some());
+
+        // 未知字段也拒绝
+        fs::write(root.join("assets/textures/red.png.import.json"), r#"{ "bogus": true }"#).unwrap();
+        let report = cook_project(
+            root,
+            &CookOptions {
+                check: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(report.failed(), 1);
+        assert!(report.is_stale());
     }
 
     #[test]

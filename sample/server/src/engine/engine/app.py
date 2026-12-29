@@ -28,6 +28,7 @@ from .subentity import *
 from .receiver import *
 from .login import *
 from .get_guid import *
+from . import func_monitor
 
 def __handle_exception__(exc_type, exc_value, tb):
     app().error("error Uncaught exception:{}, exc_value:{}, tb:{}".format(exc_type, exc_value, tb))
@@ -103,6 +104,11 @@ class app(object):
 
         pool = ConnectionPool.from_url(self.config["redis_url"])
         self.redis_proxy = Redis(connection_pool=pool)
+
+        # 函数级调用监控（sys.monitoring）：默认关闭，配置 "func_monitor" 段或
+        # 环境变量 GEESE_FUNC_MONITOR=1 打开；在函数调用前/正常返回/异常返回
+        # 三个点插日志，走 ctx.log。详见 func_monitor.py 模块注释。
+        func_monitor.setup_from_config(self.config, logger=lambda level, msg: self.ctx.log(level, msg))
         
     def build_login_service(self, login_event_handle:login_event_handle):
         self.login_handle = login_service(login_event_handle)
@@ -234,6 +240,7 @@ class app(object):
         
     def close(self):
         self.__is_run__ = False
+        func_monitor.uninstall()
         if self.ctx is not None:
             self.ctx.deregister_service()
 

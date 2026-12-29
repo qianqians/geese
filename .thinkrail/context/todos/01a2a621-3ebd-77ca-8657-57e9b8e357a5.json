@@ -469,19 +469,82 @@
         {
           "id": "t_79e6df0b69bc",
           "title": "geese assets/find 与编辑器统一资源列表",
-          "status": "pending",
+          "status": "done",
           "origin": "agent",
           "createdAt": "2026-12-24T05:54:42.031Z",
-          "updatedAt": "2026-12-24T05:54:42.031Z",
-          "note": "列资产类型/大小/引用/cooked 状态；scene 工具左栏升级为统一资源列表"
+          "updatedAt": "2026-12-29T06:59:04.462Z",
+          "note": "列资产类型/大小/引用/cooked 状态；scene 工具左栏升级为统一资源列表",
+          "summary": "资产查询与统一资源列表已落地：\n- **CLI `geese assets` / `geese find`**（`tools/cli/src/assets.rs`）：扫描 `assets/**` + `scripts/**/*.py`（跳过隐藏/符号链接/`.meta`/`*.import.json`），输出 `AssetEntry{path,kind,size,uuid,dependencies,referenced_by,missing_references,cooked,import_file,import_error}`；双向引用覆盖 scene（models path/prefab_uuid/script path）、material 贴图槽、prefab UUID、glTF buffers/images、avatar、`.anim.json`→源模型；cooked 对照 `.geese/cooked/cook.manifest.json` + `config::import_settings` 生效设置哈希/产物存在性（up_to_date/needs_cook/error）；`--json`、`--type` 与文本表格（`!missing`/`!import` 标记）；`assets --help`/`find --help`。\n- **scene 编辑器统一资源列表**（`tools/edit/scene/src/resources.rs` + app）：原「可选模型」升级为「资源」面板，按类型分组（模型/贴图/材质/场景/Prefab/动画/动画图/UI/脚本/音频/着色器/字体/其他）+ 搜索框 + 类型 ComboBox；模型条目保留 `ModelEntry` 拖拽 payload，其它只读，tooltip 显示相对路径/大小/cooked/导入错误；纯只读扫描不生成 `.meta`；`models.rs` 精简为拖拽 payload 与扩展名判断。\n- 文档同步 `tools/cli/SPEC.md`、`tools/edit/SPEC.md`。",
+          "verification": "- `cd tools/cli && cargo test assets` → 4 passed\n- `.thinkrail/context/_work/ui-e2e` 手工实跑 `geese assets` 与 `geese find model --json` → 输出/双向引用/cooked 状态符合预期\n- `cd tools/edit/scene && cargo test` → 46 passed（含 resources 2 个单测与 resources_ui headless 渲染）\n- `spec_validate` → 通过",
+          "commitSubject": "新增 geese assets/find 与场景编辑器统一资源列表",
+          "artifacts": [
+            {
+              "kind": "commit",
+              "sha": "bee9ea76c4d5dfb93afdc3f9d2e64a44357575d4",
+              "label": "新增资产导入设置共享 schema 与设置哈希"
+            },
+            {
+              "kind": "commit",
+              "sha": "6defc6819bb0a02cc31ed673eda854df7752c287",
+              "label": "新增 geese assets/find 与场景编辑器统一资源列表"
+            },
+            {
+              "kind": "change",
+              "path": "tools/cli/Cargo.toml"
+            },
+            {
+              "kind": "change",
+              "path": "tools/cli/SPEC.md"
+            },
+            {
+              "kind": "change",
+              "path": "tools/cli/src/assets.rs"
+            },
+            {
+              "kind": "change",
+              "path": "tools/cli/src/cli.rs"
+            },
+            {
+              "kind": "change",
+              "path": "tools/cli/src/lib.rs"
+            },
+            {
+              "kind": "change",
+              "path": "tools/cli/src/main.rs"
+            },
+            {
+              "kind": "change",
+              "path": "tools/edit/scene/Cargo.toml"
+            },
+            {
+              "kind": "change",
+              "path": "tools/edit/scene/src/app.rs"
+            },
+            {
+              "kind": "change",
+              "path": "tools/edit/scene/src/main.rs"
+            },
+            {
+              "kind": "change",
+              "path": "tools/edit/scene/src/models.rs"
+            },
+            {
+              "kind": "change",
+              "path": "tools/edit/scene/src/resources.rs"
+            },
+            {
+              "kind": "change",
+              "path": "tools/edit/SPEC.md"
+            }
+          ]
         },
         {
           "id": "t_86a4c0388fb2",
           "title": "geese config get/set 与 .import.json 导入设置",
-          "status": "pending",
+          "status": "in_progress",
           "origin": "agent",
           "createdAt": "2026-12-24T05:54:42.031Z",
-          "updatedAt": "2026-12-24T05:54:42.031Z",
+          "updatedAt": "2026-12-29T06:59:11.640Z",
           "note": "project.toml 配置读写与校验；每资产 .import.json（纹理/模型最小集），cook 消费设置哈希"
         }
       ]

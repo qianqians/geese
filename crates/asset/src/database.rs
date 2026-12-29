@@ -133,8 +133,15 @@ impl AssetDatabase {
 
             let path = entry.path();
 
-            // 跳过 .meta 文件
+            // 跳过 .meta 与 *.import.json 侧车文件（不作为独立资产）
             if path.extension().is_some_and(|ext| ext == "meta") {
+                continue;
+            }
+            if path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with(config::import_settings::IMPORT_SUFFIX))
+            {
                 continue;
             }
 
