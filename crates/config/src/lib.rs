@@ -5,6 +5,7 @@
 //! - 新版 TOML 路径：`EngineConfig::load_toml()` / `EngineConfig::load_toml_from_str()`
 
 pub mod engine_config;
+pub mod import_settings;
 
 pub use engine_config::{
     AudioConfig, ConfigError, ConfigRenderingPath, EditorConfig, EngineConfig, LogConfig,
