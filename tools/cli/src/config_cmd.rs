@@ -119,7 +119,7 @@ fn format_item_for_get(key: &str, item: &Item) -> String {
         Item::Table(_) | Item::ArrayOfTables(_) => {
             let mut doc = DocumentMut::new();
             doc.insert(key, item.clone());
-            doc.to_string().trim_end().to_string()
+            doc.to_string().trim().to_string()
         }
         Item::None => String::new(),
     }
